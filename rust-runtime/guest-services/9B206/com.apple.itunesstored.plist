@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>JetsamProperties</key>
+	<dict>
+		<key>JetsamPriority</key>
+		<integer>-49</integer>
+	</dict>
+	<key>POSIXSpawnType</key>
+	<string>Interactive</string>
+	<key>MachServices</key>
+	<dict>
+		<key>com.apple.itunesstored.aps</key>
+		<true/>
+		<key>com.apple.iTunesStore.daemon</key>
+		<true/>
+		<key>com.apple.itunesstored.aps.dev</key>
+		<true/>
+		<key>com.apple.iTunesStore.daemon.public</key>
+		<true/>
+		<key>com.apple.itunesstored.xpc</key>
+		<true/>
+		<key>com.apple.iTunesStore.daemon.notifications.public</key>
+		<true/>
+		<key>com.apple.iTunesStore.daemon.deatchwatch</key>
+		<dict>
+			<key>ResetAtClose</key>
+			<true/>
+		</dict>
+		<key>com.apple.iTunesStore.daemon-notifications</key>
+		<true/>
+		<key>com.apple.itunesstored.nolaunch</key>
+		<dict>
+			<key>HideUntilCheckIn</key>
+			<true/>
+		</dict>
+	</dict>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored</string>
+	</array>
+	<key>KeepAlive</key>
+	<dict>
+		<key>AfterInitialDemand</key>
+		<true/>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>UserName</key>
+	<string>mobile</string>
+	<key>Label</key>
+	<string>com.apple.itunesstored</string>
+</dict>
+</plist>

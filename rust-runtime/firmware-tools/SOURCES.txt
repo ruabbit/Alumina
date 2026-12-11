@@ -1,0 +1,6 @@
+dmg is the standalone xpwn disk-image utility from LukeZGD/daibutsuCFW.
+Source: https://github.com/LukeZGD/daibutsuCFW/tree/main/src/xpwn
+Distributed binary: https://github.com/LukeZGD/Legacy-iOS-Kit/blob/23622f8fe72c09952089d5145a7b008cfcc90d9b/bin/macos/dmg
+Original SHA-256: 8da438a2d79189761615bced2303c05c123706a09e02499751698d47445e50be
+The package signs the helper with the application's development identity. See LICENSE.
+Public 9A334 disk-image metadata: https://github.com/LukeZGD/Legacy-iOS-Kit-Keys/tree/033cbc09511de587e1ea4255e26662be543cbb51/iPhone4%2C1/9A334

@@ -1,0 +1,612 @@
+use super::*;
+mod archive;
+pub use archive::LiftArchive;
+use cpu::lifter::{Block, BlockExit, BlockGroup};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, Mutex, mpsc},
+    thread,
+};
+
+/// Upper bound on the number of cached groups. A cold boot touches well over 30 000 distinct
+/// groups of shared text, after which every further group used to be lifted again per process.
+const MAX_GROUPS: usize = 1_500_000;
+
+/// Lifted block groups (and native code compiled from them) for text that several VMs map at
+/// the same address.
+///
+/// Only share between VMs created from the same architecture and lifter configuration.
+#[derive(Default, Clone)]
+pub struct SharedLifts(Rc<Inner>);
+
+#[derive(Default)]
+struct Inner {
+    groups: RefCell<HashMap<(u64, u64), Versions>>,
+    resident: Cell<usize>,
+    code: Rc<SharedCode>,
+    archive: RefCell<Option<LiftArchive>>,
+    recording: RefCell<Option<std::io::BufWriter<std::fs::File>>>,
+    dirty_lifts: Cell<usize>,
+    native_overrides: RefCell<HashMap<BlockKey, icicle_jit::JitFunction>>,
+    async_pool: RefCell<Option<AsyncCompilePool>>,
+}
+
+struct CompileJob {
+    addr: u64,
+    ctx: u64,
+    source: Vec<u8>,
+    blocks: Vec<Block>,
+}
+
+struct CompileResult {
+    addr: u64,
+    ctx: u64,
+    source: Vec<u8>,
+    code: icicle_jit::PreparedCode,
+}
+
+struct AsyncCompilePool {
+    tx: Option<mpsc::SyncSender<CompileJob>>,
+    rx: mpsc::Receiver<CompileResult>,
+    workers: Vec<thread::JoinHandle<()>>,
+}
+
+impl AsyncCompilePool {
+    fn start(template: Arc<VmTemplate>, config: cpu::Config) -> Self {
+        let n = thread::available_parallelism()
+            .map_or(1, usize::from)
+            .saturating_sub(2)
+            .clamp(1, 4);
+        let (tx, job_rx) = mpsc::sync_channel::<CompileJob>(1024);
+        let (res_tx, rx) = mpsc::channel::<CompileResult>();
+        let job_rx = Arc::new(Mutex::new(job_rx));
+        let config = Arc::new(config);
+        let mut workers = Vec::with_capacity(n);
+        for i in 0..n {
+            let template = template.clone();
+            let config = config.clone();
+            let job_rx = job_rx.clone();
+            let res_tx = res_tx.clone();
+            let handle = thread::Builder::new()
+                .name(format!("JIT worker {i}"))
+                .spawn(move || {
+                    let Ok(vm) = template.instantiate(&config) else {
+                        return;
+                    };
+                    let mut jit = icicle_jit::JIT::new_for_image(&vm.cpu, false);
+                    drop(vm);
+                    loop {
+                        let job = {
+                            let Ok(guard) = job_rx.lock() else {
+                                break;
+                            };
+                            guard.recv()
+                        };
+                        let Ok(job) = job else {
+                            break;
+                        };
+                        if let Ok(code) = jit.prepare_code(&job.blocks) {
+                            if res_tx
+                                .send(CompileResult {
+                                    addr: job.addr,
+                                    ctx: job.ctx,
+                                    source: job.source,
+                                    code,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    unsafe { jit.free() };
+                });
+            if let Ok(worker) = handle {
+                workers.push(worker);
+            }
+        }
+        Self {
+            tx: Some(tx),
+            rx,
+            workers,
+        }
+    }
+}
+
+impl Drop for AsyncCompilePool {
+    fn drop(&mut self) {
+        self.tx.take();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+struct Versions {
+    first: Rc<CachedGroup>,
+    others: Vec<Rc<CachedGroup>>,
+}
+impl Versions {
+    fn new(first: Rc<CachedGroup>) -> Self { Self {first, others: Vec::new()} }
+    fn iter(&self) -> impl Iterator<Item = &Rc<CachedGroup>> {
+        std::iter::once(&self.first).chain(&self.others)
+    }
+    fn matching(&self, cpu: &mut Cpu, addr: u64, table: &BlockTable) -> Option<Rc<CachedGroup>> {
+        let mut buf = [0; 512];
+        let mut filled = 0;
+        self.iter().find(|candidate| {
+            let len = candidate.source.len();
+            if len > filled {
+                if cpu.mem.read_bytes(addr + filled as u64, &mut buf[filled..len], mem::perm::NONE).is_err() {
+                    return false;
+                }
+                filled = len;
+            }
+            buf[..len] == candidate.source[..] && cpu.mem.ensure_executable(addr, len as u64) &&
+                candidate.disassembly.iter().all(|(key, text)| table.disasm.get(key).is_none_or(|existing| existing == text))
+        }).cloned()
+    }
+}
+/// Owns the machine code compiled from cached groups. Every [CachedGroup] keeps it alive, and a
+/// VM keeps the group alive for as long as it can call the group's code.
+#[derive(Default)]
+struct SharedCode {
+    jit: RefCell<Option<icicle_jit::JIT>>,
+    native_image: RefCell<Option<Arc<icicle_jit::NativeImage>>>,
+    persist: Cell<bool>,
+    dirty_native: Cell<usize>,
+    image_hits: Cell<usize>,
+    async_hits: Cell<usize>,
+    sync_compiles: Cell<usize>,
+}
+
+impl Drop for SharedCode {
+    fn drop(&mut self) {
+        if let Some(jit) = self.jit.get_mut().take() {
+            // Safety: the code is only reachable through a `CachedGroup`, all of which are gone.
+            unsafe { jit.free() }
+        }
+    }
+}
+
+pub(crate) struct CachedGroup {
+    native_slot:Option<u32>,
+    source: Vec<u8>,
+    /// The blocks of the group, with internal jump targets relative to the first block.
+    blocks: Vec<Block>,
+    disassembly: Vec<(BlockKey, String)>,
+    code: Rc<SharedCode>,
+    native: Cell<Option<icicle_jit::JitFunction>>,
+    prepared: RefCell<Option<icicle_jit::PreparedCode>>,
+    saved_native: RefCell<Option<icicle_jit::PreparedCode>>,
+    async_queued: Cell<bool>,
+    compile_failed: Cell<bool>,
+}
+
+fn map_internal_targets(exit: &mut BlockExit, f: impl Fn(usize) -> usize) {
+    let apply = |t: &mut Target| {
+        if let Target::Internal(id) = t {
+            *id = f(*id);
+        }
+    };
+    match exit {
+        BlockExit::Jump { target } => apply(target),
+        BlockExit::Branch { target, fallthrough, .. } => {
+            apply(target);
+            apply(fallthrough);
+        }
+        _ => {}
+    }
+}
+
+/// Whether `vm` (using block ids starting at `first`) is the same exit as the cached `shared`.
+fn same_exit(vm: &BlockExit, shared: &BlockExit, first: usize) -> bool {
+    let same = |a: &Target, b: &Target| match (a, b) {
+        (Target::Internal(a), Target::Internal(b)) => b.checked_add(first) == Some(*a),
+        (a, b) => a == b,
+    };
+    match (vm, shared) {
+        (BlockExit::Jump { target: a }, BlockExit::Jump { target: b }) => same(a, b),
+        (
+            BlockExit::Branch { cond: c1, target: t1, fallthrough: f1 },
+            BlockExit::Branch { cond: c2, target: t2, fallthrough: f2 },
+        ) => c1 == c2 && same(t1, t2) && same(f1, f2),
+        (
+            BlockExit::Call { target: t1, fallthrough: f1 },
+            BlockExit::Call { target: t2, fallthrough: f2 },
+        ) => t1 == t2 && f1 == f2,
+        (BlockExit::Return { target: a }, BlockExit::Return { target: b }) => a == b,
+        _ => false,
+    }
+}
+
+impl CachedGroup {
+    /// Whether `blocks`, a group in a VM whose first block has id `first`, would be translated to
+    /// the same code as this group. This covers everything the JIT reads from a block, so native
+    /// code is never reused for a group that was patched after it was lifted.
+    fn matches(&self, blocks: &[Block], first: usize) -> bool {
+        blocks.len() == self.blocks.len()
+            && blocks.iter().zip(&self.blocks).all(|(vm, shared)| {
+                vm.breakpoints == 0
+                    && vm.entry == shared.entry
+                    && vm.start == shared.start
+                    && vm.end == shared.end
+                    && vm.num_instructions == shared.num_instructions
+                    && vm.pcode.instructions == shared.pcode.instructions
+                    && same_exit(&vm.exit, &shared.exit, first)
+            })
+    }
+
+    /// Returns native code for `blocks` if they still match this group. The code must be called
+    /// with a block-id base of `first`. Unless `compile` is set, only code that has already been
+    /// compiled (by any VM) is returned.
+    pub(super) fn native(
+        &self,
+        cpu: &Cpu,
+        blocks: &[Block],
+        first: usize,
+        compile: bool,
+    ) -> Option<icicle_jit::JitFunction> {
+        let ready = self.native.get();
+        if ready.is_none() && ((!compile && self.native_slot.is_none() && self.prepared.borrow().is_none()) || self.compile_failed.get()) {
+            return None;
+        }
+        if !self.matches(blocks, first) {
+            return None;
+        }
+        if let Some(func) = ready {
+            return Some(func);
+        }
+        let mut jit = self.code.jit.borrow_mut();
+        let jit = jit.get_or_insert_with(|| {
+            let mut j = icicle_jit::JIT::new(cpu);
+            if let Some(img) = self.code.native_image.borrow().as_ref() {
+                j.set_native_image(img.clone());
+            }
+            j
+        });
+        if let Some(slot) = self.native_slot
+            && let Some(f) = jit.image_entry(slot)
+        {
+            self.native.set(Some(f));
+            self.code.image_hits.set(self.code.image_hits.get() + 1);
+            return Some(f);
+        }
+        let persist = self.code.persist.get();
+        let prepared = self.prepared.take();
+        let compiled = if let Some(code) = prepared {
+            self.code.async_hits.set(self.code.async_hits.get() + 1);
+            if persist {
+                *self.saved_native.borrow_mut() = Some(code.clone());
+                self.code.dirty_native.set(self.code.dirty_native.get() + 1);
+            }
+            jit.link_prepared(code)
+        } else if !compile {
+            return None;
+        } else if persist {
+            self.code.sync_compiles.set(self.code.sync_compiles.get() + 1);
+            match jit.prepare_code(&self.blocks) {
+                Ok(code) => {
+                    *self.saved_native.borrow_mut() = Some(code.clone());
+                    self.code.dirty_native.set(self.code.dirty_native.get() + 1);
+                    jit.link_prepared(code)
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            self.code.sync_compiles.set(self.code.sync_compiles.get() + 1);
+            jit.compile_shared(&self.blocks)
+        };
+        match compiled {
+            Ok(func) => {
+                self.native.set(Some(func));
+                Some(func)
+            }
+            Err(e) => {
+                tracing::error!("shared JIT compilation failed: {e:?}");
+                self.compile_failed.set(true);
+                None
+            }
+        }
+    }
+}
+
+pub struct PreparedLift {
+    key: (u64, u64), source: Vec<u8>, blocks: Vec<Block>, disassembly: Vec<(BlockKey, String)>,
+    native: Option<icicle_jit::PreparedCode>,
+}
+/// Compact, Send-able precompiled cache record produced by offline static lifting.
+pub struct CompiledCacheEntry {
+    pub addr: u64,
+    pub ctx: u64,
+    pub source: Vec<u8>,
+    pub(super) record_bytes: Vec<u8>,
+    pub(super) native: Option<icicle_jit::PreparedCode>,
+}
+impl CompiledCacheEntry {
+    pub fn has_native(&self) -> bool {
+        self.native.is_some()
+    }
+}
+impl PreparedLift {
+    pub fn blocks(&self) -> &[Block] {
+        &self.blocks
+    }
+    pub fn into_compiled_entry(self) -> Option<CompiledCacheEntry> {
+        archive::encode_prepared(self)
+    }
+}
+impl SharedLifts {
+    /// Called only with a scratch VM configured identically to the consumer.
+    pub fn prepare_owned(&self, vm: &mut Vm, addr: u64, mode: u8, hot: bool) -> Option<PreparedLift> {
+        let key = (addr, *vm.cpu.arch.isa_mode_context.get(mode as usize)?);
+        vm.cpu.block_id = u64::MAX;
+        vm.cpu.set_isa_mode(mode);
+        vm.lift(addr).ok()?;
+        vm.shared_groups.clear();
+        vm.code.flush_code();
+        let versions = self.0.groups.borrow_mut().remove(&key)?;
+        self.0.resident.set(self.0.resident.get() - 1 - versions.others.len());
+        let group = Rc::try_unwrap(versions.first).ok()?;
+        let native = if hot { vm.jit.prepare_code(&group.blocks).ok() } else { None };
+        Some(PreparedLift { key, blocks: group.blocks, source: group.source, disassembly: group.disassembly, native })
+    }
+    pub fn accept(&self, item: PreparedLift) {
+        use std::collections::hash_map::Entry;
+        let mut groups = self.0.groups.borrow_mut();
+        if self.0.resident.get() >= MAX_GROUPS { return; }
+        match groups.entry(item.key) {
+            Entry::Occupied(slot) => {
+                if let Some(g) = slot.get().iter().find(|g| g.source == item.source && g.matches(&item.blocks, 0))
+                    && item.native.is_some() && g.native.get().is_none() {
+                    g.prepared.replace(item.native);
+                }
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(Versions::new(Rc::new(CachedGroup { native_slot:None, source:item.source, blocks:item.blocks, disassembly:item.disassembly, code:self.0.code.clone(), native:Cell::new(None), prepared:RefCell::new(item.native), saved_native:Default::default(), async_queued:Cell::new(false), compile_failed:Cell::new(false) })));
+                self.0.resident.set(self.0.resident.get()+1);
+            }
+        }
+    }
+    pub fn has_archive(&self) -> bool { self.0.archive.borrow().is_some() }
+    pub fn use_archive(&self, archive: LiftArchive) { *self.0.archive.borrow_mut() = Some(archive); }
+    pub fn use_native_image(&self, image: Arc<icicle_jit::NativeImage>) {
+        *self.0.code.native_image.borrow_mut() = Some(image.clone());
+        if let Some(jit) = self.0.code.jit.borrow_mut().as_mut() {
+            jit.set_native_image(image);
+        }
+    }
+    pub fn has_native_image(&self) -> bool {
+        self.0.code.native_image.borrow().is_some()
+    }
+    pub fn enable_persistence(&self, enable: bool) {
+        self.0.code.persist.set(enable);
+    }
+    pub fn dirty_counts(&self) -> (usize, usize) {
+        (self.0.dirty_lifts.get(), self.0.code.dirty_native.get())
+    }
+    pub fn stats(&self) -> (usize, usize, usize, usize) {
+        (
+            self.0.resident.get(),
+            self.0.code.image_hits.get(),
+            self.0.code.async_hits.get(),
+            self.0.code.sync_compiles.get(),
+        )
+    }
+    pub fn export_cache(
+        &self,
+        ir_path: &Path,
+        native_path: &Path,
+        identity: [u8; 32],
+    ) -> anyhow::Result<(usize, usize)> {
+        self.collect_async_compiled_limit(usize::MAX);
+        let archive = self.0.archive.borrow();
+        let old_image = self.0.code.native_image.borrow();
+        let groups = self.0.groups.borrow();
+        archive::export_merged(
+            archive.as_ref(),
+            old_image.as_deref(),
+            &groups,
+            ir_path,
+            native_path,
+            identity,
+        )
+    }
+    pub fn export_precompiled(
+        existing_archive: Option<&LiftArchive>,
+        existing_image: Option<&icicle_jit::NativeImage>,
+        entries: Vec<CompiledCacheEntry>,
+        ir_path: &Path,
+        native_path: &Path,
+        identity: [u8; 32],
+    ) -> anyhow::Result<(usize, usize)> {
+        archive::export_precompiled(
+            existing_archive,
+            existing_image,
+            entries,
+            ir_path,
+            native_path,
+            identity,
+        )
+    }
+    pub fn register_native_override(&self, key: BlockKey, func: icicle_jit::JitFunction) {
+        self.0.native_overrides.borrow_mut().insert(key, func);
+    }
+    pub fn native_override(&self, key: BlockKey) -> Option<icicle_jit::JitFunction> {
+        self.0.native_overrides.borrow().get(&key).copied()
+    }
+    pub fn start_async_compiler(&self, template: Arc<VmTemplate>, config: cpu::Config) {
+        let mut slot = self.0.async_pool.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(AsyncCompilePool::start(template, config));
+        }
+    }
+    pub(super) fn enqueue_async(&self, addr: u64, ctx: u64, group: &CachedGroup) {
+        if group.async_queued.get()
+            || group.native.get().is_some()
+            || group.native_slot.is_some()
+            || group.prepared.borrow().is_some()
+            || group.compile_failed.get()
+        {
+            return;
+        }
+        let pool = self.0.async_pool.borrow();
+        let Some(tx) = pool.as_ref().and_then(|p| p.tx.as_ref()) else {
+            return;
+        };
+        let job = CompileJob {
+            addr,
+            ctx,
+            source: group.source.clone(),
+            blocks: group.blocks.clone(),
+        };
+        if tx.try_send(job).is_ok() {
+            group.async_queued.set(true);
+        }
+    }
+    pub fn collect_async_compiled(&self) {
+        self.collect_async_compiled_limit(128);
+    }
+    fn collect_async_compiled_limit(&self, limit: usize) {
+        let pool = self.0.async_pool.borrow();
+        let Some(pool) = pool.as_ref() else {
+            return;
+        };
+        let groups = self.0.groups.borrow();
+        for res in pool.rx.try_iter().take(limit) {
+            if let Some(versions) = groups.get(&(res.addr, res.ctx)) {
+                if let Some(g) = versions.iter().find(|g| g.source == res.source) {
+                    if g.native.get().is_none() && g.prepared.borrow().is_none() {
+                        g.prepared.replace(Some(res.code));
+                        if self.0.code.persist.get() {
+                            self.0.code.dirty_native.set(self.0.code.dirty_native.get() + 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pub fn record_to(&self, file: std::fs::File) { *self.0.recording.borrow_mut() = Some(std::io::BufWriter::new(file)); }
+    pub(super) fn restore(
+        &self,
+        cpu: &mut Cpu,
+        table: &mut BlockTable,
+        addr: u64,
+        context: u64,
+    ) -> Option<(BlockGroup, Rc<CachedGroup>)> {
+        let key=(addr,context);
+        let mut groups = self.0.groups.borrow_mut();
+        let cached = if let Some(versions) = groups.get(&key) {
+            versions.matching(cpu,addr,table)
+        } else {
+            let native_image = self.0.code.native_image.borrow();
+            let versions = self.0.archive.borrow_mut().as_mut()?.get(
+                addr,
+                context,
+                self.0.code.clone(),
+                native_image.as_deref(),
+            )?;
+            let matched = versions.matching(cpu,addr,table);
+            let total = self.0.resident.get() + 1 + versions.others.len();
+            if total <= MAX_GROUPS {
+                groups.insert(key,versions);
+                self.0.resident.set(total);
+            }
+            matched
+        }?;
+        drop(groups);
+        let len = cached.source.len();
+        let start = table.blocks.len();
+        for mut block in cached.blocks.iter().cloned() {
+            map_internal_targets(&mut block.exit, |id| start + id);
+            table.blocks.push(block);
+        }
+        table.disasm.extend(cached.disassembly.iter().cloned());
+        let group = BlockGroup {
+            blocks: (start, table.blocks.len()),
+            start: addr,
+            end: addr + len as u64,
+        };
+        Some((group, cached))
+    }
+    pub(super) fn save(
+        &self,
+        cpu: &mut Cpu,
+        table: &BlockTable,
+        key: BlockKey,
+        context: u64,
+        group: BlockGroup,
+        region_end: u64,
+    ) -> Option<Rc<CachedGroup>> {
+        let mut cache = self.0.groups.borrow_mut();
+        if self.0.resident.get() >= MAX_GROUPS
+            || group.start != key.vaddr
+            || group.end > region_end
+            || !(1..=512).contains(&group.end.saturating_sub(group.start))
+        {
+            return None;
+        }
+        let first = group.blocks.0;
+        let blocks = &table.blocks[group.range()];
+        for b in blocks {
+            let safe = |t: Target| match t {
+                Target::Invalid(..) => false,
+                Target::Internal(i) => group.range().contains(&i),
+                Target::External(_) => true,
+            };
+            match b.exit {
+                BlockExit::Jump { target } if !safe(target) => return None,
+                BlockExit::Branch {
+                    target,
+                    fallthrough,
+                    ..
+                } if !safe(target) || !safe(fallthrough) => return None,
+                _ => {}
+            }
+        }
+        let mut source = vec![0; (group.end - group.start) as usize];
+        cpu.mem
+            .read_bytes(group.start, &mut source, mem::perm::NONE)
+            .ok()?;
+        let disassembly = blocks
+            .iter()
+            .flat_map(|b| b.instructions())
+            .filter_map(|(addr, _)| {
+                let k = key.with_vaddr(addr);
+                table.disasm.get(&k).map(|text| (k, text.clone()))
+            })
+            .collect();
+        let mut blocks = blocks.to_vec();
+        for block in &mut blocks {
+            map_internal_targets(&mut block.exit, |id| id - first);
+        }
+        let cached = Rc::new(CachedGroup {
+            native_slot:None,
+            source,
+            blocks,
+            disassembly,
+            code: self.0.code.clone(),
+            native: Cell::new(None),
+            prepared: Default::default(),
+            saved_native: Default::default(),
+            async_queued: Cell::new(false),
+            compile_failed: Cell::new(false),
+        });
+        use std::collections::hash_map::Entry;
+        match cache.entry((key.vaddr, context)) {
+            Entry::Occupied(mut occupied) => {
+                if let Some(previous)=occupied.get().iter().find(|g| g.source==cached.source && g.matches(&cached.blocks,0)) {
+                    return Some(previous.clone());
+                }
+                occupied.get_mut().others.push(cached.clone());
+            }
+            Entry::Vacant(vacant) => {vacant.insert(Versions::new(cached.clone()));}
+        }
+        self.0.resident.set(self.0.resident.get()+1);
+        self.0.dirty_lifts.set(self.0.dirty_lifts.get()+1);
+        if let Some(file)=self.0.recording.borrow_mut().as_mut(){archive::record(file,key.vaddr,context,&cached);}
+        Some(cached)
+    }
+}

@@ -1,0 +1,19 @@
+{
+  "name": "alumina",
+  "productName": "Alumina",
+  "version": "0.4.4",
+  "license": "UNLICENSED",
+  "private": true,
+  "description": "Alumina combines ARM binary translation with a Darwin compatibility layer for classic 32-bit iOS userland.",
+  "scripts": {
+    "start": "python3 rust-runtime/tools/run-local.py",
+    "build": "cargo build --release --locked --manifest-path rust-runtime/Cargo.toml",
+    "test": "cargo test --release --locked --manifest-path rust-runtime/Cargo.toml",
+    "check": "npm test",
+    "smoke": "python3 rust-runtime/tools/run-local.py --ui-smoke",
+    "package": "python3 rust-runtime/tools/build-host.py",
+    "dist": "npm run package",
+    "prebuild": "python3 rust-runtime/tools/stop-macos-runtime.py",
+    "pretest": "python3 rust-runtime/tools/stop-macos-runtime.py"
+  }
+}

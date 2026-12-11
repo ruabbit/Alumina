@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>Label</key><string>dev.armv7.netconfig</string>
+    <key>ProgramArguments</key><array><string>/Developer/host/netconfig</string></array>
+    <key>RunAtLoad</key><true/>
+    <key>StandardOutPath</key><string>/dev/console</string>
+    <key>StandardErrorPath</key><string>/dev/console</string>
+</dict></plist>

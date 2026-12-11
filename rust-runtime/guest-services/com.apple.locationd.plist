@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>ThrottleInterval</key>
+	<integer>3</integer>
+	<key>JetsamProperties</key>
+	<dict>
+		<key>JetsamPriority</key>
+		<integer>-49</integer>
+		<key>JetsamMemoryLimit</key>
+		<integer>2500</integer>
+	</dict>
+	<key>StartInterval</key>
+	<integer>86400</integer>
+	<key>POSIXSpawnType</key>
+	<string>Interactive</string>
+	<key>MachServices</key>
+	<dict>
+		<key>com.apple.locationd.simulation</key>
+		<true/>
+		<key>com.apple.locationd.spi</key>
+		<true/>
+		<key>com.apple.locationd.synchronous</key>
+		<true/>
+		<key>com.apple.locationd.registration</key>
+		<true/>
+	</dict>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+		<key>AfterInitialDemand</key>
+		<true/>
+	</dict>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/libexec/locationd</string>
+	</array>
+	<key>Label</key>
+	<string>com.apple.locationd</string>
+</dict>
+</plist>

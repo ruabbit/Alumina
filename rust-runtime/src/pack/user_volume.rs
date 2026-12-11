@@ -1,0 +1,225 @@
+use super::*;
+use std::io::{BufReader, BufWriter, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+type Attributes = (Value, u64, Option<String>, u32, [u32; 2], Option<[u64; 4]>, u32,
+                   std::collections::BTreeMap<String, Vec<u8>>, Option<usize>);
+
+pub(crate) struct UserVolume {
+    dir: PathBuf,
+    _lock: File,
+    // True when no saved volume existed, i.e. this boot creates it.
+    pub(crate) fresh: bool,
+}
+impl UserVolume {
+    pub(crate) fn open(dir: PathBuf, pack: &Pack) -> Result<Self> {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+        let lock = File::options().create(true).truncate(false).write(true).mode(0o600).open(dir.join("user-volume.lock"))?;
+        lock.try_lock().context("cannot acquire this iPhone's data volume for writing")?;
+        let mut volume = Self { dir, _lock: lock, fresh: true };
+        match File::open(volume.dir.join("user-volume.bin")) {
+            Ok(file) => {
+                Self::restore(BufReader::new(file), pack).context("read iPhone data volume")?;
+                volume.fresh = false;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        Ok(volume)
+    }
+    fn restore(mut input: impl Read, pack: &Pack) -> Result<()> {
+        let mut magic = [0; 8];
+        input.read_exact(&mut magic)?;
+        ensure!(&magic == b"N94DATA1", "unknown data volume format");
+        loop {
+            let mut len = [0; 4];
+            input.read_exact(&mut len)?;
+            let len = u32::from_le_bytes(len) as usize;
+            if len == 0 { break; }
+            ensure!(len <= 16 << 20, "oversized vnode metadata");
+            let mut raw = vec![0; len];
+            input.read_exact(&mut raw)?;
+            let (path, record): (String, Option<Attributes>) = serde_json::from_slice(&raw)?;
+            ensure!(persistent(&path), "invalid data volume path");
+            let node = if let Some((meta, inode, original, flags, owner, times, protection_class, xattrs, size)) = record {
+                ensure!(meta[0] == path && (meta[1] == "f" || meta[1] == "d" || meta[1] == "l"), "invalid vnode");
+                let bytes = if let Some(size) = size {
+                    ensure!(meta[1] == "f" && num(&meta[4])? == size && size <= 512 << 20, "invalid file size");
+                    let mut bytes = vec![0; size.next_multiple_of(4096)];
+                    input.read_exact(&mut bytes[..size])?;
+                    Some(crate::shared::SharedBytes::new(bytes))
+                } else { None };
+                pack.next_inode.set(pack.next_inode.get().max(inode.checked_add(1).context("invalid inode")?));
+                let node = Rc::new(RefCell::new(Vnode { meta, inode, changes: [0; 7], original, flags, owner, times, protection_class, xattrs, bytes,
+                    mount: Some(pack.data_mounted.clone()), linked: true, locks: vec![], record_locks: vec![] }));
+                pack.data_nodes.borrow_mut().push(Rc::downgrade(&node));
+                Some(node)
+            } else { None };
+            pack.overlay.borrow_mut().insert(path, node);
+        }
+        ensure!(input.read(&mut [0])? == 0, "extra data after volume");
+        Ok(())
+    }
+    pub(crate) fn save(&self, pack: &Pack) -> Result<()> {
+        if !pack.data_mounted.get() { return Ok(()); }
+        let pending = self.dir.join("user-volume.pending");
+        let file = File::options().create(true).truncate(true).write(true).mode(0o600).open(&pending)?;
+        let mut writer = BufWriter::new(file);
+        writer.write_all(b"N94DATA1")?;
+        for (path, node) in pack.overlay.borrow().iter().filter(|(p, _)| persistent(p)) {
+            let borrowed = node.as_ref().map(|n| n.borrow());
+            if borrowed.as_ref().is_some_and(|n| !matches!(n.meta[1].as_str(), Some("f" | "l" | "d"))) { continue; }
+            let bytes = borrowed.as_ref().filter(|n| n.meta[1] == "f").and_then(|n| n.bytes.as_ref())
+                .map(|b| b.borrow());
+            let record = borrowed.as_ref().map(|n| -> Result<_> {
+                let size = bytes.as_ref().map(|_| num(&n.meta[4])).transpose()?;
+                Ok((&n.meta, n.inode, &n.original, n.flags, n.owner, n.times, n.protection_class, &n.xattrs, size))
+            }).transpose()?;
+            let meta = serde_json::to_vec(&(path, record))?;
+            ensure!(meta.len() <= 16 << 20, "oversized vnode metadata");
+            writer.write_all(&(meta.len() as u32).to_le_bytes())?;
+            writer.write_all(&meta)?;
+            if let Some(bytes) = bytes {
+                let size = num(&borrowed.as_ref().unwrap().meta[4])?;
+                writer.write_all(bytes.get(..size).context("incomplete file backing")?)?;
+            }
+        }
+        writer.write_all(&0u32.to_le_bytes())?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        fs::rename(pending, self.dir.join("user-volume.bin"))?;
+        File::open(&self.dir)?.sync_all()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reopen_preserves_private_files_and_excludes_live_sockets() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("n94-volume-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let result = (|| -> Result<()> {
+            let mut pack = Pack::empty();
+            let volume = UserVolume::open(dir.clone(), &pack)?;
+            ensure!(UserVolume::open(dir.clone(), &pack).is_err());
+            for path in ["/private", "/private/var", "/private/var/mobile"] { pack.create(path,"d",0o755).unwrap(); }
+            let node = pack.create("/private/var/mobile/test", "f", 0o600).unwrap();
+            pack.write_node(&node, 0, b"roundtrip")?;
+            pack.rename("/private/var/mobile/test", "/private/var/mobile/renamed").unwrap();
+            pack.create("/private/var/mobile/socket", "s", 0o600).unwrap();
+            volume.save(&pack)?;
+            drop(volume);
+            let mut next = Pack::empty();
+            let _opened = UserVolume::open(dir.clone(), &next)?;
+            assert_eq!(&*next.file("/private/var/mobile/renamed")?, b"roundtrip");
+            assert!(next.stat("/private/var/mobile/socket").is_none());
+            assert!(next.stat("/private/var/mobile/test").is_none());
+            Ok(())
+        })();
+        fs::remove_dir_all(dir)?;
+        result
+    }
+
+    #[test]
+    fn volume_rejects_system_identity_paths_and_preserves_preferences_and_lockdown() -> Result<()> {
+        for rejected in [
+            "/System/Library/CoreServices/SpringBoard.app/N94DEV.plist",
+            "/System/Library/CoreServices/SpringBoard.app/N94AP.plist",
+            "/private/var/../System/Library/CoreServices/SpringBoard.app/N94DEV.plist",
+            "/private/var/mobile/../run/lockdown.sock",
+            "/private/var/run/lockdown.sock",
+            "/private/var/tmp/x",
+            "/private/var/mobile/",
+            "/private/var//mobile/a",
+        ] {
+            assert!(!persistent(rejected), "unexpectedly accepted {rejected}");
+        }
+        for bad_path in [
+            "/System/Library/CoreServices/SpringBoard.app/N94DEV.plist",
+            "/private/var/../System/Library/CoreServices/SpringBoard.app/N94DEV.plist",
+        ] {
+            let mut blob = b"N94DATA1".to_vec();
+            let meta = serde_json::to_vec(&(bad_path, Option::<Attributes>::None))?;
+            blob.extend((meta.len() as u32).to_le_bytes());
+            blob.extend(meta);
+            blob.extend(0u32.to_le_bytes());
+            assert!(UserVolume::restore(blob.as_slice(), &Pack::empty()).is_err());
+        }
+
+        let dir = std::env::temp_dir().join(format!("n94-volume-identity-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let result = (|| -> Result<()> {
+            let mut pack = Pack::empty();
+            let volume = UserVolume::open(dir.clone(), &pack)?;
+            for path in [
+                "/private",
+                "/private/var",
+                "/private/var/mobile",
+                "/private/var/mobile/Library",
+                "/private/var/mobile/Library/Preferences",
+                "/private/var/root",
+                "/private/var/root/Library",
+                "/private/var/root/Library/Lockdown",
+                "/private/var/root/Library/Lockdown/activation_records",
+            ] {
+                pack.create(path, "d", 0o755).unwrap();
+            }
+            let pref = pack
+                .create("/private/var/mobile/Library/Preferences/com.apple.preferences.plist", "f", 0o600)
+                .unwrap();
+            pref.borrow_mut().owner = [501, 501];
+            pack.write_node(&pref, 0, b"guest-pref")?;
+
+            let ark = pack
+                .create("/private/var/root/Library/Lockdown/data_ark.plist", "f", 0o644)
+                .unwrap();
+            pack.write_node(&ark, 0, b"lockdown-ark")?;
+
+            let record = pack
+                .create("/private/var/root/Library/Lockdown/activation_records/activation_record.plist", "f", 0o600)
+                .unwrap();
+            {
+                let mut v = record.borrow_mut();
+                v.owner = [0, 0];
+                v.protection_class = 3;
+                v.xattrs.insert("com.apple.test".into(), b"meta".to_vec());
+            }
+            pack.write_node(&record, 0, b"valid-record")?;
+
+            volume.save(&pack)?;
+            drop(volume);
+
+            let mut next = Pack::empty();
+            let _opened = UserVolume::open(dir.clone(), &next)?;
+            assert_eq!(
+                &*next.file("/private/var/mobile/Library/Preferences/com.apple.preferences.plist")?,
+                b"guest-pref"
+            );
+            assert_eq!(
+                next.node("/private/var/mobile/Library/Preferences/com.apple.preferences.plist")
+                    .unwrap()
+                    .borrow()
+                    .owner,
+                [501, 501]
+            );
+            assert_eq!(&*next.file("/private/var/root/Library/Lockdown/data_ark.plist")?, b"lockdown-ark");
+            assert_eq!(
+                &*next.file("/private/var/root/Library/Lockdown/activation_records/activation_record.plist")?,
+                b"valid-record"
+            );
+            let restored = next
+                .node("/private/var/root/Library/Lockdown/activation_records/activation_record.plist")
+                .unwrap();
+            assert_eq!(restored.borrow().protection_class, 3);
+            assert_eq!(
+                restored.borrow().xattrs.get("com.apple.test").map(Vec::as_slice),
+                Some(b"meta".as_slice())
+            );
+            Ok(())
+        })();
+        fs::remove_dir_all(dir)?;
+        result
+    }
+}

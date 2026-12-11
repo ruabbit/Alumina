@@ -1,0 +1,9 @@
+[package]
+name = "sleigh-runtime"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+pcode = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ef9019a6673df43198d6af543f571c1dadd85296" }
+sleigh-parse = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ef9019a6673df43198d6af543f571c1dadd85296" }
+ahash = "0.8.12"

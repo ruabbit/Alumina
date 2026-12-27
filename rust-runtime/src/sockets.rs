@@ -42,13 +42,40 @@ impl Machine {
         if std::env::var_os("ARMV7_TRACE_SOCKETS").is_some()&&matches!(id,27|28|104|106|98|31|32){eprintln!("pid={} {} socket call {id} fd={fd} family={} local={} peer={}",self.process.pid,self.program,sock.socket_family,sock.bound.borrow(),sock.peer_name.borrow());}
         let value = match id {
             104 | 98 | 409 => {
+                if sock.socket_family == 32 && sock.socket_type == 2 {
+                    if id == 104 {
+                        err!(45)
+                    }
+                    if c < 32 {
+                        err!(22)
+                    }
+                    let addr = self.read(b, 32)?;
+                    if addr[1] != 32 {
+                        err!(47)
+                    }
+                    let sysaddr = u16::from_le_bytes([addr[2], addr[3]]);
+                    if addr[0] != 32 || sysaddr != 2 {
+                        err!(22)
+                    }
+                    let sc_id = u32::from_le_bytes([addr[4], addr[5], addr[6], addr[7]]);
+                    if sc_id != 1 {
+                        err!(2)
+                    }
+                    if sock.endpoint.get().is_some() {
+                        err!(56)
+                    }
+                    let (user, kernel) = Endpoint::pair(true);
+                    let _ = sock.endpoint.set(user);
+                    let _ = sock.control_kernel.set(kernel);
+                    return Ok(Some((0, false)));
+                }
                 if sock.socket_family != 1 {
                     err!(47)
                 }
                 if !(3..=255).contains(&c) {
                     err!(22)
                 }
-                let addr = self.read(b, c as usize)?;
+                let Ok(addr) = self.read(b, c as usize) else { err!(14) };
                 if addr[1] > 1 {
                     err!(47)
                 }
@@ -181,7 +208,7 @@ impl Machine {
                 if e > 4096 {
                     err!(22)
                 }
-                let value = self.read(d, e as usize)?;
+                let Ok(value) = self.read(d, e as usize) else { err!(14) };
                 if b == 0xffff {
                     if c == 0x1101 { err!(22) }
                     if c == 0x1100 {
@@ -239,7 +266,8 @@ impl Machine {
                 if send {
                     let mut bytes = vec![];
                     for (addr, len) in vectors {
-                        bytes.extend(self.read(addr, len as usize)?)
+                        let Ok(part) = self.read(addr, len as usize) else { err!(14) };
+                        bytes.extend(part)
                     }
                     let mut rights = vec![];
                     if ctrl != 0 {
@@ -265,6 +293,9 @@ impl Machine {
                     }
                     if let Err(n) = ep.attach(rights) {
                         err!(n)
+                    }
+                    if sock.socket_family == 32 && sock.socket_type == 2 {
+                        return Ok(Some((total as u32, false)));
                     }
                     if let Err(n) = ep.write(&bytes) {
                         err!(n)

@@ -48,7 +48,8 @@ def main():
                 time.sleep(.08)
             if text == 'frame':
                 raw = out / f'view-{step}.rgba'
-                picture = Image.frombytes('RGBA', (640, 960), raw.read_bytes()).convert('RGB')
+                pixels = raw.read_bytes()  # 640 pixels wide; the height depends on the model
+                picture = Image.frombytes('RGBA', (640, len(pixels) // 2560), pixels).convert('RGB')
                 raw.unlink()
                 return picture
 

@@ -24,6 +24,42 @@ pub(crate) fn install(m: &mut Machine, file: &[u8]) -> Result<()> {
             0x130bcu32,
             "749c7e3f7e197fb4253ea7c17b358f8aa7d793ae5be979798c120a2acd779e4e",
         ),
+        Device::IPhone3_1 => (
+            0x13d3cusize,
+            82625usize,
+            0x130bcu32,
+            "3f9200fb60ec095920d898247a4e48559283cd783081388f221528b2d00609da",
+        ),
+        Device::IPhone3_2 => (
+            0x13d38usize,
+            82631usize,
+            0x130bcu32,
+            "b8436866182ee007fe25350b0ec7e5e37bdcc81833d97e54a26f4ce172f10c96",
+        ),
+        Device::IPhone3_3 => (
+            0x13d3cusize,
+            82625usize,
+            0x130bcu32,
+            "e7430890d89fec71c7df9c4b5886ff71e8550ee1ac3580434b4502c3b7d16bfd",
+        ),
+        Device::IPhone5_1 => (
+            0x137ccusize,
+            84020usize,
+            0x130bcu32,
+            "491b1f4208fa111916f44136a8756225af41c2ca184c4bb06b17c0cc574fcb01",
+        ),
+        Device::IPhone5_2 => (
+            0x137ccusize,
+            84020usize,
+            0x130bcu32,
+            "a39e2c3d24d0178b7ed4a790e46a8a05fca90cc605e2a676389087c7444a445a",
+        ),
+        Device::IPod5_1 => (
+            0x13a9cusize,
+            83297usize,
+            0x130bcu32,
+            "467e0f0fb2c395e5b8fe845840145a6e4d4f077a512f0f94a3f98aa5d74d83cf",
+        ),
     };
     const GUEST: u32 = 0x30000000;
     const DIR: &str = "/System/Library/LaunchDaemons";

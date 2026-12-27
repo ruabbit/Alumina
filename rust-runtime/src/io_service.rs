@@ -1,5 +1,5 @@
 use crate::{
-    display::{BGRA, HEIGHT, WIDTH},
+    display::{BGRA, ScreenSize},
     iokit::{mig_string, xml_data},
     machine::Machine,
     macho::word,
@@ -10,6 +10,13 @@ use std::collections::BTreeMap;
 pub(crate) const DEVICE_UUID: [u8; 16] = [
     0x7e, 0x11, 0xa1, 0xde, 0x00, 0x05, 0x4e, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
 ];
+static ACTIVE_DEVICE_UUID: std::sync::RwLock<[u8; 16]> = std::sync::RwLock::new(DEVICE_UUID);
+pub(crate) fn set_device_uuid(uuid: [u8; 16]) {
+    *ACTIVE_DEVICE_UUID.write().unwrap() = uuid;
+}
+pub(crate) fn device_uuid() -> [u8; 16] {
+    *ACTIVE_DEVICE_UUID.read().unwrap()
+}
 const BAD: u32 = 0xe00002c2;
 const ABSENT: u32 = 0xe00002c0;
 const UNSUPPORTED: u32 = 0xe00002c7;
@@ -35,6 +42,8 @@ pub enum Service {
     MobileFileIntegrity,
     BasebandProvider,
     BasebandN94,
+    BasebandN90,
+    SerialMultiplexer,
     IpAppender,
     HsicBaseband,
     UsbArbitrator,
@@ -64,8 +73,10 @@ pub enum Service {
     ModemIf12,
     TrekDownloadDevice,
     TrekDownloadInterface,
+    /// CS35L19 amplifier on its own serial port (iPod touch 5).
+    SpeakerAmp,
 }
-  const NODES: [Service; 47] = [
+  const NODES: [Service; 50] = [
     Service::Root,
     Service::Platform,
     Service::Arm,
@@ -77,9 +88,9 @@ pub enum Service {
     Service::Power,
     Service::Battery,
     Service::KeyStore, Service::Hsic, Service::Wlan, Service::Uart3, Service::Bluetooth,
-    Service::MobileFileIntegrity, Service::BasebandProvider, Service::BasebandN94, Service::IpAppender, Service::HsicBaseband,
+    Service::MobileFileIntegrity, Service::BasebandProvider, Service::BasebandN94, Service::BasebandN90, Service::SerialMultiplexer, Service::IpAppender, Service::HsicBaseband,
     Service::UsbArbitrator,
-    Service::ModemPort, Service::ModemUsb, Service::ModemIf0, Service::ModemIf1, Service::ModemIf2, Service::ModemIf3, Service::ModemIf4, Service::ModemIf5, Service::ModemIf6, Service::ModemIf7, Service::ModemIf8, Service::ModemIf9, Service::ModemIf10, Service::ModemIf11, Service::ModemIf12, Service::TrekDownloadDevice, Service::TrekDownloadInterface, Service::AudioCodec, Service::EmbeddedCodec, Service::Voice, Service::BasebandVoice, Service::BasebandAudio, Service::CameraIsp, Service::WifiController, Service::WifiInterface, Service::NetworkStack,
+    Service::ModemPort, Service::ModemUsb, Service::ModemIf0, Service::ModemIf1, Service::ModemIf2, Service::ModemIf3, Service::ModemIf4, Service::ModemIf5, Service::ModemIf6, Service::ModemIf7, Service::ModemIf8, Service::ModemIf9, Service::ModemIf10, Service::ModemIf11, Service::ModemIf12, Service::TrekDownloadDevice, Service::TrekDownloadInterface, Service::AudioCodec, Service::EmbeddedCodec, Service::SpeakerAmp, Service::Voice, Service::BasebandVoice, Service::BasebandAudio, Service::CameraIsp, Service::WifiController, Service::WifiInterface, Service::NetworkStack,
 ];
 impl Service {
     fn modem_interface(self) -> Option<u8> {
@@ -101,8 +112,25 @@ impl Service {
         })
     }
     fn download(self) -> bool { matches!(self, Self::TrekDownloadDevice | Self::TrekDownloadInterface) }
+    /// `present` with only the iOS 5.1.1 two-stage QMI publication gate
+    /// (modem_usb::interface_present) left out; every other condition of
+    /// `present` still applies. Used solely to *register* a matching
+    /// notification made before the second stage, so the watch is kept and can
+    /// fire once the interface is published. Visibility itself stays gated by
+    /// `present`, and delivery re-checks the stage gate.
+    fn present_ignoring_stage(self, tree: &crate::iokit::DeviceTree, modem_boot_requested: bool, offline: bool, ios6: bool, download: bool) -> bool {
+        // Reuse every non-stage rule, then evaluate the staged modem rule without
+        // the interface stage gate.
+        if self.modem_function() && self.download() != download { return false; }
+        if !(self.modem_interface().is_some() || matches!(self, Self::ModemPort | Self::ModemUsb | Self::TrekDownloadDevice)) {
+            return self.present(tree, modem_boot_requested, offline, ios6, download);
+        }
+        if !offline && (self.modem_interface().is_some() || matches!(self, Self::ModemPort | Self::ModemUsb | Self::TrekDownloadDevice)) { return false; }
+        let up = modem_boot_requested && Self::HsicBaseband.tree_path(tree).and_then(|path| tree.find(path)).is_some();
+        up && self.download() == download
+    }
     fn modem_function(self) -> bool { self.class() == "IOUSBDevice" || self.modem_interface().is_some() }
-    fn audio_uid(self) -> Option<&'static str> { Some(match self { Self::EmbeddedCodec=>"Codec",Self::AudioCodec=>"HighlandPark",Self::Voice=>"Voice",Self::BasebandVoice=>"Baseband Voice",Self::BasebandAudio=>"Baseband",_=>return None }) }
+    fn audio_uid(self) -> Option<&'static str> { Some(match self { Self::EmbeddedCodec=>"Codec",Self::SpeakerAmp=>"Speaker",Self::AudioCodec=>"HighlandPark",Self::Voice=>"Voice",Self::BasebandVoice=>"Baseband Voice",Self::BasebandAudio=>"Baseband",_=>return None }) }
     fn audio(self) -> bool { self.audio_uid().is_some() }
     pub(crate) fn tree_path(self, tree: &crate::iokit::DeviceTree) -> Option<&'static str> {
         // N94 moved its HSIC children under usb-ehci in the iOS 6 restore tree;
@@ -141,13 +169,30 @@ impl Service {
         if self == Self::CameraIsp && Self::is_h3_isp(tree) {
             return "AppleH3CamIn";
         }
+        if self == Self::BasebandN94 && Self::is_n41_baseband(tree) {
+            return "AppleBasebandN41";
+        }
         self.class()
+    }
+    /// iPhone 5 (N41AP and N42AP trees both say `baseband,n41`). Its modem
+    /// uses the N94 nodes; see `modem_mdm9615` for what differs.
+    fn is_n41_baseband(tree: &crate::iokit::DeviceTree) -> bool {
+        tree.find("IODeviceTree:/baseband")
+            .and_then(|n| tree.property(n, "compatible", false))
+            .is_some_and(|bytes| bytes.split(|b| *b == 0).any(|s| s == b"baseband,n41"))
+    }
+    fn conforms_in(self, tree: &crate::iokit::DeviceTree, class: &str) -> bool {
+        if self == Self::BasebandN94 && Self::is_n41_baseband(tree) {
+            return matches!(class, "AppleBasebandN41" | "AppleBaseband" | "IOService" | "IORegistryEntry" | "IOObject");
+        }
+        self.conforms(class)
     }
     fn name_in(self, tree: &crate::iokit::DeviceTree) -> &'static str {
         match self {
             Self::Wlan if self.tree_path(tree) == Some("IODeviceTree:/arm-io/sdio") => "sdio",
             Self::Uart3 if self.tree_path(tree) == Some("IODeviceTree:/arm-io/uart1") => "uart1",
             Self::CameraIsp if Self::is_h3_isp(tree) => "AppleH3CamIn",
+            Self::BasebandN94 => self.class_in(tree),
             _ => self.name(),
         }
     }
@@ -179,11 +224,30 @@ impl Service {
         if key == "name" {
             return Some(json!(self.name_in(tree)));
         }
+        if Self::is_n41_baseband(tree) {
+            match (self, key) {
+                (Self::BasebandN94, "IOClass") => return Some(json!("AppleBasebandN41")),
+                (Self::BasebandN94, "CFBundleIdentifier") => return Some(json!("com.apple.driver.AppleBasebandN41")),
+                // The board's own blob is in its device tree.
+                (Self::BasebandProvider, "config") => return None,
+                (node, "idProduct") if node.modem_function() && !node.download() => {
+                    return Some(json!(crate::modem_mdm9615::PRODUCT_ID));
+                }
+                _ => {}
+            }
+        }
         self.property(key)
     }
     fn present(self, tree: &crate::iokit::DeviceTree, modem_boot_requested: bool, offline: bool, ios6: bool, download: bool) -> bool {
         if self.modem_function() && self.download() != download { return false; }
         if self == Self::NetworkStack { return ios6; }
+        // iPhone 5 has no baseband services at all until its modem is enabled.
+        if (self.modem_function() || matches!(self, Self::BasebandProvider | Self::BasebandN94 | Self::HsicBaseband | Self::ModemPort))
+            && Self::is_n41_baseband(tree)
+        {
+            if !offline { return false; }
+            if matches!(self, Self::BasebandProvider | Self::BasebandN94) { return true; }
+        }
         // iOS 6 CommCenter enables baseband USB enumeration through the
         // arbitrator that sits under usb-complex, before any QMI traffic.
         if self == Self::UsbArbitrator { return ios6 && Self::UsbArbitrator.tree_path(tree).and_then(|path| tree.find(path)).is_some(); }
@@ -194,12 +258,37 @@ impl Service {
         if ios6 && self == Self::ModemPort { return Self::HsicBaseband.tree_path(tree).and_then(|path| tree.find(path)).is_some(); }
         if !offline && (self.modem_interface().is_some() || matches!(self, Self::ModemPort | Self::ModemUsb | Self::TrekDownloadDevice | Self::HsicBaseband)) { return false; }
         if self.modem_interface().is_some() || matches!(self, Self::ModemPort | Self::ModemUsb | Self::TrekDownloadDevice) {
-            return modem_boot_requested && Self::HsicBaseband.tree_path(tree).and_then(|path| tree.find(path)).is_some();
+            let up = modem_boot_requested && Self::HsicBaseband.tree_path(tree).and_then(|path| tree.find(path)).is_some();
+            // iOS 5.1.1 brings the QMI interfaces up in two stages (see
+            // modem_usb::interface_present); the download function is not staged.
+            return up && (self.download() || self.modem_interface().is_none_or(|n| crate::modem_usb::interface_present(n)));
         }
-        if matches!(self, Self::BasebandProvider | Self::BasebandN94) {
+        if matches!(self, Self::BasebandN90 | Self::SerialMultiplexer) {
+            // Every iPhone 4 starts its virtual baseband only on request.
+            if !(offline || crate::modem_usb::enabled()) { return false; }
+            return tree.find("IODeviceTree:/baseband").and_then(|n| tree.property(n, "compatible", false))
+                .is_some_and(|bytes| bytes.split(|b| *b == 0).any(|s| s == b"baseband,n90"));
+        }
+        if self == Self::BasebandProvider {
+            let compat = tree.find("IODeviceTree:/baseband").and_then(|n| tree.property(n, "compatible", false));
+            if compat.is_some_and(|bytes| bytes.split(|b| *b == 0).any(|s| s == b"baseband,n90")) {
+                return true;
+            }
+            if !offline && !cfg!(target_os="macos") { return false; }
+            return compat.is_some_and(|bytes| bytes.split(|b| *b == 0).any(|s| s == b"baseband,n94"));
+        }
+        if self == Self::BasebandN94 {
             if !offline && !cfg!(target_os="macos") { return false; }
             return tree.find("IODeviceTree:/baseband").and_then(|n| tree.property(n, "compatible", false))
                 .is_some_and(|bytes| bytes.split(|b| *b == 0).any(|s| s == b"baseband,n94"));
+        }
+        if self == Self::SpeakerAmp { return tree.find("IODeviceTree:/arm-io/mca0/audio-speaker").is_some(); }
+        // iPhone 5 has neither the HighlandPark echo canceller nor a
+        // "audio-data,baseband" port beside its CS42L65 codec.
+        if matches!(self, Self::AudioCodec | Self::BasebandAudio)
+            && tree.find("IODeviceTree:/arm-io/i2s0/audio-codec").and_then(|n| tree.property(n, "compatible", false))
+                .is_some_and(|bytes| bytes.split(|b| *b == 0).any(|s| s == b"audio-data,cs42l65")) {
+            return false;
         }
         if matches!(self, Self::AudioCodec | Self::BasebandVoice | Self::BasebandAudio) {
             return tree.find("IODeviceTree:/baseband").is_some();
@@ -210,6 +299,8 @@ impl Service {
         match self {
             Self::NetworkStack => "IONetworkStack",
             Self::BasebandN94 => "AppleBasebandN94",
+            Self::BasebandN90 => "AppleBasebandN90",
+            Self::SerialMultiplexer => "AppleSerialMultiplexer",
             Self::UsbArbitrator => "AppleS5L8930XUSBArbitrator",
             Self::WifiController => "IO80211Controller",
             Self::WifiInterface => "IO80211Interface",
@@ -224,7 +315,7 @@ impl Service {
             Self::Hsic | Self::Wlan | Self::Uart3 | Self::Bluetooth | Self::Arm => "IOPlatformDevice",
             Self::AudioCodec => "HighlandParkAudioDevice",
             Self::CameraIsp => "AppleH4CamIn",
-            Self::EmbeddedCodec => "AppleEmbeddedAudioDevice",
+            Self::EmbeddedCodec | Self::SpeakerAmp => "AppleEmbeddedAudioDevice",
             Self::Voice | Self::BasebandVoice => "AppleSecondaryAudio",
             Self::BasebandAudio => "AppleBasebandAudio",
             Self::Panel => "AppleCLCD",
@@ -240,7 +331,7 @@ impl Service {
     }
     fn name(self) -> &'static str {
         match self {
-            Self::Voice => "Voice", Self::BasebandVoice=>"Baseband Voice",
+            Self::SpeakerAmp => "Speaker", Self::Voice => "Voice", Self::BasebandVoice=>"Baseband Voice",
             Self::HsicBaseband => "hsic-baseband",
             Self::WifiInterface => "en0",
             Self::ModemPort => "hsic-baseband@1200000",
@@ -277,7 +368,8 @@ impl Service {
             Self::ModemPort => Self::Hsic,
             interface if interface.modem_interface().is_some() => Self::ModemUsb,
             Self::IpAppender => Self::Resources,
-            Self::BasebandN94 => Self::BasebandProvider,
+            Self::BasebandN94 | Self::BasebandN90 => Self::BasebandProvider,
+            Self::SerialMultiplexer => Self::BasebandN90,
             Self::BasebandProvider => Self::Platform,
             Self::UsbArbitrator => Self::Platform,
             Self::Wlan => Self::Hsic, Self::Bluetooth => Self::Uart3,
@@ -294,6 +386,7 @@ impl Service {
             || class == "IOService" && self != Self::Root
             || self == Self::UsbArbitrator && matches!(class, "AppleS5L8930XUSBArbitrator" | "AppleEmbeddedUSBArbitrator" | "AppleARMIODevice")
             || self == Self::BasebandN94 && matches!(class, "AppleBaseband" | "AppleBasebandN92" | "AppleBasebandJ2")
+            || self == Self::BasebandN90 && matches!(class, "AppleBaseband" | "AppleBasebandN90")
             || class == "IOMobileFramebuffer" && matches!(self, Self::Panel | Self::Tv)
             || class == "IOPMPowerSource" && self == Self::Battery
     }
@@ -305,9 +398,24 @@ impl Service {
             if let Some(v)=AUDIO.get_or_init(||serde_json::from_str(include_str!("../audio-devices.json")).unwrap())[uid].get(key){return Some(v.clone());}
         }
         if let Some(number) = self.modem_interface() {
+            // Every interface carries the device-level idProduct like the real
+            // IOUSBFamily does (IOUSBLib's GetDeviceProduct reads it from here).
             let (class, subclass, protocol, endpoints) = crate::modem_usb::interface_fields(number);
             let fields = [1478, 36865, 1, u32::from(number), class.into(), subclass.into(), protocol.into(), endpoints.into()];
-            if key == "IOCFPlugInTypes" { return Some(json!({"2d9786c6-9ef3-11d4-ad51-000a27052861": "IOUSBFamily.kext/PlugIns/IOUSBLib.bundle"})); }
+            if key == "IOCFPlugInTypes" {
+                // Experiment (iOS 5.1.1 only, env-gated): the CommCenter ATCS stack
+                // queries the plug-in instance for interface type
+                // 56301df2-72de-404b-91ed-ed30bf705121; publishing it beside the
+                // stock type key tests whether CoreFoundation's lookup consults
+                // the service dictionary.
+                if crate::modem_usb::ios5_9b206() && std::env::var_os("ALUMINA_IOS5_PLUGIN_TYPE_56301DF2").is_some() {
+                    return Some(json!({
+                        "2d9786c6-9ef3-11d4-ad51-000a27052861": "IOUSBFamily.kext/PlugIns/IOUSBLib.bundle",
+                        "56301df2-72de-404b-91ed-ed30bf705121": "IOUSBFamily.kext/PlugIns/IOUSBLib.bundle"
+                    }));
+                }
+                return Some(json!({"2d9786c6-9ef3-11d4-ad51-000a27052861": "IOUSBFamily.kext/PlugIns/IOUSBLib.bundle"}));
+            }
             let keys = ["idVendor", "idProduct", "bConfigurationValue", "bInterfaceNumber", "bInterfaceClass", "bInterfaceSubClass", "bInterfaceProtocol", "bNumEndpoints"];
             if let Some(i) = keys.iter().position(|k| *k == key) { return Some(json!(fields[i])); }
         }
@@ -345,11 +453,11 @@ impl Service {
             (Self::MobileFileIntegrity, "CFBundleIdentifier") => json!("com.apple.driver.AppleMobileFileIntegrity"),
             (Self::MobileFileIntegrity, "IOResourceMatch") => json!("IOBSD"),
             (Self::MobileFileIntegrity, "IOUserClientClass") => json!("AppleMobileFileIntegrityUserClient"),
-            (Self::BasebandN94, "IOProviderClass") => json!("IOService"),
+            (Self::BasebandN94 | Self::BasebandN90, "IOProviderClass") => json!("IOService"),
             (Self::IpAppender, "IOProviderClass") => json!("IOResources"),
             (Self::IpAppender, "IOUserClientClass") => json!("AppleIPAppenderUserClient"),
             (Self::IpAppender, "CFBundleIdentifier") => json!("com.apple.driver.AppleIPAppender"),
-            (Self::BasebandN94, "IONameMatch") => json!("baseband"),
+            (Self::BasebandN94 | Self::BasebandN90, "IONameMatch") => json!("baseband"),
             // TelephonyBasebandGetMaximumBootupTime reads a CFData of at least
             // 24 bytes from the "baseband" service; +8 is maxBootupTime in ms.
             // The 36-byte blob is the retail iPhone4,1 value (9B206 readback).
@@ -364,14 +472,17 @@ impl Service {
             (Self::UsbArbitrator, "IONameMatch" | "IONameMatched") => json!("usb-complex,s5l8930x"),
             (Self::UsbArbitrator, "CFBundleIdentifier") => json!("com.apple.driver.AppleS5L8930XUSB"),
             (Self::UsbArbitrator, "IOMatchCategory") => json!("IODefaultMatchCategory"),
-            (Self::BasebandN94, "IOUserClientClass") => json!("AppleBasebandUserClient"),
+            (Self::BasebandN94 | Self::BasebandN90, "IOUserClientClass") => json!("AppleBasebandUserClient"),
             (Self::BasebandN94, "CFBundleIdentifier") => json!("com.apple.driver.AppleBasebandN94"),
+            (Self::BasebandN90, "CFBundleIdentifier") => json!("com.apple.driver.AppleBasebandN90"),
+            (Self::SerialMultiplexer, "IOProviderClass") => json!("AppleBasebandN90"),
+            (Self::SerialMultiplexer, "IONameMatch") => json!("AppleSerialMultiplexer"),
+            (Self::SerialMultiplexer, "IOUserClientClass") => json!("AppleSerialMultiplexerUserClient"),
+            (Self::SerialMultiplexer, "CFBundleIdentifier") => json!("com.apple.driver.AppleSerialMultiplexer"),
             (Self::CameraIsp,"IONameMatch"|"IONameMatched")=>json!("isp,s5l8940x"),
             (Self::CameraIsp,"IOProviderClass")=>json!("AppleARMIODevice"),
             (Self::CameraIsp,"CFBundleIdentifier")=>json!("com.apple.driver.AppleH4CameraInterface"),
             (Self::CameraIsp,"FirmwareLoaded"|"BackCameraActive"|"FrontCameraActive")=>json!(false),
-            (Self::Panel, "DisplayWidth") => json!(WIDTH),
-            (Self::Panel, "DisplayHeight") => json!(HEIGHT),
             (Self::Panel, "DisplayPipePlaneBaseAlignment") => json!({
                 "PlaneBaseAlignmentLinear": 64, "PlaneBaseAlignmentTiled": 4096
             }),
@@ -379,7 +490,6 @@ impl Service {
                 "StrideLinearHorizontal": 64, "StrideLinearVertical": 1,
                 "StrideTiledHorizontal": 256, "StrideTiledVertical": 16
             }),
-            (Self::Panel, "IOMFBMaxSrcPixels") => json!(1228800),
             (Self::Panel | Self::Tv, "IOMFBDisplayRefresh") => json!(60),
             (Self::Panel, "backlight-control") => json!(true),
             (Self::Panel, "IOMFBSupportsYCBCR") | (Self::Panel | Self::Tv, "swap_notify_trace") => {
@@ -480,7 +590,7 @@ impl Service {
             match k.as_str() {
                 "IOProviderClass" => {
                     criterion = true;
-                    if !v.as_str().is_some_and(|s| self.conforms(s)) {
+                    if !v.as_str().is_some_and(|s| self.conforms_in(tree, s)) {
                         return false;
                     }
                 }
@@ -550,6 +660,17 @@ fn inline_matching(request: &[u8], notification: bool) -> Option<&[u8]> {
     Some(matching_string(request, at, 512)?.0)
 }
 
+const PANEL_SIZE_KEYS: [&str; 3] = ["DisplayWidth", "DisplayHeight", "IOMFBMaxSrcPixels"];
+/// AppleCLCD properties that follow the model's panel.
+fn panel_size_property(screen: ScreenSize, key: &str) -> Option<Value> {
+    Some(match key {
+        "DisplayWidth" => json!(screen.width),
+        "DisplayHeight" => json!(screen.height),
+        // Two full-screen layers, as recorded for the 640 × 960 panel.
+        "IOMFBMaxSrcPixels" => json!(2 * screen.width * screen.height),
+        _ => return None,
+    })
+}
 fn property(buf: &[u8]) -> Option<Value> {
     let start = buf.iter().position(|c| *c == b'<')?;
     let buf = &buf[start..];
@@ -694,11 +815,19 @@ fn is_modem_service(s: Service) -> bool {
             | Service::ModemPort
             | Service::ModemUsb | Service::TrekDownloadDevice
             | Service::BasebandN94
+            | Service::BasebandN90
+            | Service::SerialMultiplexer
             | Service::BasebandProvider
             | Service::UsbArbitrator
     )
 }
 
+/// iOS 5.1.1 (loader switch): how long the programmed baseband takes to reboot
+/// into the AT/QMI personality after "programming complete".
+/// ALUMINA_IOS5_APPS_REBOOT_MS overrides it; the default is 200 ms.
+fn apps_reboot_ms() -> u64 {
+    std::env::var("ALUMINA_IOS5_APPS_REBOOT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(200)
+}
 fn loader_frame_digest(frame: &[u8]) -> u64 {
     frame.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
@@ -724,7 +853,13 @@ pub struct Devices {
     iterators: BTreeMap<u32, (Vec<RegistryEntry>, usize)>,
     late_matches: BTreeMap<u32, LateMatch>,
     // Subscribers present before the first offline modem boot, local to each task.
-    boot_interests: BTreeMap<u32, (u32, u32, [u32; 8])>,
+    boot_interests: BTreeMap<u32, (u32, u32, [u32; 8], u32)>,
+    // iOS 5.1.1 (loader switch): general interests held on the download function,
+    // told when the function leaves with the baseband's reset.
+    download_interests: BTreeMap<u32, (u32, u32, [u32; 8], u32)>,
+    // iOS 5.1.1 (loader switch): IOServiceTerminate monitors on the loader. The
+    // host's termination callback is what drops the stale device handle.
+    download_terminates: BTreeMap<u32, LateMatch>,
     clients: BTreeMap<u32, Client>,
     audio_owners: BTreeMap<u32,std::rc::Rc<AudioOwner>>,
 }
@@ -1020,6 +1155,15 @@ impl Devices {
             clock.last_sample=Some(sample);
         }
     }
+    pub fn next_vblank_ns(&self, now: u64, display_on: bool) -> Option<u64> {
+        if !display_on {
+            return None;
+        }
+        self.clients
+            .values()
+            .filter_map(|client| client.vblank.as_ref().map(|v| v.next.saturating_sub(now)))
+            .min()
+    }
     pub fn refresh(&mut self, now: u64, display_on: bool, can_send:impl Fn(u32)->bool, mut enqueue: impl FnMut(u32, Vec<u8>)) {
         for client in self.clients.values_mut() {
             if client.node==Some(Service::CameraIsp){
@@ -1070,6 +1214,10 @@ impl Devices {
             enqueue(port, bytes);
         }
     }
+}
+thread_local! {
+    static LAST_IF3_THIS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static USBLIB_BP_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 pub struct Reply {
     pub port: Option<u32>,
@@ -1255,6 +1403,23 @@ impl Machine {
         self.rights.copy_returned_right(port);
         port
     }
+    /// iOS 5.1.1 (loader switch): the programmed baseband reboots into the AT/QMI
+    /// personality. Until the reboot interval has passed nothing is enumerated
+    /// (see pump_modem_reboot), and the next power-on brings the modem up, never
+    /// the loader. Shared by the GO that follows a Sahara round and, with
+    /// ALUMINA_IOS5_SINGLE_PASS, by the last DONE reply itself.
+    fn finish_programming(&mut self) {
+        self.world.modem_sah_complete.set(true);
+        self.world.modem_download_mode.set(false);
+        // A real baseband needs a moment to reboot into the AT/QMI
+        // personality after "programming complete"; until then
+        // nothing is enumerated and the host's watchers of the
+        // loader handle its termination first.
+        self.world.pending_modem_boot.set(None);
+        self.world.modem_apps_reboot_at.set(Some(
+            self.world.clock.elapsed() + std::time::Duration::from_millis(apps_reboot_ms()),
+        ));
+    }
     fn retire_download_services(&mut self) {
         let generation = self.world.modem_usb_generation.get().wrapping_add(1);
         self.world.modem_usb_generation.set(generation);
@@ -1285,6 +1450,55 @@ impl Machine {
                 "bb-loader retired download registry ports generation={generation} ports={retired:?}"
             );
         }
+        // iOS 5.1.1: the function left with the baseband's reset, so its watchers
+        // get kIOMessageServiceIsTerminated (the same notification shape the
+        // baseband reset interest uses) instead of finding a dead handle later.
+        if crate::modem_usb::ios5_9b206() && crate::modem_usb::loader_stage_enabled() {
+            let interests = std::mem::take(&mut self.rights.devices.download_interests);
+            for (token, (provider, wake, reference, remote)) in interests {
+                if !self.rights.holds_io_notification(token) || !self.rights.can_receive(wake) { continue; }
+                let mut msg = vec![0x80001111, 88, remote, wake, 0, 53, 1, provider, 0, 17 << 16, 8, 160];
+                msg.extend(reference);
+                msg.extend([0xe0000010, 0]);
+                self.rights.retain_io_notification_right(token);
+                self.rights.retain_io_notification_right(provider);
+                self.rights.enqueue_kernel(wake, msg);
+                if std::env::var_os("ARMV7_TRACE_DEVICES").is_some() {
+                    eprintln!(
+                        "bb-loader terminated-interest guest_ms={} token={token:#x} provider={provider:#x} wake={wake:#x} remote={remote:#x}"
+                        , self.world.clock.elapsed().as_millis()
+                    );
+                }
+            }
+            // IOServiceAddMatchingNotification("IOServiceTerminate"): the host's
+            // callback (CommCenter 0x4d9660) takes the terminated loader port from
+            // the iterator, checks its locationID and releases the stale device.
+            let keys: Vec<u32> = self.rights.devices.download_terminates.keys().copied().collect();
+            for iter in keys {
+                if !self.rights.holds_io_notification(iter) || self.rights.kind(iter) != Some("ioIterator") {
+                    self.rights.devices.download_terminates.remove(&iter);
+                    continue;
+                }
+                let Some(watch) = self.rights.devices.download_terminates.get_mut(&iter) else { continue };
+                if !watch.armed { continue; }
+                let Some((entries, _)) = self.rights.devices.iterators.get_mut(&iter) else { continue };
+                entries.extend(watch.nodes.iter().copied());
+                watch.armed = false;
+                let wake_port = watch.wake_port;
+                let nodes = watch.nodes.clone();
+                let size = (8 + watch.reference_count) as u32 * 4;
+                let mut msg = vec![19 | (20 << 8), size, iter, wake_port, 0, 53, 0, 102];
+                msg.extend(&watch.reference[..watch.reference_count]);
+                self.rights.retain_io_notification_right(iter);
+                self.rights.enqueue_kernel(wake_port, msg);
+                if std::env::var_os("ARMV7_TRACE_DEVICES").is_some() {
+                    eprintln!(
+                        "bb-loader terminated-match guest_ms={} iter={iter} wake={wake_port} nodes={nodes:?}",
+                        self.world.clock.elapsed().as_millis()
+                    );
+                }
+            }
+        }
     }
     fn registry_port(&mut self, entry: RegistryEntry) -> u32 {
         match entry {
@@ -1300,7 +1514,38 @@ impl Machine {
         self.rights.copy_returned_right(port);
         port
     }
+    /// iOS 5.1.1 (loader switch): brings the rebooted baseband up as the AT/QMI
+    /// modem once its reboot interval has elapsed. Called every slice.
+    pub(crate) fn pump_modem_reboot(&mut self) {
+        if let Some(at) = self.world.modem_apps_reboot_at.get()
+            && self.world.clock.elapsed() >= at
+        {
+            self.world.modem_apps_reboot_at.set(None);
+            if std::env::var_os("ARMV7_TRACE_DEVICES").is_some() {
+                eprintln!("bb-loader reboot complete guest_ms={}: the AT/QMI modem enumerates", self.world.clock.elapsed().as_millis());
+            }
+            self.enumerate_offline_modem();
+            self.deliver_modem_matches();
+        }
+    }
     pub(crate) fn enumerate_offline_modem(&self) {
+        // iOS 5 powers the baseband from the stage itself (BasebandN94 1/7) and
+        // never sends StartDevice, so the experiment delay is armed here, at the
+        // one entry both builds use; see modem_usb::arm_enum_delay.
+        if crate::modem_usb::ios5_9b206() { crate::modem_usb::arm_enum_delay(); }
+        if crate::modem_usb::ios5_9b206() && std::env::var_os("ARMV7_TRACE_DEVICES").is_some() {
+            // Read-only: whether this power-on re-boots the USB functions (the
+            // modem is absent until the boot delay when the request was cleared)
+            // or finds them already up.
+            eprintln!(
+                "bb-enum guest_ms={} pending_was={:?} sah_complete={} download={} enum_delayed={}",
+                self.world.clock.elapsed().as_millis(),
+                self.world.pending_modem_boot.get().is_some(),
+                self.world.modem_sah_complete.get(),
+                self.world.modem_download_mode.get(),
+                crate::modem_usb::enum_delayed(),
+            );
+        }
         if self.world.pending_modem_boot.get().is_none() {
             self.world
                 .pending_modem_boot
@@ -1359,6 +1604,11 @@ impl Machine {
     }
     fn service_all_properties(&self, s: Service) -> Vec<u8> {
         let mut props = self.world.service_properties.borrow().clone();
+        if s == Service::Panel {
+            for key in PANEL_SIZE_KEYS {
+                props.entry((s as u32, key.to_owned())).or_insert_with(|| panel_size_property(self.screen_size(), key).unwrap());
+            }
+        }
         #[cfg(target_os = "macos")]
         if s == Service::WifiInterface {
             for key in ["IOControllerEnabled", "IOInterfaceFlags"] {
@@ -1419,10 +1669,26 @@ impl Machine {
                     .flatten()
                     .map(|v| json!(v))
             })
+            .or_else(|| (s == Service::Panel).then(|| panel_size_property(self.screen_size(), key)).flatten())
             .or_else(|| {
                 #[cfg(target_os = "macos")]
                 if s == Service::WifiInterface {
                     if let Some(value) = self.wifi_interface_property(key) { return Some(value); }
+                }
+                // iOS 5's CommCenter reaches the baseband's QMI and AT channels
+                // through IOUSBLib's device plugin interface on the HSIC device
+                // (createUSBController / ATCSUSBIPCDriver), never through a
+                // Trek download device as iOS 6 does. Advertise the same
+                // plugin type and user-client class the USB modem device
+                // carries so IOCreatePlugInInterfaceForService finds a factory.
+                if self.pack.build == "9B206" && matches!(s, Service::HsicBaseband | Service::BasebandN94) {
+                    match key {
+                        "IOCFPlugInTypes" => {
+                            return Some(json!({"9dc7b780-9ec0-11d4-a54f-000a27052861": "IOUSBFamily.kext/PlugIns/IOUSBLib.bundle"}));
+                        }
+                        "IOUserClientClass" => return Some(json!("IOUSBDeviceUserClientV2")),
+                        _ => {}
+                    }
                 }
                 s.property_in(&self.pack.tree, key)
             })
@@ -1477,16 +1743,16 @@ impl Machine {
         let pending = self.world.pending_modem_boot.get().is_some();
         let replay = self.world.modem_reenumeration_pending.get();
         if !self.rights.devices.boot_interests.is_empty() && pending {
-            for (token, (provider, wake, reference)) in std::mem::take(&mut self.rights.devices.boot_interests) {
+            for (token, (provider, wake, reference, remote)) in std::mem::take(&mut self.rights.devices.boot_interests) {
                 if !self.rights.holds_io_notification(token) || !self.rights.can_receive(wake) { continue; }
                 // Offline experiment: dispatch the listener's false edge when GetReset changes to false.
-                let mut msg = vec![0x80001111, 88, token, wake, 0, 53, 1, provider, 0, 17 << 16, 8, 160];
+                let mut msg = vec![0x80001111, 88, remote, wake, 0, 53, 1, provider, 0, 17 << 16, 8, 160];
                 msg.extend(reference);
                 msg.extend([0xe3ff8001, 0]);
                 self.rights.retain_io_notification_right(token);
                 self.rights.retain_io_notification_right(provider);
                 self.rights.enqueue_kernel(wake, msg);
-                if std::env::var_os("ARMV7_TRACE_DEVICES").is_some() { eprintln!("bb-reset-interest program={} callback={:#x}", self.program, reference[1]); }
+                if std::env::var_os("ARMV7_TRACE_DEVICES").is_some() { eprintln!("bb-reset-interest program={} callback={:#x} wake={wake:#x} remote={remote:#x}", self.program, reference[1]); }
             }
         }
         self.deliver_modem_indications();
@@ -1523,7 +1789,11 @@ impl Machine {
             let download = self.world.modem_download_mode.get();
             let before = entries.len();
             watch.nodes.retain(|n| match n {
-                RegistryEntry::Service(s) if s.download() == download => { entries.push(*n); false },
+                // A second-stage QMI interface registered ahead of publication stays
+                // in the watch until bb-qmi-staged publishes it; the download
+                // function follows modem_download_mode.
+                RegistryEntry::Service(s) if s.download() == download
+                    && (s.download() || s.modem_interface().is_none_or(crate::modem_usb::interface_present)) => { entries.push(*n); false },
                 _ => true,
             });
             let armed_and_drained = notify;
@@ -1596,6 +1866,7 @@ impl Machine {
         p: u32,
         b: &[u8],
     ) -> Result<Option<Reply>> {
+        crate::modem_usb::set_ios5_9b206(self.pack.build == "9B206");
         // iOS 6 inserts io_connect_method_var_output before the two
         // single-service lookups in the IOKit MIG subsystem.
         let bb_trace = (self.program.contains("/CommCenter") || self.program.ends_with("/locationd")) && std::env::var_os("ARMV7_TRACE_DEVICES").is_some();
@@ -1659,9 +1930,16 @@ impl Machine {
                     Vec::new()
                 };
                 let registration = if self.world.offline_modem && matches!(id, 2849 | 2859) {
+                    let staged: bool = crate::modem_usb::ios5_9b206() && self.world.offline_modem;
                     let late: Vec<_> = NODES.into_iter().filter(|n| {
                         !nodes.contains(n) && n.modem_function() && (!n.download() || self.pack.ios6())
-                            && n.present(&self.pack.tree, true, true, self.pack.ios6(), n.download()) && n.matches(&dict, &self.pack.tree)
+                            // iOS 5.1.1 publishes the QMI interfaces in two stages; a watch
+                            // made before the second stage must still be registered (it
+                            // fires once the interface is published), so only that stage gate
+                            // is bypassed here. iOS 6 never stages and is unchanged.
+                            && (if staged { n.present_ignoring_stage(&self.pack.tree, true, true, self.pack.ios6(), n.download()) }
+                                else { n.present(&self.pack.tree, true, true, self.pack.ios6(), n.download()) })
+                            && n.matches(&dict, &self.pack.tree)
                     }).map(RegistryEntry::Service).collect();
                     let start = if ool { 60 } else { 48 };
                     if std::env::var_os("ARMV7_TRACE_DEVICES").is_some() && !late.is_empty() {
@@ -1701,8 +1979,46 @@ impl Machine {
                         })
                     })
                 } else { None };
+                // iOS 5.1.1 (loader switch): IOServiceAddMatchingNotification with
+                // "IOServiceTerminate" watches the loader the host opened. The
+                // initial iterator stays empty; when the loader leaves, the matched
+                // download functions arrive through it and its callback drops the
+                // stale device handle.
+                let terminate = if self.world.offline_modem && crate::modem_usb::ios5_9b206()
+                    && crate::modem_usb::loader_stage_enabled() && matches!(id, 2849 | 2859)
+                {
+                    let start = if ool { 60 } else { 48 };
+                    'migrate_terminate: {
+                        let Some((ty, end)) = mig_string(b, start) else { break 'migrate_terminate None };
+                        if ty != "IOServiceTerminate" { break 'migrate_terminate None; }
+                        let watched: Vec<RegistryEntry> = NODES.into_iter()
+                            .filter(|n| n.download() && n.matches(&dict, &self.pack.tree))
+                            .map(RegistryEntry::Service)
+                            .collect();
+                        if watched.is_empty() { break 'migrate_terminate None; }
+                        let at = if ool { end } else { match matching_string(b, end, 512) { Some((_, e)) => e, None => break 'migrate_terminate None } };
+                        let Ok(count) = word(b, at) else { break 'migrate_terminate None };
+                        let count = count as usize;
+                        if count > 8 { break 'migrate_terminate None; }
+                        let mut reference = [0; 8];
+                        for (i, slot) in reference[..count].iter_mut().enumerate() {
+                            match word(b, at + 4 + 4 * i) { Ok(w) => *slot = w, Err(_) => break 'migrate_terminate None }
+                        }
+                        let Ok(wake_port) = word(b, if ool { 40 } else { 28 }) else { break 'migrate_terminate None };
+                        Some(LateMatch {
+                            wake_port,
+                            reference,
+                            reference_count: count,
+                            notification_type: 102,
+                            nodes: watched,
+                            armed: false,
+                            replay: false,
+                        })
+                    }
+                } else { None };
                 if std::env::var_os("ARMV7_TRACE_DEVICES").is_some() && (bb_trace || matches!(id, 2849 | 2859)) {
-                    eprintln!("bb-match program={} pid={} mig={id} criteria={} n={} late={} replay={replay}", self.program, self.process.pid, trace_value(&dict, 0), nodes.len(), registration.is_some());
+                    let matched = if matches!(id, 2849 | 2859) { format!(" nodes={nodes:?}") } else { String::new() };
+                    eprintln!("bb-match program={} pid={} mig={id} criteria={} n={}{matched} late={} replay={replay}", self.program, self.process.pid, trace_value(&dict, 0), nodes.len(), registration.is_some());
                 }
                 if registration.as_ref().is_some_and(|watch| watch.replay) {
                     // The download functions remain registered for existing
@@ -1717,6 +2033,12 @@ impl Machine {
                     self.iterator(nodes.into_iter().map(RegistryEntry::Service).collect())
                 };
                 if let Some(watch) = registration { self.rights.devices.late_matches.insert(port,watch); }
+                if let Some(watch) = terminate {
+                    if std::env::var_os("ARMV7_TRACE_DEVICES").is_some() {
+                        eprintln!("bb-loader terminate-register program={} pid={} iter={port} wake={} nodes={:?}", self.program, self.process.pid, watch.wake_port, watch.nodes);
+                    }
+                    self.rights.devices.download_terminates.insert(port, watch);
+                }
                 Reply {
                     extra_status: ool,
                     ..Reply::port(port)
@@ -1799,7 +2121,10 @@ impl Machine {
                     let (index_now, len_now) = (*index, nodes.len());
                     if next.is_some() {
                         *index += 1;
-                    } else if let Some(watch) = self.rights.devices.late_matches.get_mut(&p) { watch.armed = true; }
+                    } else {
+                        if let Some(watch) = self.rights.devices.late_matches.get_mut(&p) { watch.armed = true; }
+                        if let Some(watch) = self.rights.devices.download_terminates.get_mut(&p) { watch.armed = true; }
+                    }
                     let trace_modem = self.program.contains("/CommCenter") || self.program.ends_with("/locationd");
                     if trace_modem
                         && std::env::var_os("ARMV7_TRACE_DEVICES").is_some()
@@ -1833,14 +2158,75 @@ impl Machine {
                     eprintln!("wifid io_service_add_interest_notification mig=2850 -> ioInterest");
                 }
                 let token = self.rights.alloc("ioInterest");
-                if self.world.offline_modem && self.pack.ios6() && self.world.pending_modem_boot.get().is_none()
-                    && self.rights.devices.services.get(&p) == Some(&Service::BasebandN94)
+                let ios5_interest = matches!(self.pack.build, "9A334" | "9B206");
+                // iOS 5 and 6 CommCenter both register this interest before the
+                // first power cycle and wait for the reset-complete edge before
+                // they register the USB interface matches. 9B206 waits on it
+                // forever without the edge (selector 7 retried every 3 s).
+                // Resolve through the same registry the io-interest trace uses:
+                // the port CommCenter holds comes from a registry match, not
+                // from the services table.
+                let on_baseband = matches!(self.plane_entry(p, "IOService"), Some(RegistryEntry::Service(Service::BasebandN94)));
+                if std::env::var_os("ALUMINA_TRACE_INTEREST").is_some() && self.program.ends_with("/CommCenter") {
+                    let pid = self.process.pid;
+                    let base = format!("{:?}", self.plane_entry(p, "IOService"));
+                    let reply = word(b, 12).unwrap_or(0);
+                    let p32 = word(b, 32).unwrap_or(0);
+                    let p48 = word(b, 48).unwrap_or(0);
+                    let r80 = word(b, 80).unwrap_or(0);
+                    let d32 = self.read(p32, 32).map(|b| b.chunks(4).map(|w| format!("{:08x}", u32::from_le_bytes(w.try_into().unwrap()))).collect::<Vec<_>>().join(" ")).unwrap_or_else(|e| format!("<{e}>"));
+                    let d48 = self.read(p48, 32).map(|b| b.chunks(4).map(|w| format!("{:08x}", u32::from_le_bytes(w.try_into().unwrap()))).collect::<Vec<_>>().join(" ")).unwrap_or_else(|e| format!("<{e}>"));
+                    let d80 = self.read(r80, 32).map(|b| b.chunks(4).map(|w| format!("{:08x}", u32::from_le_bytes(w.try_into().unwrap()))).collect::<Vec<_>>().join(" ")).unwrap_or_else(|e| format!("<{e}>"));
+                    eprintln!("io-interest-dump pid={pid} tid={} svc={base} [12]=reply={reply:#x} [32]={p32:#x} -> [{d32}] [48]={p48:#x} -> [{d48}] [80]={r80:#x} -> [{d80}] lr={:#x}", self.threads.tid, crate::machine::reg(&self.vm.cpu, 14));
+                }
+                // iOS 6 names its wake port in the request. 9B206 does not:
+                // its IOKit listens on the receive port IONotificationPortCreate
+                // allocated just before this registration, so the edge goes to
+                // the task's latest live receive port and carries no remote port
+                // (the dispatcher drops messages whose remote port the task
+                // holds a send right to).
+                let (wake, remote) = if self.pack.ios6() {
+                    (word(b, 28).ok(), token)
+                } else if ios5_interest {
+                    (self.rights.ionotification_port(self.process.pid, self.threads.tid), 0)
+                } else {
+                    (None, 0)
+                };
+                if self.world.offline_modem && self.world.pending_modem_boot.get().is_none() && on_baseband
                     && let Some((name, end)) = matching_string(b, 48, 128) && name == b"IOGeneralInterest"
-                    && let Ok(count @ 0..=8) = word(b, end) && let Ok(wake) = word(b, 28)
+                    && let Ok(count @ 0..=8) = word(b, end)
+                    && let Some(wake) = wake
                     && b.len() == end + 4 + count as usize * 4 && self.rights.can_receive(wake) {
                     let mut reference = [0; 8];
                     for (i, slot) in reference[..count as usize].iter_mut().enumerate() { *slot = word(b, end + 4 + 4*i)?; }
-                    self.rights.devices.boot_interests.insert(token, (p, wake, reference));
+                    self.rights.devices.boot_interests.insert(token, (p, wake, reference, remote));
+                } else if matches!(self.plane_entry(p, "IOService"), Some(RegistryEntry::Service(Service::TrekDownloadDevice | Service::TrekDownloadInterface)))
+                    && self.world.offline_modem && crate::modem_usb::ios5_9b206() && crate::modem_usb::loader_stage_enabled() {
+                    // iOS 5.1.1: the host watches the loader function it opened; the
+                    // baseband's reset after a GO or the last Sahara reply terminates
+                    // the function, and that is what its watchers are told.
+                    let wake = wake.or_else(|| self.rights.ionotification_port_for_task(self.process.pid));
+                    let parsed = matching_string(b, 48, 128).filter(|(name, _)| *name == b"IOGeneralInterest").and_then(|(_, end)| {
+                        let count = word(b, end).ok()?;
+                        (count <= 8 && b.len() == end + 4 + count as usize * 4).then_some((end, count as usize))
+                    });
+                    let kept = match (wake, parsed) {
+                        (Some(wake), Some((end, count))) if self.rights.can_receive(wake) => Some((wake, end, count)),
+                        _ => {
+                            if std::env::var_os("ARMV7_TRACE_DEVICES").is_some() {
+                                eprintln!("bb-loader interest NOT kept: type={:?} len={} own_thread_port={:?} task_port={:?} tid={}", matching_string(b, 48, 128).map(|(n, e)| (String::from_utf8_lossy(n).into_owned(), e, word(b, e).ok())), b.len(), self.rights.ionotification_port(self.process.pid, self.threads.tid), self.rights.ionotification_port_for_task(self.process.pid), self.threads.tid);
+                            }
+                            None
+                        }
+                    };
+                    if let Some((wake, end, count)) = kept {
+                        let mut reference = [0; 8];
+                        for (i, slot) in reference[..count].iter_mut().enumerate() { *slot = word(b, end + 4 + 4*i)?; }
+                        self.rights.devices.download_interests.insert(token, (p, wake, reference, remote));
+                        if std::env::var_os("ARMV7_TRACE_DEVICES").is_some() {
+                            eprintln!("bb-loader interest on the download function token={token:#x} provider={p:#x} wake={wake:#x} own_thread={} remote={remote:#x} refs={count} tid={}", self.rights.ionotification_port(self.process.pid, self.threads.tid) == Some(wake), self.threads.tid);
+                        }
+                    }
                 }
                 Reply::port(token)
             }
@@ -1964,7 +2350,7 @@ impl Machine {
                             .map_or("IORegistryEntry", Service::class),
                     ),
                     2801 => Reply::value(words(&[mig_string(b, 32).is_some_and(|(class, _)| {
-                        self.service_for_tree(idx).is_some_and(|s| s.conforms(&class))
+                        self.service_for_tree(idx).is_some_and(|s| s.conforms_in(&self.pack.tree, &class))
                             || matches!(class.as_str(), "IOObject" | "IORegistryEntry")
                     }) as u32])),
                     2810 | 2843 => {
@@ -2036,7 +2422,7 @@ impl Machine {
                         }
                     }
                     2801 => Reply::value(words(&[mig_string(b, 32)
-                        .is_some_and(|(n, _)| s.conforms(&n))
+                        .is_some_and(|(n, _)| s.conforms_in(&self.pack.tree, &n))
                         as u32])),
                     2831 => Reply::value(words(&[0])), // All virtual services finish matching synchronously.
                     2832 => Reply::status(0),
@@ -2094,6 +2480,28 @@ impl Machine {
                                     }
                                     0
                                 }
+                                // iOS 5 libTelephony shakes hands with the HSIC
+                                // device before engaging the USB QMI interface:
+                                // TelephonyBasebandEnableModemHSICPort sets
+                                // SetHostReady (an integer: 0, then 1 with a
+                                // duration). An unsupported reply makes it log
+                                // a host-ready failure and skip engage, so the
+                                // baseband never gets its USB pipes. iOS 6
+                                // reaches engage through StartDevice instead.
+                                Some(Value::Object(props))
+                                    if self.pack.build == "9B206"
+                                        && self.world.offline_modem
+                                        && s == Service::HsicBaseband
+                                        && props.len() == 1
+                                        && matches!(props.get("SetHostReady"), Some(Value::Number(_))) =>
+                                {
+                                    let value = props["SetHostReady"].clone();
+                                    self.world
+                                        .service_properties
+                                        .borrow_mut()
+                                        .insert((s as u32, "SetHostReady".into()), value);
+                                    0
+                                }
                                 Some(Value::Object(props))
                                     if self.world.offline_modem && s == Service::HsicBaseband =>
                                 {
@@ -2102,11 +2510,20 @@ impl Machine {
                                     let mut invalid = props.is_empty().then_some(BAD);
                                     for (k, v) in props {
                                         match k.as_str() {
+                                            // The value is stored, never consumed (the USB
+                                            // pipe idle parameters come from the ModemIf
+                                            // client's own method). iOS 6 CommCenter only ever
+                                            // clears it (0); iOS 5 sets a real timeout (2000 ms
+                                            // on 9B206) and treats an unsupported reply as a
+                                            // modem that failed to power on: it then
+                                            // power-cycles forever and never enumerates the
+                                            // QMI interfaces. Any non-negative integer is
+                                            // accepted; a negative one stays unsupported.
                                             "IdlePolicy" => match v {
-                                                Value::Number(n) if n.as_u64() == Some(0) => {
-                                                    idle_policy = Some(0u64);
-                                                }
-                                                Value::Number(_) => invalid = Some(UNSUPPORTED),
+                                                Value::Number(n) => match n.as_u64() {
+                                                    Some(policy) => idle_policy = Some(policy),
+                                                    None => invalid = Some(UNSUPPORTED),
+                                                },
                                                 _ => {
                                                     invalid = Some(BAD);
                                                     break;
@@ -2168,7 +2585,10 @@ impl Machine {
                             if std::env::var_os("ARMV7_TRACE_DEVICES").is_some()
                                 && let Some(Value::Object(props)) = &parsed
                             {
-                                for key in ["IdlePolicy", "StartDevice", "EnableBBUSB"] {
+                                if s == Service::HsicBaseband && props.keys().any(|k| !matches!(k.as_str(), "IdlePolicy" | "StartDevice")) {
+                                    eprintln!("ioService setProperty mig=2828 class={} full={props:?} status={status:#x} program={}", s.class(), self.program);
+                                }
+                                for key in ["IdlePolicy", "StartDevice", "EnableBBUSB", "SetHostReady", "SetDeviceReady", "HostReady"] {
                                     if let Some(v) = props.get(key) {
                                         eprintln!(
                                             "ioService setProperty mig=2828 class={} key={key} value={} status={status:#x} program={}",
@@ -2196,6 +2616,12 @@ impl Machine {
                         }
                         let addr = self.allocate(size, 3)?;
                         self.put(addr, &properties)?;
+                        if s == Service::ModemIf3 && std::env::var_os("ALUMINA_TRACE_BB_PC").is_some() {
+                            let text = String::from_utf8_lossy(&properties);
+                            let has_number = text.contains("bInterfaceNumber");
+                            let snippet = text.match_indices("bInterfaceNumber").next().map(|(i, _)| text[i..(i + 60).min(text.len())].to_string());
+                            eprintln!("bb-props2811 node=ModemIf3 bytes={size} has_bInterfaceNumber={has_number} snippet={snippet:?}");
+                        }
                         Reply {
                             complex: true,
                             payload: words(&[1, addr, size, 0x01000001, 0, 1, size]),
@@ -2209,13 +2635,13 @@ impl Machine {
                                 | Service::Panel
                                 | Service::Tv
                                 | Service::Power
-                                | Service::Scaler | Service::AudioCodec | Service::EmbeddedCodec | Service::Voice | Service::BasebandVoice | Service::BasebandAudio | Service::CameraIsp
+                                | Service::Scaler | Service::AudioCodec | Service::EmbeddedCodec | Service::SpeakerAmp | Service::Voice | Service::BasebandVoice | Service::BasebandAudio | Service::CameraIsp
                                 | Service::KeyStore
                                 | Service::MobileFileIntegrity
-                                | Service::BasebandN94 | Service::IpAppender | Service::NetworkStack
+                                | Service::BasebandN94 | Service::BasebandN90 | Service::SerialMultiplexer | Service::IpAppender | Service::NetworkStack
                         ) && !((s.class() == "IOUSBInterface" || s.class() == "IOUSBDevice") && word(b, 60).ok() == Some(0)) {
                             Reply::status(UNSUPPORTED)
-                        } else if matches!(s, Service::BasebandN94 | Service::IpAppender | Service::MobileFileIntegrity | Service::NetworkStack) && word(b, 60).ok() != Some(0) {
+                        } else if matches!(s, Service::BasebandN94 | Service::BasebandN90 | Service::SerialMultiplexer | Service::IpAppender | Service::MobileFileIntegrity | Service::NetworkStack) && word(b, 60).ok() != Some(0) {
                             Reply::status(UNSUPPORTED)
                         } else if b.len() < 64
                             || word(b, 24)? == 0
@@ -2239,6 +2665,14 @@ impl Machine {
                                     ..Default::default()
                                 },
                             );
+                            if s == Service::ModemIf3 && std::env::var_os("ALUMINA_TRACE_BB_PC").is_some() && !USBLIB_BP_ARMED.with(|c| c.replace(true)) {
+                                // IOUSBLib (rootfs bundle) is mapped at this point; arm its entry points.
+                                let base = u64::from(crate::modem_usb::usblib_base());
+                                for off in [0x4ff8u32, 0x50a0, 0x5150, 0x56ce, 0x4c00, 0x2e9c, 0x3030, 0x2388] {
+                                    let added = self.vm.add_breakpoint(base + u64::from(off));
+                                    eprintln!("bb-usblib-bp armed off={off:#x} addr={:#x} added={added}", base + u64::from(off));
+                                }
+                            }
                             if bb_trace && is_modem_service(s) {
                                 eprintln!(
                                     "bb-open pid={} node={s:?} port={name} type={:?}",
@@ -2284,6 +2718,42 @@ impl Machine {
                 let result = self.client_rpc(&mut client, id, b);
                 if bb_trace && let Ok(reply) = &result && let Some(node) = client.node {
                     eprintln!("bb-client guest_ms={} pid={} tid={} node={node:?} mig={id} status={:#x}", self.world.clock.elapsed().as_millis(), self.process.pid, self.threads.tid, reply.status);
+                    if node == Service::ModemIf3 && id == 2816 && std::env::var_os("ALUMINA_TRACE_BB_PC").is_some() {
+                        let saved = LAST_IF3_THIS.with(|c| c.get());
+                        let c31 = self.read(saved + 0x31, 1).map(|b| b[0]).unwrap_or(0xff);
+                        let c2c = self.u32(saved + 0x2c).unwrap_or(0xff);
+                        let c28 = self.u32(saved + 0x28).unwrap_or(0xff);
+                        let c30 = self.read(saved + 0x30, 1).map(|b| b[0]).unwrap_or(0xff);
+                        let c2f = self.read(saved + 0x2f, 1).map(|b| b[0]).unwrap_or(0xff);
+                        eprintln!("bb-if3-cache at-close this={saved:#x} [+0x2c]={c2c:#x} [+0x2f]={c2f:#x} [+0x30]={c30:#x} [+0x31]={c31:#x} [+0x28]={c28:#x}");
+                        let sp = crate::machine::reg(&self.vm.cpu, 13);
+                        let region = |v: u32| -> &'static str {
+                            match v { 0x3000_0000..=0x37cb_f000 => "dsc", 0x4dc_0000..=0x4de_0000 => "dsc-other", 0x51d0_0000..=0x51f0_0000 => "heap/bundle", 0x357c_0000..=0x3580_0000 => "ATCS-dylib", 0x33e8_5000..=0x33eb_b000 => "IOKit", _ => "other" }
+                        };
+                        let mut cands = Vec::new();
+                        for off in (0x30..=0x60u32).step_by(4) {
+                            if let Ok(w) = self.u32(sp + off) { if (0x51d0_0000..0x51f0_0000).contains(&w) || (0x3000_0000..0x37cb_f000).contains(&w) || (0x4dc0_0000..0x4de0_000).contains(&w) { cands.push((off, w)); } }
+                        }
+                        let mut lines = Vec::new();
+                        for (off, w) in cands.iter().take(10) {
+                            let a0 = self.u32(*w).unwrap_or(0); let a4 = self.u32(w + 4).unwrap_or(0); let a8 = self.u32(w + 8).unwrap_or(0);
+                            lines.push(format!("[sp+{off:#x}]={w:#x}({}) [+0]={a0:#x}({}) [+4]={a4:#x}({}) [+8]={a8:#x}", region(*w), region(a0), region(a4)));
+                        }
+                        eprintln!("bb-ppv-at-close sp={sp:#x} lr={:#x} {}", crate::machine::reg(&self.vm.cpu, 14), lines.join(" | "));
+                        if let Some(&(_, ppv)) = cands.iter().find(|(o, _)| *o == 0x3c) {
+                            let desc = self.u32(ppv).unwrap_or(0);
+                            let w: Vec<String> = (0..0x60u32).step_by(4).map(|o| self.u32(desc + o).map(|v| format!("{v:#x}")).unwrap_or_else(|_| "?".into())).collect();
+                            eprintln!("bb-ppv-desc ppv={ppv:#x} desc={desc:#x} [0..0x60]=[{}] region(+0x38)={}", w.join(" "), region(self.u32(desc + 0x38).unwrap_or(0)));
+                            let r8 = self.u32(ppv + 8).unwrap_or(0);
+                            let w8: Vec<String> = (0..0x20u32).step_by(4).map(|o| self.u32(r8 + o).map(|v| format!("{v:#x}")).unwrap_or_else(|_| "?".into())).collect();
+                            eprintln!("bb-ppv-release [ppv+8]={r8:#x}({}) [0..0x20]=[{}]", region(r8), w8.join(" "));
+                        }
+                        eprintln!("bb-client-pc node=ModemIf3 mig=2816 lr={:#x}", crate::machine::reg(&self.vm.cpu, 14));
+                        self.trace_stack();
+                    }
+                    if matches!(node, Service::ModemIf0 | Service::ModemIf3 | Service::ModemUsb) && id != 2816 {
+                        eprintln!("bb-client-out node={node:?} mig={id} out={} payload={:02x?}", reply.payload.len(), &reply.payload[..reply.payload.len().min(40)]);
+                    }
                 }
                 if id != 2816 {
                     self.rights.devices.clients.insert(p, client);
@@ -2296,6 +2766,25 @@ impl Machine {
     }
     fn client_rpc(&mut self, client: &mut Client, id: u32, req: &[u8]) -> Result<Reply> {
         let node = client.node.unwrap();
+        // iOS 5.1.1 (loader switch): once the programmed baseband has left the
+        // download function and enumerated as the AT/QMI modem at the same
+        // location, the host's loader *device* handle still exists. Its
+        // device-level queries describe the modem now present, so the ATCS
+        // re-attach does not read kIOReturnNoDevice and back off; the stale
+        // *interface* handle keeps answering kIOReturnNoDevice like a detached
+        // function.
+        let node = if matches!(node, Service::TrekDownloadDevice)
+            && crate::modem_usb::ios5_9b206()
+            && crate::modem_usb::loader_stage_enabled()
+            && crate::modem_usb::stale_handle_alias_enabled()
+            && !self.world.modem_download_mode.get()
+            && self.world.modem_sah_complete.get()
+            && self.world.pending_modem_boot.get().is_some()
+        {
+            Service::ModemUsb
+        } else {
+            node
+        };
         match id {
             2816 => {
                 for id in client.surface_refs.keys() {
@@ -2354,10 +2843,27 @@ impl Machine {
         };
         if (self.program.contains("/CommCenter") || self.program.ends_with("/locationd")) && std::env::var_os("ARMV7_TRACE_DEVICES").is_some() {
             eprintln!("bb-method guest_ms={} pid={} tid={} node={node:?} selector={} scalars={:?} input={} max_scalars={} max_bytes={} out_size={}", self.world.clock.elapsed().as_millis(), self.process.pid, self.threads.tid, c.selector, c.scalars, c.input.len(), c.max_scalars, c.max_bytes, c.out_size);
-            if matches!(c.selector, 7 | 12) && !c.input.is_empty() {
-                eprintln!("bb-method-input bytes={:02x?}", &c.input[..c.input.len().min(32)]);
+            if matches!(c.selector, 7 | 12 | 20) && !c.input.is_empty() {
+                eprintln!("bb-method-input bytes={:02x?}", &c.input[..c.input.len().min(64)]);
+            }
+            if node == Service::ModemIf0 && matches!(c.selector, 0 | 28 | 1) && std::env::var_os("ALUMINA_TRACE_CC_STATE").is_some() {
+                self.dump_fmap(&format!("at-sel{}", c.selector));
+            }
+            if node == Service::ModemIf0 && c.selector == 1 && std::env::var_os("ALUMINA_TRACE_BB_PC").is_some() {
+                self.trace_stack();
+            }
+            if node == Service::ModemIf0 && c.selector == 11 && std::env::var_os("ALUMINA_TRACE_BB_PC").is_some() {
+                self.trace_stack();
             }
             if node == Service::TrekDownloadInterface && c.selector == 7 && std::env::var_os("ALUMINA_TRACE_BB_PC").is_some() {
+                self.trace_stack();
+            }
+            if node == Service::ModemIf3 && c.selector == 2 && std::env::var_os("ALUMINA_TRACE_BB_PC").is_some() {
+                eprintln!("bb-method-pc node=ModemIf3 selector=2 lr={:#x}", crate::machine::reg(&self.vm.cpu, 14));
+                self.trace_stack();
+            }
+            if node == Service::BasebandN94 && matches!(c.selector, 15 | 1 | 7) && std::env::var_os("ALUMINA_TRACE_BB_PC").is_some() {
+                eprintln!("bb-method-pc selector={} lr={:#x}", c.selector, crate::machine::reg(&self.vm.cpu, 14));
                 self.trace_stack();
             }
             if node == Service::TrekDownloadInterface && c.selector == 7 && c.input.len() == 5
@@ -2477,7 +2983,24 @@ impl Machine {
                     let Ok(command) = self.read(buffer, *size as usize) else { return Ok(Reply::status(BAD)); };
                     let responses = client.usb_responses.entry(index).or_default();
                     if responses.len() >= 64 { return Ok(Reply::status(NO_SPACE)); }
-                    let Some(response) = client.modem.respond(index, &command, self.pack.build) else { return Ok(Reply::status(BAD)); };
+                    let response = if self.pack.device.is_mdm9615_baseband() {
+                        let r = crate::modem_mdm9615::respond_with_pri(&mut client.modem, index, &command, self.pack.build, &self.world.modem_pri);
+                        if r.is_some()
+                            && command.get(4) == Some(&2)
+                            && command.get(9..11) == Some(&[0x2e, 0])
+                            && command.ends_with(&[1, 1, 0, 0])
+                        {
+                            self.world.modem_uart.borrow_mut().notify_online(self.pack.build);
+                        }
+                        r
+                    } else {
+                        client.modem.respond(index, &command, self.pack.build)
+                    };
+                    let Some(response) = response else { return Ok(Reply::status(BAD)); };
+                    if crate::modem_usb::ios5_9b206() && !crate::modem_usb::qmi_staged() && self.program.contains("/CommCenter") && index == 3 {
+                        crate::modem_usb::set_qmi_staged(true);
+                        if std::env::var_os("ARMV7_TRACE_DEVICES").is_some() { eprintln!("bb-qmi-staged interface={index}: publishing the remaining QMI interfaces"); }
+                    }
                     if std::env::var_os("ARMV7_TRACE_DEVICES").is_some() {
                         let offset = if command[4] == 0 {8} else {9};
                         eprintln!(
@@ -2580,7 +3103,12 @@ impl Machine {
                             return c.reply(self, Vec::new(), &[]);
                         }
                         let loader_version = std::env::var("ALUMINA_LOADER_VERSION").unwrap_or_else(|_| "1.0".into());
-                        let Some(frame) = crate::modem_usb::loader_response(&c.input, &loader_version) else {
+                        let frame = if self.pack.device.is_mdm9615_baseband() {
+                            crate::modem_mdm9615::loader_response(&c.input, &loader_version)
+                        } else {
+                            crate::modem_usb::loader_response(&c.input, &loader_version)
+                        };
+                        let Some(frame) = frame else {
                             if trace { eprintln!("bb-loader unsupported OUT length={} prefix={:02x?}", c.input.len(), &c.input[..c.input.len().min(6)]); }
                             return Ok(Reply::status(UNSUPPORTED));
                         };
@@ -2596,7 +3124,16 @@ impl Machine {
                             );
                         }
                         if c.input.get(1) == Some(&5) && node == Service::TrekDownloadInterface {
-                            self.world.modem_reenumeration_pending.set(true);
+                            if crate::modem_usb::ios5_9b206() && self.world.modem_sah_rounds.get() > 0 {
+                                // iOS 5.1.1 (experiment): the GO after the Sahara round ends the
+                                // programming; the next power-on brings the AT/QMI modem up.
+                                self.finish_programming();
+                                if trace {
+                                    eprintln!("bb-loader GO after the Sahara round accepted; programming complete; the modem reboots for {} ms (iOS 5.1.1)", apps_reboot_ms());
+                                }
+                            } else {
+                                self.world.modem_reenumeration_pending.set(true);
+                            }
                             self.retire_download_services();
                             if trace {
                                 eprintln!(
@@ -2608,6 +3145,53 @@ impl Machine {
                 } else {
                     if *pipe != 1 || !c.input.is_empty() || (c.out == 0) != (c.out_size == 0)
                         || (c.out_size != 0 && c.max_bytes != 0) { return Ok(Reply::status(BAD)); }
+                    // iOS 5.1.1 (user-approved experiment): interface 0's synchronous ReadPipe
+                    // shares the AT IN stream with the asynchronous reads — one bulk IN
+                    // pipe, one stream, whoever reads first gets the data — and waits for
+                    // the caller's timeout when nothing is queued, like the real function.
+                    if node == Service::ModemIf0 && *pipe == 1 && crate::modem_usb::ios5_9b206() && crate::modem_usb::loader_stage_enabled() {
+                        // The Sahara engine's answer to the last write leaves before
+                        // anything else: the updater reads it with a short timeout
+                        // right after sending the Hello response, an image or Done.
+                        if client.sah.is_some() && !client.loader_reply.is_empty() {
+                            let capacity = c.max_bytes.max(c.out_size) as usize;
+                            let size = capacity.min(client.loader_reply.len());
+                            let prefix = client.loader_reply.iter().take(size.min(24)).copied().collect::<Vec<_>>();
+                            data.extend(client.loader_reply.iter().take(size).copied());
+                            let reply = c.reply(self, data, &[])?;
+                            client.loader_reply.drain(..size);
+                            if client.sah.as_ref().is_some_and(crate::modem_usb::Sah::finished) {
+                                // The stage is over: the AT function stays an AT function.
+                                self.world.modem_at_sahara_done.set(true);
+                            }
+                            if trace {
+                                eprintln!(
+                                    "bb-at IN sah bytes={size} prefix={prefix:02x?} images_done={}",
+                                    client.sah.as_ref().is_some_and(crate::modem_usb::Sah::finished)
+                                );
+                            }
+                            return Ok(reply);
+                        }
+                        let timeout = std::time::Duration::from_millis(c.scalars.get(1).copied().unwrap_or(0).min(60_000));
+                        let started = std::time::Instant::now();
+                        let data = {
+                            let mut responses = self.world.modem_at_in.borrow_mut();
+                            while responses.is_empty() && started.elapsed() < timeout {
+                                std::thread::sleep(std::time::Duration::from_millis(20).min(timeout.saturating_sub(started.elapsed())));
+                            }
+                            responses.pop_front()
+                        };
+                        return match data {
+                            Some(bytes) => {
+                                if trace { eprintln!("bb-at IN sync bytes={} waited_ms={}", bytes.len(), started.elapsed().as_millis()); }
+                                Ok(c.reply(self, bytes, &[])?)
+                            }
+                            None => {
+                                if trace { eprintln!("bb-at IN sync empty timeout_ms={} waited_ms={}", timeout.as_millis(), started.elapsed().as_millis()); }
+                                Ok(Reply::status(0xe00002d6))
+                            }
+                        };
+                    }
                     let capacity = c.max_bytes.max(c.out_size) as usize;
                     let size = capacity.min(client.loader_reply.len());
                     if size == 0 && capacity != 0 {
@@ -2626,6 +3210,33 @@ impl Machine {
                     if trace {
                         eprintln!("bb-loader IN bytes={size} prefix={prefix:02x?}");
                     }
+                    // iOS 5.1.1 (user-approved experiment): a real baseband resets once
+                    // the last image is acknowledged, so the download function leaves with
+                    // the DONE reply delivered instead of lingering until the host gives
+                    // up on it. The loader comes back on the next power-on for a second
+                    // DLOAD round; only its GO completes the programming (6.x completes
+                    // when the host closes the function).
+                    if crate::modem_usb::ios5_9b206() && client.loader_reply.is_empty()
+                        && client.sah.as_ref().is_some_and(crate::modem_usb::Sah::finished) {
+                        self.world.modem_sah_rounds.set(self.world.modem_sah_rounds.get() + 1);
+                        // ALUMINA_IOS5_SINGLE_PASS: the host's updater probes for a booted
+                        // baseband right after this reply (BBUpdater 0x4bbcf4) and only
+                        // runs a second pass when that probe fails. With the switch on
+                        // the baseband reboots into the AT/QMI personality here, so the
+                        // probe succeeds and there is no second DLOAD round.
+                        let single_pass = crate::modem_usb::single_pass_enabled()
+                            && crate::modem_usb::loader_stage_enabled();
+                        self.retire_download_services();
+                        if single_pass { self.finish_programming(); }
+                        if trace {
+                            eprintln!(
+                                "bb-sah last Done delivered; download USB retired (iOS 5.1.1 reset, round {}{})",
+                                self.world.modem_sah_rounds.get(),
+                                if single_pass { "; single pass: the modem reboots for the AT/QMI personality" } else { "" },
+                            );
+                        }
+                    }
+
                     return Ok(reply);
                 }
             }
@@ -2656,9 +3267,25 @@ impl Machine {
                     }
                     let index = interface.property("bInterfaceNumber").and_then(|v| v.as_u64()).and_then(|n| u8::try_from(n).ok())
                         .ok_or_else(|| anyhow::anyhow!("interface without number"))?;
-                    let reads = client.usb_reads.entry(index).or_default();
-                    if reads.len() >= 64 { return Ok(Reply::status(NO_SPACE)); }
-                    reads.push_back(UsbRead { port, callback, context, buffer, capacity });
+                    let read = UsbRead { port, callback, context, buffer, capacity };
+                    let mut delivered = false;
+                    if interface == Service::ModemIf0 && crate::modem_usb::ios5_9b206() && std::env::var_os("ALUMINA_IOS5_AT_BOOT_SIGNAL").is_some() {
+                        // Experiment: the AT channel delivers what it already holds (the
+                        // boot indicator) from the shared interface-0 stream instead of
+                        // leaving the read pending.
+                        let first = self.world.modem_at_in.borrow_mut().pop_front();
+                        if let Some(bytes) = first {
+                            let mut responses = std::collections::VecDeque::new();
+                            responses.push_back(bytes);
+                            self.complete_bulk_read(index, &read, &mut responses);
+                            delivered = true;
+                        }
+                    }
+                    if !delivered {
+                        let reads = client.usb_reads.entry(index).or_default();
+                        if reads.len() >= 64 { return Ok(Reply::status(NO_SPACE)); }
+                        reads.push_back(read);
+                    }
                 }
             }
             interface if interface.class() == "IOUSBInterface" && c.selector == 28 => {
@@ -2723,6 +3350,49 @@ impl Machine {
                     if held.is_some() && !mine { return Ok(Reply::status(0xe00002c5)); }
                     let token=client.usb_token.get_or_insert_with(|| std::rc::Rc::new(()));
                     owners.insert(key,std::rc::Rc::downgrade(token));
+                    // iOS 5.1.1 (user-approved experiment): the second firmware stage
+                    // opens interface 0 and waits for the baseband to start a Sahara
+                    // session ("Waiting for Hello") before it serves its images. The
+                    // real target speaks first, so the Hello is queued here and the
+                    // bulk pair answers through the same engine as the download
+                    // function. The 0x7F indicator stays off: it would sit in front of
+                    // the Hello and corrupt the packet the updater parses.
+                    if interface == Service::ModemIf0 && crate::modem_usb::ios5_9b206()
+                        && crate::modem_usb::loader_stage_enabled() && crate::modem_usb::at_sahara_enabled()
+                        && !self.world.modem_at_sahara_done.get() {
+                        let osbl = self
+                            .pack
+                            .file("/usr/local/standalone/firmware/Baseband/Trek/osbl.mbn")
+                            .ok();
+                        let amss = self
+                            .pack
+                            .file("/usr/local/standalone/firmware/Baseband/Trek/amss.mbn")
+                            .ok();
+                        let sah = crate::modem_usb::Sah::from_members(osbl.as_deref(), amss.as_deref());
+                        let has_images = sah.has_images();
+                        let image_count = sah.image_count();
+                        let sah = client.sah.get_or_insert(sah);
+                        if has_images {
+                            self.world.modem_at_in.borrow_mut().push_back(sah.hello());
+                        }
+                        if std::env::var_os("ARMV7_TRACE_DEVICES").is_some() {
+                            eprintln!(
+                                "bb-at-sahara guest_ms={} interface 0 opened for the Sahara stage; images={image_count} Hello queued={has_images}",
+                                self.world.clock.elapsed().as_millis()
+                            );
+                        }
+                    } else
+                    // Experiment (iOS 5.1.1 only, env-gated): the baseband reports boot
+                    // completion on the AT channel with the 0x7F indicator as soon as
+                    // CommCenter opens it; queue it so the first ReadPipeAsync completes.
+                    if interface == Service::ModemIf0 && crate::modem_usb::ios5_9b206() && std::env::var_os("ALUMINA_IOS5_AT_BOOT_SIGNAL").is_some() {
+                        // One bulk IN pipe, one stream: the shared interface-0 queue
+                        // serves the asynchronous and the synchronous reads alike.
+                        self.world.modem_at_in.borrow_mut().push_back(vec![0x7f]);
+                        if std::env::var_os("ARMV7_TRACE_DEVICES").is_some() {
+                            eprintln!("bb-at-boot-signal guest_ms={} queued 0x7f on interface 0", self.world.clock.elapsed().as_millis());
+                        }
+                    }
                     if interface.download() && self.world.modem_reenumeration_pending.get() {
                         self.world.modem_reenumeration_pending.set(false);
                         let osbl = self
@@ -2733,10 +3403,14 @@ impl Machine {
                             .pack
                             .file("/usr/local/standalone/firmware/Baseband/Trek/amss.mbn")
                             .ok();
-                        let sah = crate::modem_usb::Sah::from_members(
-                            osbl.as_deref(),
-                            amss.as_deref(),
-                        );
+                        let sah = if self.pack.device.is_mdm9615_baseband() {
+                            crate::modem_mdm9615::second_stage(&self.pack.file(crate::modem_mdm9615::PERSONALIZED_ARCHIVE)?)?
+                        } else {
+                            crate::modem_usb::Sah::from_members(
+                                osbl.as_deref(),
+                                amss.as_deref(),
+                            )
+                        };
                         let has_images = sah.has_images();
                         let image_count = sah.image_count();
                         let sah = client.sah.get_or_insert(sah);
@@ -2750,10 +3424,13 @@ impl Machine {
                         }
                     }
                 } else if mine {
-                    let programmed = client
-                        .sah
-                        .as_ref()
-                        .is_some_and(crate::modem_usb::Sah::finished);
+                    // iOS 5.1.1 (experiment) completes on the second GO, not on the close
+                    // that follows a Sahara round.
+                    // Interface 0's Sahara stage (iOS 5.1.1) runs on the AT function of
+                    // the already programmed modem; its close completes nothing.
+                    let programmed = client.sah.as_ref().is_some_and(crate::modem_usb::Sah::finished)
+                        && interface != Service::ModemIf0
+                        && !(crate::modem_usb::ios5_9b206() && self.world.modem_sah_rounds.get() > 0);
                     owners.remove(&key);
                     drop(owners);
                     client.usb_token=None;
@@ -2789,7 +3466,55 @@ impl Machine {
                 // a right it does not own, so its first retain fails and the
                 // device plugin is torn down before it can open a pipe.
                 let parent = self.returned_service_port(interface.parent().unwrap());
+                if node == Service::ModemIf3 && std::env::var_os("ALUMINA_TRACE_BB_PC").is_some() {
+                    let count = self.rights.send_right_count(parent);
+                    let this = crate::machine::reg(&self.vm.cpu, 0);
+                    let sub = self.u32(this + 8).unwrap_or(0);
+                    let sub_vt = self.u32(sub).unwrap_or(0);
+                    let sub_n = self.u32(sub + 4).unwrap_or(0);
+                    let inner_vt = self.u32(sub_n).unwrap_or(0);
+                    let sv34 = self.u32(sub_vt + 0x34).unwrap_or(0);
+                    let sv38 = self.u32(sub_vt + 0x38).unwrap_or(0);
+                    let iv34 = self.u32(inner_vt + 0x34).unwrap_or(0);
+                    let iv38 = self.u32(inner_vt + 0x38).unwrap_or(0);
+                    let f28 = self.u32(this + 0x28).unwrap_or(0);
+                    let f2c = self.u32(this + 0x2c).unwrap_or(0);
+                    let f31 = self.read(this + 0x31, 1).map(|b| b[0]).unwrap_or(0xff);
+                    LAST_IF3_THIS.with(|c| c.set(this));
+                    crate::modem_usb::set_trap_trace_window(40);
+                    {
+                        let sp = crate::machine::reg(&self.vm.cpu, 13);
+                        let w: Vec<String> = (0x30..=0x60u32).step_by(4).map(|o| self.u32(sp + o).map(|v| format!("{v:#x}")).unwrap_or_else(|_| "?".into())).collect();
+                        eprintln!("bb-sel2-stack sp={sp:#x} [0x30..0x60]=[{}]", w.join(" "));
+                    }
+                    let fptr = self.u32(0x5c528c).unwrap_or(0); let fptr2 = self.u32(0x5c5290).unwrap_or(0);
+                    eprintln!("bb-got [0x5c528c]={fptr:#x} [0x5c5290]={fptr2:#x}");
+                    let sp = crate::machine::reg(&self.vm.cpu, 13);
+                    let stack: Vec<String> = (0..20u32).map(|i| self.u32(sp + 4*i).map(|v| format!("{v:#x}")).unwrap_or_else(|_| "?".into())).collect();
+                    eprintln!("bb-if3-stack r0={this:#x} sp={sp:#x} [0..0x50]=[{}]", stack.join(" "));
+                    eprintln!("bb-getdevice node=ModemIf3 parent={parent:#x} send_rights={count} tid={} this={this:#x} [+8]={sub:#x} vt={sub_vt:#x} [+8]->[+4]={sub_n:#x} inner_vt={inner_vt:#x} sub.vt[34]={sv34:#x} [38]={sv38:#x} inner.vt[34]={iv34:#x} [38]={iv38:#x} [+0x28]={f28:#x} [+0x2c]={f2c:#x} [+0x31]={f31:#x}", self.threads.tid);
+                }
                 scalars.push(u64::from(parent));
+            }
+            // TelephonyBasebandControllerReset (selector=0) on MDM9615 (AppleBasebandN41):
+            // CommCenter invokes this after DMS_OP_MODE_SHUT_DOWN during a post-config/PRI
+            // soft reset to hold the modem in reset before BootController re-engages it.
+            Service::BasebandN94 if c.selector == 0 && self.pack.device.is_mdm9615_baseband() => {
+                if id != 2865 || !c.scalars.is_empty() || !c.input.is_empty()
+                    || c.max_scalars != 0 || c.max_bytes != 0 || c.out_size != 0 {
+                    return Ok(Reply::status(BAD));
+                }
+                self.world.modem_sah_complete.set(false);
+                self.world.modem_download_mode.set(false);
+                self.world.pending_modem_boot.set(None);
+                self.world.modem_reenumeration_pending.set(false);
+                self.world.modem_uart.borrow_mut().reset();
+                if std::env::var_os("ARMV7_TRACE_DEVICES").is_some() {
+                    eprintln!(
+                        "bb-reset guest_ms={} node=BasebandN94 (mdm9615 reset)",
+                        self.world.clock.elapsed().as_millis()
+                    );
+                }
             }
             // TelephonyBasebandControllerGetReset reads one 64-bit scalar and
             // converts it to a boolean. A powered-down modem is held in reset.
@@ -2827,6 +3552,49 @@ impl Machine {
                         // power cycle; bring the QMI functions up instead.
                         self.enumerate_offline_modem();
                     }
+                } else if crate::modem_usb::ios5_9b206() && self.world.offline_modem && crate::modem_usb::loader_stage_enabled()
+                    && crate::modem_usb::single_pass_enabled() && self.world.modem_apps_reboot_at.get().is_some() {
+                    // iOS 5.1.1, ALUMINA_IOS5_SINGLE_PASS: the updater powers the
+                    // baseband on again when it probes for a booted baseband after
+                    // the last DONE reply (BBUpdater 0x4bad8e, inside Preparing
+                    // Initial stage). That probe follows the updater's own fixed
+                    // 4 s wait, so today it lands well after the reboot; a host
+                    // fast enough to reach it inside the interval must still not
+                    // find the baseband, because a rebooting baseband is not on
+                    // the bus yet. The power-on brings nothing up, and the modem
+                    // enumerates when pump_modem_reboot ends the interval.
+                    self.world.pending_modem_boot.set(None);
+                    if std::env::var_os("ARMV7_TRACE_DEVICES").is_some() {
+                        eprintln!("bb-poweron guest_ms={} ignored: the programmed modem is still rebooting (single pass)", self.world.clock.elapsed().as_millis());
+                    }
+                } else if crate::modem_usb::ios5_9b206() && self.world.offline_modem && crate::modem_usb::loader_stage_enabled()
+                    && c.selector == 7 && self.world.modem_sah_complete.get() {
+                    // iOS 5.1.1: a power cycle of the programmed baseband empties its
+                    // RAM (there is no flash to boot from). The modem leaves, and the
+                    // next power-on presents the loader again so the whole handshake
+                    // (Sahara round, DLOAD round, interface-0 stage) runs from the start
+                    // instead of looking for a loader that never comes back.
+                    self.world.modem_at_in.borrow_mut().clear();
+                    self.world.modem_at_sahara_done.set(false);
+                    self.world.modem_sah_rounds.set(0);
+                    self.world.modem_sah_complete.set(false);
+                    self.world.modem_reenumeration_pending.set(false);
+                    self.world.modem_apps_reboot_at.set(None);
+                    self.world.pending_modem_boot.set(None);
+                    if std::env::var_os("ARMV7_TRACE_DEVICES").is_some() {
+                        eprintln!("bb-powercycle guest_ms={} programmed modem reset: loader state cleared, modem off until the next power-on", self.world.clock.elapsed().as_millis());
+                    }
+                } else if crate::modem_usb::ios5_9b206() && self.world.offline_modem && crate::modem_usb::loader_stage_enabled()
+                    && !self.world.modem_sah_complete.get() && !self.world.modem_download_mode.get() {
+                    // iOS 5.1.1's firmware stage powers the baseband on and waits for
+                    // the loader (PID 0x9008) before its first-stage query; bring the
+                    // download device up in place of the modem on the first power-on.
+                    self.world.modem_download_mode.set(true);
+                    self.world.pending_modem_boot.set(None);
+                    if let Some(stats) = self.world.service_properties.borrow_mut().get_mut(&(Service::ModemPort as u32, "port-statistics".into())) {
+                        stats["kPortStatConnectCount"] = json!(stats["kPortStatConnectCount"].as_u64().unwrap_or(0) + 1);
+                    }
+                    self.enumerate_offline_modem();
                 } else {
                     self.enumerate_offline_modem();
                 }
@@ -2838,6 +3606,50 @@ impl Machine {
                 if id != 2865 || !c.scalars.is_empty() || !c.input.is_empty()
                     || c.max_scalars != 0 || c.max_bytes != 0 || c.out_size != 0 {
                     return Ok(Reply::status(BAD));
+                }
+            }
+            // iPhone 4 (iPhone3,1/3,2 N90AP/N90bAP) & iPhone 4 CDMA (iPhone3,3 N92AP)
+            // AppleBaseband selectors. Strictly isolated on Service::BasebandN90.
+            // On iPhone3,3 (Phoenix), TelephonyBasebandControllerGetReset (sel=4) returns
+            // 0 = not in reset so locationd CLQmiMuxManager::isBasebandInReset() opens loc_c.
+            // iPhone3,1/3,2 ICE3 keep returning 1 unchanged.
+            Service::BasebandN90 if c.selector == 4 => {
+                if id != 2865 || !c.scalars.is_empty() || !c.input.is_empty()
+                    || c.max_scalars != 1 || c.max_bytes != 0 || c.out_size != 0 {
+                    return Ok(Reply::status(BAD));
+                }
+                scalars.push(if self.pack.device.is_phoenix_baseband() { 0 } else { 1 });
+            }
+            Service::BasebandN90 => {
+                if id != 2865 {
+                    return Ok(Reply::status(BAD));
+                }
+                if c.selector == 20 && c.input.len() == 64 {
+                    client.modem_context.clone_from(&c.input);
+                }
+                if std::env::var_os("ARMV7_TRACE_DEVICES").is_some() {
+                    eprintln!(
+                        "ice3-bb-method sel={} scalars={:?} in_len={} max_scalars={} max_bytes={}",
+                        c.selector, c.scalars, c.input.len(), c.max_scalars, c.max_bytes
+                    );
+                }
+                for _ in 0..c.max_scalars {
+                    scalars.push(0);
+                }
+            }
+            // AppleSerialMultiplexer (ASMNotificationListener) UserClient selectors 0/1/3/5/6/7.
+            Service::SerialMultiplexer => {
+                if id != 2865 {
+                    return Ok(Reply::status(BAD));
+                }
+                if std::env::var_os("ARMV7_TRACE_DEVICES").is_some() {
+                    eprintln!(
+                        "ice3-asm-method sel={} scalars={:?} in_len={} max_scalars={} max_bytes={}",
+                        c.selector, c.scalars, c.input.len(), c.max_scalars, c.max_bytes
+                    );
+                }
+                for _ in 0..c.max_scalars {
+                    scalars.push(0);
                 }
             }
             Service::IpAppender if c.selector == 4 => {
@@ -2915,7 +3727,7 @@ impl Machine {
                     7 => scalars.push(4),
                     14 => scalars.push(0),
                     17 => scalars.push(3),
-                    23 => data.extend_from_slice(&DEVICE_UUID),
+                    23 => data.extend_from_slice(&device_uuid()),
                     _ => return Ok(Reply::status(UNSUPPORTED)),
                 }
             }
@@ -3083,7 +3895,7 @@ impl Machine {
                 let (w, h) = if external {
                     (720, 480)
                 } else {
-                    (WIDTH as u32, HEIGHT as u32)
+                    { let screen = self.screen_size(); (screen.width as u32, screen.height as u32) }
                 };
                 match c.selector {
                     3 => {
@@ -3123,7 +3935,7 @@ impl Machine {
                             }
                         }
                         if c.input.len() < 140
-                            || !external && self.world.display.borrow().swap(&c.input, self.pack.ios6()).is_none()
+                            || !external && self.world.display.borrow().swap(&c.input, self.pack.ios6(), self.screen_size()).is_none()
                         {
                             return Ok(Reply::status(BAD));
                         }
@@ -3266,6 +4078,10 @@ mod entitlement_tests {
 
 #[cfg(test)]
 mod matching_tests {
+    // The iOS 5 staging flag and the enumeration-delay deadline are process-wide;
+    // tests that flip them run one at a time so a reset on one thread cannot
+    // land inside another test's stage-two walk.
+    static IOS5_STAGING_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use super::*;
 
     fn method_request(selector: u32, scalars: &[u64]) -> Vec<u8> {
@@ -3285,6 +4101,12 @@ mod matching_tests {
         request.extend_from_slice(&0u64.to_le_bytes()); // output source
         request.extend_from_slice(&0u64.to_le_bytes()); // output size
         request
+    }
+
+    /// Room for scalar results in a `method_request`.
+    fn set_max_scalars(request: &mut [u8], count: u32) {
+        let at = request.len() - 20;
+        request[at..at + 4].copy_from_slice(&count.to_le_bytes());
     }
 
     fn append_string(req: &mut Vec<u8>, data: &[u8]) {
@@ -3612,6 +4434,40 @@ mod matching_tests {
     }
 
     #[test]
+    fn panel_reports_and_allocates_the_models_screen() -> Result<()> {
+        use crate::display::TEST_SCREEN;
+        let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+        for (screen, height, source_pixels) in [(None, 960u32, 1_228_800), (Some(ScreenSize::RETINA_4), 1136, 1_454_080)] {
+            TEST_SCREEN.set(screen);
+            let mut m = Machine::empty(crate::pack::Pack::empty(), &resources, "/panel", false)?;
+            let size = m.screen_size();
+            assert_eq!(panel_size_property(size, "IOMFBMaxSrcPixels"), Some(json!(source_pixels)));
+            let all = property(&m.service_all_properties(Service::Panel)).unwrap();
+            for (key, value) in [("DisplayWidth", 640), ("DisplayHeight", height), ("IOMFBMaxSrcPixels", source_pixels)] {
+                assert_eq!(all[key], json!(value), "{key}");
+                let (_, xml) = m.service_property_lookup(Service::Panel, key, true).unwrap();
+                assert_eq!(property(&xml), Some(json!(value)), "{key}");
+            }
+            let mut client = Client { node: Some(Service::Panel), ..Default::default() };
+            for (selector, expected) in [(8, vec![640, height]), (29, vec![0, 0, 640, height])] {
+                let mut request = method_request(selector, &[]);
+                set_max_scalars(&mut request, expected.len() as u32);
+                let reply = m.client_rpc(&mut client, 2865, &request)?;
+                assert_eq!(reply.status, 0);
+                let bytes = expected.iter().flat_map(|&v| u64::from(v).to_le_bytes()).collect::<Vec<_>>();
+                assert!(reply.payload.windows(bytes.len()).any(|w| w == bytes), "selector {selector} {:x?}", reply.payload);
+            }
+            let mut request = method_request(3, &[]);
+            set_max_scalars(&mut request, 1);
+            assert_eq!(m.client_rpc(&mut client, 2865, &request)?.status, 0);
+            let surface = client.display_surface.as_ref().unwrap();
+            assert_eq!((surface.width, surface.height, surface.stride, surface.bytes), (640, height, 2560, 2560 * height));
+        }
+        TEST_SCREEN.set(None);
+        Ok(())
+    }
+
+    #[test]
     fn framebuffer_lookup_decodes_each_firmwares_inline_and_external_requests() -> Result<()> {
         let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
         let mut m = Machine::empty(crate::pack::Pack::empty(), &resources, "/lookup", false)?;
@@ -3650,6 +4506,95 @@ mod matching_tests {
             req[at+4..at+8].copy_from_slice(&513u32.to_le_bytes());
             assert!(inline_matching(&req, notification).is_none());
         }
+    }
+
+    fn n41_tree(compatible: &[u8]) -> Result<crate::iokit::DeviceTree> {
+        let hsic = dt_node(&[("name", b"hsic-baseband\0")], &[]);
+        let ehci = dt_node(&[("name", b"usb-ehci\0")], &[hsic]);
+        let usb = dt_node(&[("name", b"usb-complex\0")], &[ehci]);
+        let arm = dt_node(&[("name", b"arm-io\0")], &[usb]);
+        let config: Vec<u8> = [131u32, 500, 18_500, 1000, 100, 100, 131, 37, 20].into_iter().flat_map(u32::to_le_bytes).collect();
+        let bb = dt_node(&[("name", b"baseband\0"), ("compatible", compatible), ("config", &config)], &[]);
+        crate::iokit::DeviceTree::parse(&dt_node(&[("name", b"device-tree\0")], &[arm, bb]))
+    }
+
+    #[test]
+    fn the_iphone5_modem_has_its_own_ids_and_vanishes_when_disabled() -> Result<()> {
+        let n41 = n41_tree(b"baseband,n41\0")?;
+        let n94 = n41_tree(b"baseband,n94\0")?;
+        // Off: no baseband service in any state the modem could be left in.
+        let services = [Service::BasebandProvider, Service::BasebandN94, Service::BasebandN90, Service::SerialMultiplexer,
+            Service::HsicBaseband, Service::ModemPort, Service::ModemUsb, Service::ModemIf0, Service::ModemIf3,
+            Service::ModemIf11, Service::ModemIf12, Service::TrekDownloadDevice, Service::TrekDownloadInterface];
+        for service in services {
+            for (booted, download) in [(false, false), (false, true), (true, false), (true, true)] {
+                assert!(!service.present(&n41, booted, false, true, download), "{service:?} {booted} {download}");
+                assert!(!service.present_ignoring_stage(&n41, booted, false, true, download), "{service:?} {booted} {download}");
+            }
+        }
+        // On: the same functions the iPhone 4s modem has.
+        for service in services {
+            for (booted, download) in [(false, false), (false, true), (true, false), (true, true)] {
+                assert_eq!(service.present(&n41, booted, true, true, download), service.present(&n94, booted, true, true, download),
+                    "{service:?} {booted} {download}");
+            }
+        }
+        assert_eq!(Service::BasebandN94.class_in(&n41), "AppleBasebandN41");
+        assert_eq!(Service::BasebandN94.class_in(&n94), "AppleBasebandN94");
+        assert_eq!(Service::BasebandN94.name_in(&n94), "AppleBasebandN94");
+        for (class, on_n41, on_n94) in [("AppleBaseband", true, true), ("AppleBasebandN41", true, false),
+            ("AppleBasebandN94", false, true), ("AppleBasebandN92", false, true), ("IOService", true, true)] {
+            let query = json!({"IOProviderClass": class});
+            assert_eq!(Service::BasebandN94.matches(&query, &n41), on_n41, "{class}");
+            assert_eq!(Service::BasebandN94.matches(&query, &n94), on_n94, "{class}");
+        }
+        // CommCenter and AppleBasebandPDP match the QMI functions on 0x9034.
+        let query = |product: u32, number: u32| json!({"IOProviderClass": "IOUSBInterface", "idVendor": 1478, "idProduct": product,
+            "bConfigurationValue": 1, "bInterfaceNumber": number});
+        for (service, number) in [(Service::ModemIf3, 3), (Service::ModemIf5, 5), (Service::ModemIf7, 7), (Service::ModemIf9, 9), (Service::ModemIf11, 11)] {
+            assert!(service.matches(&query(0x9034, number), &n41));
+            assert!(!service.matches(&query(0x9001, number), &n41));
+            assert!(service.matches(&query(0x9001, number), &n94));
+            assert!(!service.matches(&query(0x9034, number), &n94));
+        }
+        assert_eq!(Service::ModemUsb.property_in(&n41, "idProduct"), Some(json!(0x9034)));
+        assert_eq!(Service::TrekDownloadDevice.property_in(&n41, "idProduct"), Some(json!(0x9008)));
+        Ok(())
+    }
+
+    #[test]
+    fn the_iphone5_loader_answers_its_chip_id_over_iokit() -> Result<()> {
+        let mut pack = crate::pack::Pack::empty();
+        pack.device = crate::pack::Device::IPhone5_1;
+        pack.build = "10A405";
+        assert!(pack.ios6());
+        pack.tree = std::rc::Rc::new(n41_tree(b"baseband,n41\0")?);
+        let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+        let mut m = Machine::empty(pack, &resources, "/probe", false)?;
+        std::rc::Rc::get_mut(&mut m.world).unwrap().offline_modem = true;
+        m.world.modem_download_mode.set(true);
+        // The boot time limit comes from the board's own tree.
+        let (config, _) = m.service_property_lookup(Service::BasebandProvider, "config", true).unwrap();
+        assert_eq!(config.unwrap()[8..12], 18_500u32.to_le_bytes());
+
+        // First-stage loader: the chip id query only this modem gets.
+        let mut loader = Client { node: Some(Service::TrekDownloadInterface), ..Default::default() };
+        loader.usb_token = Some(std::rc::Rc::new(()));
+        let write = |payload: &[u8]| {
+            let mut request = words(&[0, 0, 0, 0, 0, 2865, 0, 0, 7, 5]);
+            for scalar in [2u64, 0, 0, 0, 0] { request.extend(scalar.to_le_bytes()); }
+            request.extend((payload.len() as u32).to_le_bytes());
+            request.extend(payload);
+            request.resize(request.len().next_multiple_of(4), 0);
+            request.extend([0u8; 40]);
+            request
+        };
+        let query = crate::modem_usb::hdlc_frame(&[0x17]);
+        let status = m.client_rpc(&mut loader, 2865, &write(&query))?.status;
+        assert_eq!(status, 0);
+        let reply: Vec<u8> = loader.loader_reply.iter().copied().collect();
+        assert_eq!(crate::modem_usb::hdlc_payload(&reply).unwrap()[7..11], 0x006f_10e1u32.to_le_bytes());
+        Ok(())
     }
 
     fn dt_node(props: &[(&str, &[u8])], children: &[Vec<u8>]) -> Vec<u8> {
@@ -3829,11 +4774,26 @@ mod matching_tests {
         assert_eq!(set_prop(&mut m, Service::ModemPort, b"<dict><key>StartDevice</key><true/></dict>\0")?, UNSUPPORTED);
         assert_eq!(set_prop(&mut m, Service::HsicBaseband, b"<dict/>\0")?, BAD);
         assert_eq!(set_prop(&mut m, Service::HsicBaseband, b"<dict><key>IdlePolicy</key><true/></dict>\0")?, BAD);
-        assert_eq!(set_prop(&mut m, Service::HsicBaseband, b"<dict><key>IdlePolicy</key><integer>500</integer></dict>\0")?, UNSUPPORTED);
+        assert_eq!(set_prop(&mut m, Service::HsicBaseband, b"<dict><key>IdlePolicy</key><integer>500</integer></dict>\0")?, 0);
+        assert_eq!(m.world.service_properties.borrow()[&(Service::HsicBaseband as u32, "IdlePolicy".into())], json!(500));
+        m.world.service_properties.borrow_mut().clear();
+        // iOS 5 CommCenter sets a 2000 ms idle timeout; 1 and 2 are accepted too.
+        assert_eq!(set_prop(&mut m, Service::HsicBaseband, b"<dict><key>IdlePolicy</key><integer>2000</integer></dict>\0")?, 0);
+        assert_eq!(m.world.service_properties.borrow()[&(Service::HsicBaseband as u32, "IdlePolicy".into())], json!(2000));
+        m.world.service_properties.borrow_mut().clear();
+        assert_eq!(set_prop(&mut m, Service::HsicBaseband, b"<dict><key>IdlePolicy</key><integer>1</integer></dict>\0")?, 0);
+        m.world.service_properties.borrow_mut().clear();
+        assert_eq!(set_prop(&mut m, Service::HsicBaseband, b"<dict><key>IdlePolicy</key><integer>2</integer></dict>\0")?, 0);
+        m.world.service_properties.borrow_mut().clear();
+        // The XML plist reader rejects negative integers before they reach
+        // the policy branch (the value type is u64), so a negative timeout is
+        // a malformed request rather than an unsupported one.
+        assert_eq!(set_prop(&mut m, Service::HsicBaseband, b"<dict><key>IdlePolicy</key><integer>-1</integer></dict>\0")?, BAD);
+        assert!(m.world.service_properties.borrow().is_empty());
         assert_eq!(set_prop(&mut m, Service::HsicBaseband, b"<dict><key>StartDevice</key><integer>1</integer></dict>\0")?, BAD);
         assert_eq!(set_prop(&mut m, Service::HsicBaseband, b"<dict><key>StartDevice</key><false/></dict>\0")?, UNSUPPORTED);
         assert_eq!(set_prop(&mut m, Service::HsicBaseband, b"<dict><key>IdlePolicy</key><integer>0</integer><key>Unknown</key><true/></dict>\0")?, UNSUPPORTED);
-        assert_eq!(set_prop(&mut m, Service::HsicBaseband, b"<dict><key>StartDevice</key><true/><key>IdlePolicy</key><integer>500</integer></dict>\0")?, UNSUPPORTED);
+        assert_eq!(set_prop(&mut m, Service::HsicBaseband, b"<dict><key>StartDevice</key><true/><key>IdlePolicy</key><integer>-5</integer></dict>\0")?, BAD);
         assert!(m.world.service_properties.borrow().is_empty());
         assert!(m.world.pending_modem_boot.get().is_none());
         assert_eq!(match_usb(&mut m)?, 0);
@@ -4187,6 +5147,1692 @@ mod matching_tests {
     }
 
     #[test]
+    fn ios5_baseband_reset_interest_is_delivered_once_after_the_first_power_cycle() -> Result<()> {
+        let hsic_bb = dt_node(&[("name", b"hsic-baseband\0")], &[]);
+        let ehci = dt_node(&[("name", b"usb-ehci\0")], &[hsic_bb]);
+        let usb = dt_node(&[("name", b"usb-complex\0")], &[ehci]);
+        let arm = dt_node(&[("name", b"arm-io\0")], &[usb]);
+        let bb = dt_node(&[("name", b"baseband\0"), ("compatible", b"baseband,n94\0")], &[]);
+        let root_blob = dt_node(&[("name", b"device-tree\0")], &[arm, bb]);
+        let make_machine = |build: &'static str| -> Result<Machine> {
+            let mut pack = crate::pack::Pack::empty();
+            pack.build = build;
+            pack.tree = std::rc::Rc::new(crate::iokit::DeviceTree::parse(&root_blob)?);
+            let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+            let mut m = Machine::empty(pack, &resources, "/probe", false)?;
+            std::rc::Rc::get_mut(&mut m.world).unwrap().offline_modem = true;
+            crate::macho::map(&mut m.vm.cpu, 0x2000, 4096, 3)?;
+            Ok(m)
+        };
+        // selector 7 travels on an io_connect to AppleBasebandN94, not on a
+        // registry port (same shape the existing selector-7 test uses).
+        let power_cycle = |m: &mut Machine| -> Result<()> {
+            m.service_port(Service::BasebandN94);
+            let mut bb_client = Client { node: Some(Service::BasebandN94), ..Default::default() };
+            let sel7 = words(&[0, 84, 0, 0, 0, 2865, 0, 1, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(m.client_rpc(&mut bb_client, 2865, &sel7)?.status, 0);
+            Ok(())
+        };
+        // 9A334 & 9B206: iOS 5 IOKit IONotificationPortCreate allocates the
+        // receive port right before registration and IODispatchCalloutFromMessage
+        // dispatches directly when msgh_remote_port == 0.
+        // 10A403: the iOS 6 layout (explicit wake port at 28) is reconstructed
+        // from the handler, not captured, and only pins the code path.
+        for (build, expect_registered) in [("9B206", true), ("10A403", true), ("9A334", true)] {
+            let mut m = make_machine(build)?;
+            let reply_port = m.rights.alloc("receive");
+            let wake = m.rights.alloc("receive");
+            // iOS 5 IOKit creates its notification port right before the
+            // registration; the handler must pick that port (identified by the
+            // IONotificationPortCreate return address on the caller's stack),
+            // not an older one and not the CFRunLoop port allocated after it.
+            let _older = m.rights.alloc("receive");
+            let notification = if matches!(build, "9A334" | "9B206") {
+                let p = m.rights.alloc("receive");
+                m.rights.mark_ionotification_port();
+                let _cf_runloop_port = m.rights.alloc("receive");
+                Some(p)
+            } else {
+                None
+            };
+            let port = m.service_port(Service::BasebandN94);
+            let mut req: Vec<u8> = vec![
+                0x13, 0x15, 0, 0x80, 1, 0, 0, 0, 3, 0xa8, 7, 0, 0, 0, 0, 0, 0xe9, 9, 0xe2, 0x2f, 0x22, 0x0b, 0, 0,
+                1, 0, 0, 0, 0, 0, 0, 0, 0x60, 0x5c, 0x60, 0, 0, 0, 0x14, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+                0x6c, 0xc5, 0x60, 0, 0x12, 0, 0, 0, b'I', b'O', b'G', b'e', b'n', b'e', b'r', b'a', b'l', b'I', b'n', b't', b'e', b'r', b'e', b's',
+                b't', 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0x85, 0x3f, 0x0a, 0, 0x30, 0xc6, 0x19, 0x50, 0, 0, 0, 0,
+            ];
+            assert_eq!(req.len(), 96);
+            req[12..16].copy_from_slice(&reply_port.to_le_bytes());
+            req[28..32].copy_from_slice(&if build == "10A403" { wake } else { port }.to_le_bytes());
+            req[80..84].copy_from_slice(&port.to_le_bytes());
+            req[92..96].copy_from_slice(&port.to_le_bytes());
+            let reply = m.device_rpc(Some("ioService"), 2850, port, &req)?.unwrap();
+            assert!(reply.port.is_some(), "{build}: a notification handle comes back");
+            assert_eq!(!m.rights.devices.boot_interests.is_empty(), expect_registered, "{build}: reset interest registration");
+            if expect_registered {
+                let (edge_port, remote) = match build {
+                    "9A334" | "9B206" => (notification.unwrap(), 0),
+                    _ => (wake, reply.port.unwrap()),
+                };
+                let registered = m.rights.devices.boot_interests.values().next().unwrap();
+                assert_eq!(registered.1, edge_port, "{build}: the edge goes to the IONotificationPortCreate port");
+                assert_eq!(registered.3, remote, "{build}: the message's remote port");
+                m.deliver_modem_matches();
+                assert!(m.rights.queues.borrow().get(&edge_port).is_none_or(|q| q.is_empty()), "{build}: no edge before the power cycle");
+                power_cycle(&mut m)?;
+                m.deliver_modem_matches();
+                let messages = m.rights.queues.borrow();
+                let delivered = messages.get(&edge_port).map_or(0, |q| q.len());
+                assert_eq!(delivered, 1, "{build}: one reset-complete edge per boot");
+                let message = messages[&edge_port][0].bytes.clone();
+                assert_eq!(u32::from_le_bytes(message[8..12].try_into().unwrap()), remote as u32, "{build}: msgh_remote_port of the edge");
+                drop(messages);
+                power_cycle(&mut m)?;
+                m.deliver_modem_matches();
+                m.deliver_modem_matches();
+                assert_eq!(m.rights.queues.borrow().get(&edge_port).map_or(0, |q| q.len()), 1, "{build}: the edge is delivered at most once");
+            } else {
+                power_cycle(&mut m)?;
+                m.deliver_modem_matches();
+                assert!(m.rights.queues.borrow().get(&wake).is_none_or(|q| q.is_empty()), "{build}: no edge without a captured layout");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ios5_hsic_baseband_advertises_the_usb_device_plugin_only_on_9b206() -> Result<()> {
+        // The plugin factory lookup goes through the service table, so the
+        // same Service value must answer differently per build: 9B206 names
+        // the USB device plugin (what createUSBController and
+        // ATCSUSBIPCDriver open), the iOS 6 builds keep their prior bytes.
+        let hsic_bb = dt_node(&[("name", b"hsic-baseband\0")], &[]);
+        let ehci = dt_node(&[("name", b"usb-ehci\0")], &[hsic_bb]);
+        let usb = dt_node(&[("name", b"usb-complex\0")], &[ehci]);
+        let arm = dt_node(&[("name", b"arm-io\0")], &[usb]);
+        let bb = dt_node(&[("name", b"baseband\0"), ("compatible", b"baseband,n94\0")], &[]);
+        let root_blob = dt_node(&[("name", b"device-tree\0")], &[arm, bb]);
+        let make_machine = |build: &'static str| -> Result<Machine> {
+            let mut pack = crate::pack::Pack::empty();
+            pack.build = build;
+            pack.tree = std::rc::Rc::new(crate::iokit::DeviceTree::parse(&root_blob)?);
+            let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+            let mut m = Machine::empty(pack, &resources, "/probe", false)?;
+            std::rc::Rc::get_mut(&mut m.world).unwrap().offline_modem = true;
+            Ok(m)
+        };
+        for (build, expects_plugin) in [("9B206", true), ("10A403", false), ("10B329", false)] {
+            let mut m = make_machine(build)?;
+            for service in [Service::HsicBaseband, Service::BasebandN94] {
+                let (raw, xml) = match m.service_property_lookup(service, "IOCFPlugInTypes", true) {
+                    Some(found) => found,
+                    None => { assert!(!expects_plugin, "{build}: {service:?} advertises the plugin type"); continue; }
+                };
+                assert!(raw.is_none(), "{build}: {service:?} plugin type is a dictionary, not raw bytes");
+                let text = String::from_utf8_lossy(&xml);
+                if expects_plugin {
+                    assert!(text.contains("9dc7b780-9ec0-11d4-a54f-000a27052861"), "{build}: {service:?} {text}");
+                } else {
+                    assert!(!text.contains("9dc7b780-9ec0-11d4-a54f-000a27052861"), "{build}: {service:?} keeps its iOS 6 properties: {text}");
+                }
+            }
+            let (raw, xml) = match m.service_property_lookup(Service::HsicBaseband, "IOUserClientClass", true) {
+                Some(found) => found,
+                None => { assert!(!expects_plugin, "{build}: user-client class"); continue; }
+            };
+            assert!(raw.is_none());
+            let text = String::from_utf8_lossy(&xml);
+            if expects_plugin {
+                assert!(text.contains("IOUSBDeviceUserClientV2"), "{build}: {text}");
+            } else {
+                assert!(!text.contains("IOUSBDeviceUserClientV2"), "{build}: {text}");
+            }
+        }
+        Ok(())
+    }
+
+    // (endpoint address, transfer type) for one interface in a configuration blob.
+    fn interface_endpoints(descriptor: &[u8], interface: u8) -> Vec<(u8, u8)> {
+        let mut out = Vec::new();
+        let mut current = None;
+        let mut p = 0;
+        while p + 2 <= descriptor.len() && descriptor[p] != 0 {
+            let n = usize::from(descriptor[p]);
+            match descriptor[p + 1] {
+                4 => current = Some(descriptor[p + 2]),
+                5 => if current == Some(interface) { out.push((descriptor[p + 2], descriptor[p + 3] & 3)); },
+                _ => {}
+            }
+            p += n;
+        }
+        out
+    }
+
+    #[test]
+    fn usb_interface_plugin_types_key_set_is_unchanged_without_the_ios5_experiment() -> Result<()> {
+        let _staging = IOS5_STAGING_LOCK.lock().unwrap();
+        // The extra ATCS interface type key is an env-gated experiment; by default
+        // every build keeps the stock single-key IOCFPlugInTypes dictionary.
+        assert!(std::env::var_os("ALUMINA_IOS5_PLUGIN_TYPE_56301DF2").is_none());
+        for build in ["9B206", "10A403", "10B329"] {
+            let mut pack = crate::pack::Pack::empty();
+            pack.build = build;
+            let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+            let mut m = Machine::empty(pack, &resources, "/probe", false)?;
+            std::rc::Rc::get_mut(&mut m.world).unwrap().offline_modem = true;
+            crate::macho::map(&mut m.vm.cpu, 0x2000, 0x10000, 3)?;
+            crate::modem_usb::set_ios5_9b206(build == "9B206");
+            let mut req = vec![0; 32];
+            append_string(&mut req, b"IOCFPlugInTypes");
+            let port = m.service_port(Service::ModemIf3);
+            let reply = m.device_rpc(Some("ioService"), 2805, port, &req)?.unwrap();
+            assert_eq!(reply.status, 0, "{build}");
+            let bytes = m.read(word(&reply.payload, 4)?, word(&reply.payload, 8)? as usize)?;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            assert!(text.contains("2d9786c6-9ef3-11d4-ad51-000a27052861"), "{build}: stock key");
+            assert!(!text.contains("56301df2-72de-404b-91ed-ed30bf705121"), "{build}: experiment key stays off");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ios5_publishes_the_qmi_control_interface_alone_until_its_first_frame_is_answered() -> Result<()> {
+        let _staging = IOS5_STAGING_LOCK.lock().unwrap();
+        crate::modem_usb::set_single_pass(Some(false));
+        let hsic_bb = dt_node(&[("name", b"hsic-baseband\0")], &[]);
+        let ehci = dt_node(&[("name", b"usb-ehci\0")], &[hsic_bb]);
+        let usb = dt_node(&[("name", b"usb-complex\0")], &[ehci]);
+        let arm = dt_node(&[("name", b"arm-io\0")], &[usb]);
+        let bb = dt_node(&[("name", b"baseband\0"), ("compatible", b"baseband,n94\0")], &[]);
+        let root_blob = dt_node(&[("name", b"device-tree\0")], &[arm, bb]);
+        // Both the ATCS open path (four-key dictionary) and the libUSBControl
+        // connectInterface path (class name only) walk IOUSBInterface iterators;
+        // the latter disconnects unless exactly one interface is published.
+        let atcs_match = b"<dict><key>IOProviderClass</key><string>IOUSBInterface</string><key>bInterfaceClass</key><integer>255</integer><key>bInterfaceSubClass</key><integer>255</integer><key>idVendor</key><integer>1478</integer></dict>";
+        for (build, stage_one_hits, stage_two_hits) in [("9B206", 2, 8), ("10A403", 8, 8), ("10B329", 8, 8)] {
+            let mut pack = crate::pack::Pack::empty();
+            pack.build = build;
+            pack.tree = std::rc::Rc::new(crate::iokit::DeviceTree::parse(&root_blob)?);
+            let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+            let mut m = Machine::empty(pack, &resources, "/probe", false)?;
+            std::rc::Rc::get_mut(&mut m.world).unwrap().offline_modem = true;
+            crate::macho::map(&mut m.vm.cpu, 0x2000, 0x10000, 3)?;
+            // Tests share a thread, so select the build profile explicitly before
+            // reading any field; the RPC entry re-asserts it on every call.
+            crate::modem_usb::set_ios5_9b206(build == "9B206");
+            // The iOS 6 descriptor is the baseline the 9B206 profile is compared against.
+            let baseline = Some(crate::modem_usb::configuration());
+            let start = b"<dict><key>StartDevice</key><true/></dict>\0";
+            m.put(0x2000, start)?;
+            let port = m.service_port(Service::HsicBaseband);
+            let reply = m.device_rpc(Some("ioService"), 2828, port, &words(&[
+                0x80000013, 52, 0, 0, 0, 2828, 1, 0x2000, start.len() as u32, 0x01000100, 0, 0, start.len() as u32,
+            ]))?.unwrap();
+            assert_eq!(reply.status, 0, "{build}: StartDevice");
+            let walk = |m: &mut Machine, dictionary: &[u8]| -> Result<Vec<u32>> {
+                let wake = m.rights.alloc("receive");
+                let mut req = words(&[0x80000013, 0, 0, 0, 0, 2849, 1, wake, 0, 20 << 16, 0, 0]);
+                append_string(&mut req, b"IOServiceFirstMatch");
+                append_string(&mut req, dictionary);
+                req.extend(words(&[3, 0, 0x101, 0x202]));
+                let len = req.len() as u32;
+                req[4..8].copy_from_slice(&len.to_le_bytes());
+                let iter = m.device_rpc(Some("ioMaster"), 2849, 0, &req)?.unwrap().port.unwrap();
+                m.deliver_modem_matches();
+                let mut hits = Vec::new();
+                for _ in 0..16 {
+                    let reply = m.device_rpc(Some("ioIterator"), 2802, iter, &[])?.unwrap();
+                    let Some(next) = reply.port.filter(|p| *p != 0) else { break; };
+                    hits.push(next);
+                }
+                Ok(hits)
+            };
+            let class_only = b"<dict><key>IOProviderClass</key><string>IOUSBInterface</string></dict>";
+            // Stage one: exactly interface 3 is published on 9B206; iOS 6 is unchanged.
+            let hits = walk(&mut m, atcs_match)?;
+            assert_eq!(hits.len(), stage_one_hits, "{build}: stage-one ATCS hits");
+            let all = walk(&mut m, class_only)?;
+            if build == "9B206" {
+                assert_eq!(hits, vec![m.service_port(Service::ModemIf0), m.service_port(Service::ModemIf3)], "{build}: stage-one publishes the AT interface and the control interface");
+                assert_eq!(all, hits, "{build}: the class-only iterator sees the same two interfaces");
+                // The control interface keeps the CDC control form of the iOS 6 profile:
+                // libUSBControl's USBQMIControl::setupInterruptPipe reads the QMI
+                // control interface through its single interrupt endpoint, and the
+                // ATCS open path takes interface 0's bulk pair instead.
+                assert_eq!(crate::modem_usb::interface_fields(0), (255, 255, 255, 2));
+                assert_eq!(crate::modem_usb::interface_fields(3), (255, 255, 255, 1));
+                assert_eq!(crate::modem_usb::interface_fields(11), (255, 255, 255, 1));
+                let descriptor = crate::modem_usb::configuration();
+                assert_eq!(Some(descriptor.clone()), baseline, "9B206: descriptor bytes as on iOS 6");
+                let endpoints = interface_endpoints(&descriptor, 3);
+                assert_eq!(endpoints.len(), 1, "9B206: interface 3 has the interrupt endpoint");
+                assert!(endpoints.iter().all(|&(addr, attr)| attr == 3 && addr & 0x80 != 0), "interrupt in");
+            } else {
+                assert_eq!(all.len(), 13, "{build}: every interface is published");
+                assert_eq!(Some(crate::modem_usb::configuration()), baseline, "{build}: descriptor bytes unchanged");
+                assert_eq!(crate::modem_usb::interface_fields(3), (255, 255, 255, 1), "{build}: interface 3 keeps the CDC control form");
+            }
+            // Stage two flips once the first CommCenter QMI frame on interface 3 is
+            // answered; the remaining interfaces then appear.
+            if build == "9B206" {
+                m.program = "/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter".into();
+                let wake = m.rights.alloc("receive");
+                let mut client = Client { node: Some(Service::ModemIf3), ..Default::default() };
+                assert_eq!(m.client_rpc(&mut client, 2865, &method_request(0, &[0]))?.status, 0);
+                client.usb_wake_port = Some(wake);
+                // A CTL_GET_CLIENT_ID request on the staged control interface.
+                let command = [1u8, 15, 0, 0, 0, 0, 0, 0x20, 0x22, 0, 4, 0, 1, 1, 0, 3];
+                m.put(0x2000, &command)?;
+                let write = usb_async_request(wake, 0x1236, 0x4562, 12, &[0, 0x21, 0, 0, 3, command.len() as u64, 0x2000, 500, 500], &[], 0x2000, command.len() as u32, 0);
+                let written = m.client_rpc(&mut client, 2866, &write)?;
+                assert_eq!(written.status, 0, "{build}: the staged write is accepted");
+                assert!(crate::modem_usb::qmi_staged(), "{build}: the answered frame flips stage two");
+                let hits = walk(&mut m, atcs_match)?;
+                assert_eq!(hits.len(), stage_two_hits, "{build}: stage-two ATCS hits");
+            }
+        }
+        crate::modem_usb::set_single_pass(None);
+        Ok(())
+    }
+
+    #[test]
+    fn ios5_keeps_idproduct_on_the_at_interface_but_matches_interface_3_alone_for_qmi() -> Result<()> {
+        let _staging = IOS5_STAGING_LOCK.lock().unwrap();
+        crate::modem_usb::set_single_pass(Some(false));
+        let hsic_bb = dt_node(&[("name", b"hsic-baseband\0")], &[]);
+        let ehci = dt_node(&[("name", b"usb-ehci\0")], &[hsic_bb]);
+        let usb = dt_node(&[("name", b"usb-complex\0")], &[ehci]);
+        let arm = dt_node(&[("name", b"arm-io\0")], &[usb]);
+        let bb = dt_node(&[("name", b"baseband\0"), ("compatible", b"baseband,n94\0")], &[]);
+        let root_blob = dt_node(&[("name", b"device-tree\0")], &[arm, bb]);
+        // The AT channel (CommCenter's ATCS stack) matches class/subclass/vendor and
+        // checks bInterfaceNumber against its table; the QMI controller's
+        // connectInterface matches vendor/product/configuration and disconnects unless
+        // exactly one interface answers. iOS 5.1.1 publishes the real product on every
+        // interface (IOUSBLib reads it through the interface) but lets no dictionary
+        // match the AT interface on idProduct.
+        let atcs_match = b"<dict><key>IOProviderClass</key><string>IOUSBInterface</string><key>bInterfaceClass</key><integer>255</integer><key>bInterfaceSubClass</key><integer>255</integer><key>idVendor</key><integer>1478</integer></dict>";
+        // The libUSBControl connectInterface dictionary as CommCenter sends it on
+        // iOS 5.1.1 (observed in the guest trace): class, configuration, interface
+        // number, product and vendor. Interface 0 can never match it, so every
+        // interface publishes the real product and no matching exception remains.
+        let qmi_match = b"<dict><key>IOProviderClass</key><string>IOUSBInterface</string><key>bConfigurationValue</key><integer>1</integer><key>bInterfaceNumber</key><integer>3</integer><key>idProduct</key><integer>36865</integer><key>idVendor</key><integer>1478</integer></dict>";
+        let qmi_match_product_only = b"<dict><key>IOProviderClass</key><string>IOUSBInterface</string><key>idVendor</key><integer>1478</integer><key>idProduct</key><integer>36865</integer><key>bConfigurationValue</key><integer>1</integer></dict>";
+        for build in ["9B206", "10A403", "10B329"] {
+            let mut pack = crate::pack::Pack::empty();
+            pack.build = build;
+            pack.tree = std::rc::Rc::new(crate::iokit::DeviceTree::parse(&root_blob)?);
+            let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+            let mut m = Machine::empty(pack, &resources, "/probe", false)?;
+            std::rc::Rc::get_mut(&mut m.world).unwrap().offline_modem = true;
+            crate::macho::map(&mut m.vm.cpu, 0x2000, 0x10000, 3)?;
+            crate::modem_usb::set_ios5_9b206(build == "9B206");
+            crate::modem_usb::set_qmi_staged(false);
+            let start = b"<dict><key>StartDevice</key><true/></dict>\0";
+            m.put(0x2000, start)?;
+            let port = m.service_port(Service::HsicBaseband);
+            let reply = m.device_rpc(Some("ioService"), 2828, port, &words(&[
+                0x80000013, 52, 0, 0, 0, 2828, 1, 0x2000, start.len() as u32, 0x01000100, 0, 0, start.len() as u32,
+            ]))?.unwrap();
+            assert_eq!(reply.status, 0, "{build}: StartDevice");
+            let walk = |m: &mut Machine, dictionary: &[u8]| -> Result<Vec<u32>> {
+                let wake = m.rights.alloc("receive");
+                let mut req = words(&[0x80000013, 0, 0, 0, 0, 2849, 1, wake, 0, 20 << 16, 0, 0]);
+                append_string(&mut req, b"IOServiceFirstMatch");
+                append_string(&mut req, dictionary);
+                req.extend(words(&[3, 0, 0x101, 0x202]));
+                let len = req.len() as u32;
+                req[4..8].copy_from_slice(&len.to_le_bytes());
+                let iter = m.device_rpc(Some("ioMaster"), 2849, 0, &req)?.unwrap().port.unwrap();
+                m.deliver_modem_matches();
+                let mut hits = Vec::new();
+                for _ in 0..16 {
+                    let reply = m.device_rpc(Some("ioIterator"), 2802, iter, &[])?.unwrap();
+                    let Some(next) = reply.port.filter(|p| *p != 0) else { break; };
+                    hits.push(next);
+                }
+                Ok(hits)
+            };
+            let dict = |m: &mut Machine, service: Service| -> Result<String> {
+                let port = m.service_port(service);
+                let reply = m.device_rpc(Some("ioService"), 2811, port, &[0; 24])?.unwrap();
+                assert_eq!(reply.status, 0, "{build}: getProperties");
+                let bytes = m.read(word(&reply.payload, 4)?, word(&reply.payload, 8)? as usize)?;
+                Ok(String::from_utf8_lossy(&bytes).into_owned())
+            };
+            let get_prop = |m: &mut Machine, service: Service, key: &[u8]| -> Result<Option<Value>> {
+                let mut req = vec![0; 32];
+                append_string(&mut req, key);
+                let port = m.service_port(service);
+                let reply = m.device_rpc(Some("ioService"), 2805, port, &req)?.unwrap();
+                if reply.status == ABSENT {
+                    return Ok(None);
+                }
+                assert_eq!(reply.status, 0);
+                let bytes = m.read(word(&reply.payload, 4)?, word(&reply.payload, 8)? as usize)?;
+                Ok(property(&bytes))
+            };
+            let at = walk(&mut m, atcs_match)?;
+            let qmi = walk(&mut m, qmi_match)?;
+            // A product-only dictionary (no interface number) sees every published
+            // interface, as it would on the real device: both on stage one and on iOS 6.
+            let qmi4 = walk(&mut m, qmi_match_product_only)?;
+            if build == "9B206" {
+                // Stage one: interface 0 (AT) and interface 3 (QMI control) are published.
+                assert_eq!(at, vec![m.service_port(Service::ModemIf0), m.service_port(Service::ModemIf3)], "9B206: the AT dictionary sees the AT interface first, then the control interface");
+                assert_eq!(qmi, vec![m.service_port(Service::ModemIf3)], "9B206: the QMI dictionary sees interface 3 alone");
+                assert_eq!(qmi4, vec![m.service_port(Service::ModemIf0), m.service_port(Service::ModemIf3)], "9B206: a product-only dictionary sees both staged interfaces");
+                assert!(dict(&mut m, Service::ModemIf0)?.contains("<key>idProduct</key><integer>36865</integer>"), "9B206: interface 0 publishes the real product");
+                assert_eq!(get_prop(&mut m, Service::ModemIf0, b"idProduct")?, Some(json!(36865)), "9B206: an explicit read of interface 0's product answers 0x9001");
+                assert!(dict(&mut m, Service::ModemIf3)?.contains("<key>idProduct</key><integer>36865</integer>"), "9B206: interface 3 keeps idProduct");
+                assert!(dict(&mut m, Service::ModemUsb)?.contains("<key>idProduct</key><integer>36865</integer>"), "9B206: the device keeps idProduct");
+            } else {
+                assert_eq!(at.len(), 8, "{build}: the AT dictionary is unchanged on iOS 6");
+                assert_eq!(qmi, vec![m.service_port(Service::ModemIf3)], "{build}: the QMI dictionary sees interface 3 alone on iOS 6 too");
+                assert_eq!(qmi4.len(), 13, "{build}: a product-only dictionary is unchanged on iOS 6");
+                assert!(dict(&mut m, Service::ModemIf0)?.contains("<key>idProduct</key><integer>36865</integer>"), "{build}: interface 0 keeps idProduct");
+            }
+            crate::modem_usb::set_qmi_staged(false);
+        }
+        crate::modem_usb::set_single_pass(None);
+        Ok(())
+    }
+
+    /// iOS 5.1.1 (9B206): the QMI interfaces are published in two stages. A
+    /// matching notification for a second-stage interface (locationd watches
+    /// interface 11) registered while the stage is off must still be kept, and
+    /// must fire only once bb-qmi-staged publishes the interface. iOS 6
+    /// publishes everything at once and is unchanged.
+    #[test]
+    fn ios5_second_stage_qmi_watch_registered_before_staging_fires_only_once_staged() -> Result<()> {
+        let _staging = IOS5_STAGING_LOCK.lock().unwrap();
+        crate::modem_usb::set_single_pass(Some(false));
+        let hsic_bb = dt_node(&[("name", b"hsic-baseband\0")], &[]);
+        let ehci = dt_node(&[("name", b"usb-ehci\0")], &[hsic_bb]);
+        let usb = dt_node(&[("name", b"usb-complex\0")], &[ehci]);
+        let arm = dt_node(&[("name", b"arm-io\0")], &[usb]);
+        let bb = dt_node(&[("name", b"baseband\0"), ("compatible", b"baseband,n94\0")], &[]);
+        let root_blob = dt_node(&[("name", b"device-tree\0")], &[arm, bb]);
+        let dictionary = b"<dict><key>IOProviderClass</key><string>IOUSBInterface</string><key>bConfigurationValue</key><integer>1</integer><key>bInterfaceNumber</key><integer>11</integer><key>idProduct</key><integer>36865</integer><key>idVendor</key><integer>1478</integer></dict>";
+        for build in ["9B206", "10B329"] {
+            let ios5 = build == "9B206";
+            let mut pack = crate::pack::Pack::empty();
+            pack.build = build;
+            pack.tree = std::rc::Rc::new(crate::iokit::DeviceTree::parse(&root_blob)?);
+            let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+            let mut m = Machine::empty(pack, &resources, "/probe", false)?;
+            std::rc::Rc::get_mut(&mut m.world).unwrap().offline_modem = true;
+            crate::macho::map(&mut m.vm.cpu, 0x2000, 0x10000, 3)?;
+            crate::modem_usb::set_ios5_9b206(ios5);
+            crate::modem_usb::set_qmi_staged(false);
+            m.program = "/usr/libexec/locationd".into();
+            let start = b"<dict><key>StartDevice</key><true/></dict>\0";
+            m.put(0x2000, start)?;
+            let port = m.service_port(Service::HsicBaseband);
+            assert_eq!(
+                m.device_rpc(Some("ioService"), 2828, port, &words(&[
+                    0x80000013, 52, 0, 0, 0, 2828, 1, 0x2000, start.len() as u32, 0x01000100, 0, 0, start.len() as u32,
+                ]))?.unwrap().status,
+                0,
+                "{build}: StartDevice"
+            );
+
+            // Stage one is up (interfaces 0 and 3 only on 9B206).
+            assert_eq!(Service::ModemIf11.present(&m.pack.tree, true, true, m.pack.ios6(), false), !ios5);
+            let wake = m.rights.alloc("receive");
+            let mut req = words(&[0x80000013, 0, 0, 0, 0, 2849, 1, wake, 0, 20 << 16, 0, 0]);
+            append_string(&mut req, b"IOServiceFirstMatch");
+            append_string(&mut req, dictionary);
+            req.extend(words(&[3, 0, 0x101, 0x202]));
+            let len = req.len() as u32;
+            req[4..8].copy_from_slice(&len.to_le_bytes());
+            let iter = m.device_rpc(Some("ioMaster"), 2849, 0, &req)?.unwrap().port.unwrap();
+            if ios5 {
+                // Registered although interface 11 is not published yet.
+                assert_eq!(m.device_rpc(Some("ioIterator"), 2802, iter, &[])?.unwrap().port, Some(0));
+                assert!(
+                    m.rights.devices.late_matches.contains_key(&iter),
+                    "9B206: a watch made before the second stage must be registered"
+                );
+                assert_eq!(format!("{:?}", m.rights.devices.late_matches[&iter].nodes), format!("{:?}", [RegistryEntry::Service(Service::ModemIf11)]));
+                // Drained: armed. Delivery must not run ahead of bb-qmi-staged.
+                m.deliver_modem_matches();
+                m.deliver_modem_matches();
+                assert!(
+                    m.rights.queues.borrow().get(&wake).is_none_or(|q| q.is_empty()),
+                    "9B206: nothing may be delivered before the interface is published"
+                );
+                assert!(
+                    m.rights.devices.late_matches.contains_key(&iter),
+                    "9B206: the watch must stay registered until the interface is published"
+                );
+                // bb-qmi-staged: the second-stage interfaces are published.
+                crate::modem_usb::set_qmi_staged(true);
+                m.deliver_modem_matches();
+                let messages = m.rights.queues.borrow();
+                assert_eq!(messages[&wake].len(), 1, "9B206: the watch fires once the interface is published");
+                assert_eq!(
+                    messages[&wake][0].bytes,
+                    words(&[19 | (20 << 8), 44, iter, wake, 0, 53, 0, 101, 0, 0x101, 0x202])
+                );
+                drop(messages);
+                assert_eq!(
+                    m.device_rpc(Some("ioIterator"), 2802, iter, &[])?.unwrap().port,
+                    Some(m.service_port(Service::ModemIf11))
+                );
+                assert_eq!(m.device_rpc(Some("ioIterator"), 2802, iter, &[])?.unwrap().port, Some(0));
+                // No repeat: the node left the watch when it was delivered, so the
+                // one notification already queued is still the only one.
+                m.deliver_modem_matches();
+                assert_eq!(m.rights.queues.borrow()[&wake].len(), 1, "9B206: no second notification for the same publish");
+                assert!(!m.rights.devices.late_matches.contains_key(&iter), "9B206: the emptied watch is retired");
+            } else {
+                // iOS 6: interface 11 exists at once, so this is an ordinary
+                // match (not a late one) and staging is irrelevant.
+                assert_eq!(
+                    m.device_rpc(Some("ioIterator"), 2802, iter, &[])?.unwrap().port,
+                    Some(m.service_port(Service::ModemIf11))
+                );
+                assert!(!m.rights.devices.late_matches.contains_key(&iter));
+                crate::modem_usb::set_qmi_staged(true);
+                m.deliver_modem_matches();
+                assert!(m.rights.queues.borrow().get(&wake).is_none_or(|q| q.is_empty()));
+            }
+            crate::modem_usb::set_ios5_9b206(false);
+            crate::modem_usb::set_qmi_staged(false);
+        }
+        crate::modem_usb::set_single_pass(None);
+        Ok(())
+    }
+
+    /// iOS 5.1.1 (9B206) with ALUMINA_IOS5_SINGLE_PASS (and the loader stage): the
+    /// QMI interfaces are all published with the enumeration, as on iOS 6. What
+    /// keeps each QMI controller at a single match is the interface number in its
+    /// own matching dictionary (ATCS connectInterface), not the staged
+    /// publication; locationd's watch on interface 11 is an ordinary match again.
+    /// With the switch off the staged behaviour is unchanged, and so is every
+    /// other build.
+    #[test]
+    fn ios5_single_pass_publishes_the_qmi_interfaces_with_the_enumeration_only_on_9b206() -> Result<()> {
+        let _staging = IOS5_STAGING_LOCK.lock().unwrap();
+        let hsic_bb = dt_node(&[("name", b"hsic-baseband\0")], &[]);
+        let ehci = dt_node(&[("name", b"usb-ehci\0")], &[hsic_bb]);
+        let usb = dt_node(&[("name", b"usb-complex\0")], &[ehci]);
+        let arm = dt_node(&[("name", b"arm-io\0")], &[usb]);
+        let bb = dt_node(&[("name", b"baseband\0"), ("compatible", b"baseband,n94\0")], &[]);
+        let root_blob = dt_node(&[("name", b"device-tree\0")], &[arm, bb]);
+        // The dictionaries as the guests send them (guest trace): ATCS's attach
+        // dictionary has no interface number; every QMI controller's own has.
+        let atcs = b"<dict><key>IOProviderClass</key><string>IOUSBInterface</string><key>bInterfaceClass</key><integer>255</integer><key>bInterfaceSubClass</key><integer>255</integer><key>idVendor</key><integer>1478</integer></dict>";
+        let qmi = |number: u8| format!("<dict><key>IOProviderClass</key><string>IOUSBInterface</string><key>bConfigurationValue</key><integer>1</integer><key>bInterfaceNumber</key><integer>{number}</integer><key>idProduct</key><integer>36865</integer><key>idVendor</key><integer>1478</integer></dict>").into_bytes();
+        for (build, single_pass, loader) in [
+            ("9B206", false, true), ("9B206", true, true), ("9B206", true, false),
+            ("10A403", true, true), ("10B329", true, true), ("9A334", true, true),
+        ] {
+            let ios5 = build == "9B206";
+            let mut pack = crate::pack::Pack::empty();
+            pack.build = build;
+            pack.tree = std::rc::Rc::new(crate::iokit::DeviceTree::parse(&root_blob)?);
+            let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+            let mut m = Machine::empty(pack, &resources, "/probe", false)?;
+            std::rc::Rc::get_mut(&mut m.world).unwrap().offline_modem = true;
+            crate::macho::map(&mut m.vm.cpu, 0x2000, 0x10000, 3)?;
+            crate::modem_usb::set_ios5_9b206(ios5);
+            crate::modem_usb::set_qmi_staged(false);
+            crate::modem_usb::set_single_pass(Some(single_pass));
+            crate::modem_usb::set_loader_stage(Some(loader));
+            let start = b"<dict><key>StartDevice</key><true/></dict>\0";
+            m.put(0x2000, start)?;
+            let port = m.service_port(Service::HsicBaseband);
+            assert_eq!(
+                m.device_rpc(Some("ioService"), 2828, port, &words(&[
+                    0x80000013, 52, 0, 0, 0, 2828, 1, 0x2000, start.len() as u32, 0x01000100, 0, 0, start.len() as u32,
+                ]))?.unwrap().status,
+                0,
+                "{build}: StartDevice"
+            );
+            let walk = |m: &mut Machine, dictionary: &[u8], name: &[u8]| -> Result<(u32, Vec<u32>, usize)> {
+                let wake = m.rights.alloc("receive");
+                let mut req = words(&[0x80000013, 0, 0, 0, 0, 2849, 1, wake, 0, 20 << 16, 0, 0]);
+                append_string(&mut req, name);
+                append_string(&mut req, dictionary);
+                req.extend(words(&[3, 0, 0x101, 0x202]));
+                let len = req.len() as u32;
+                req[4..8].copy_from_slice(&len.to_le_bytes());
+                let iter = m.device_rpc(Some("ioMaster"), 2849, 0, &req)?.unwrap().port.unwrap();
+                let first = m.device_rpc(Some("ioIterator"), 2802, iter, &[])?.unwrap().port.unwrap_or(0);
+                let mut hits = vec![first];
+                for _ in 0..16 {
+                    let Some(next) = m.device_rpc(Some("ioIterator"), 2802, iter, &[])?.unwrap().port.filter(|p| *p != 0) else { break; };
+                    hits.push(next);
+                }
+                let late = m.rights.devices.late_matches.contains_key(&iter) as usize;
+                Ok((wake, hits, late))
+            };
+            let staged = ios5 && !(single_pass && loader);
+            let tag = format!("{build} single_pass={single_pass} loader={loader}");
+            // Interface 11: published at once unless the two-stage publication is on.
+            assert_eq!(
+                Service::ModemIf11.present(&m.pack.tree, true, true, m.pack.ios6(), false), !staged,
+                "{tag}: interface 11 is published with the enumeration"
+            );
+            // locationd's watch on interface 11: an ordinary match (registered and
+            // already holding the interface) when everything is published at once.
+            let (wake11, hits11, late11) = walk(&mut m, &qmi(11), b"IOServiceFirstMatch")?;
+            assert_eq!(late11, staged as usize, "{tag}: a late watch only while the interface is withheld");
+            if staged {
+                assert_eq!(hits11, vec![0], "{tag}: nothing to hand out yet");
+            } else {
+                assert_eq!(hits11, vec![m.service_port(Service::ModemIf11)], "{tag}: the watch finds interface 11 at registration");
+                assert!(m.rights.queues.borrow().get(&wake11).is_none_or(|q| q.is_empty()), "{tag}: nothing is queued for a match already made");
+            }
+            // Each QMI controller's dictionary matches exactly one interface, the
+            // one carrying its own number, whether all 13 are published or only
+            // interfaces 0 and 3.
+            for (number, service) in [(3u8, Service::ModemIf3), (5, Service::ModemIf5), (7, Service::ModemIf7), (9, Service::ModemIf9)] {
+                let (_, hits, late) = walk(&mut m, &qmi(number), b"IOServiceFirstMatch")?;
+                if staged && number != 3 {
+                    // Withheld until bb-qmi-staged, like interface 11.
+                    assert_eq!(hits, vec![0], "{tag}: QMI controller {number} has nothing to match yet");
+                    assert_eq!(late, 1, "{tag}: QMI controller {number} is a late watch");
+                } else {
+                    assert_eq!(hits, vec![m.service_port(service)], "{tag}: QMI controller {number} matches exactly its own interface");
+                    assert_eq!(late, 0, "{tag}: QMI controller {number} is an ordinary match");
+                }
+            }
+            // ATCS's attach dictionary has no interface number: the AT interface
+            // comes first, and the order of the rest is by interface number.
+            let (_, at, _) = walk(&mut m, atcs, b"IOServiceFirstMatch")?;
+            // modem_usb::interface_fields: class/subclass 255 on interfaces 0, 1, 2 and
+            // every odd number, i.e. the AT interface and the eight control interfaces.
+            let of_number = |n: u8| m.service_port(match n {
+                0 => Service::ModemIf0, 1 => Service::ModemIf1, 2 => Service::ModemIf2, 3 => Service::ModemIf3,
+                5 => Service::ModemIf5, 7 => Service::ModemIf7, 9 => Service::ModemIf9, _ => Service::ModemIf11,
+            });
+            let expected: Vec<u32> = if staged { vec![0, 3] } else { vec![0, 1, 2, 3, 5, 7, 9, 11] }
+                .into_iter().map(of_number).collect();
+            assert_eq!(at.first(), expected.first(), "{tag}: the AT interface is the ATCS dictionary's first match");
+            assert_eq!(at.len(), expected.len(), "{tag}: ATCS dictionary match count");
+            assert_eq!(at, expected, "{tag}: ATCS dictionary matches");
+            crate::modem_usb::set_single_pass(None);
+            crate::modem_usb::set_loader_stage(None);
+            crate::modem_usb::set_ios5_9b206(false);
+            crate::modem_usb::set_qmi_staged(false);
+        }
+        Ok(())
+    }
+
+    /// iOS 5.1.1 (9B206) with ALUMINA_IOS5_SINGLE_PASS (and the loader stage): the
+    /// last DONE reply ends the programming. The baseband reboots into the AT/QMI
+    /// personality, the next power-on enumerates the modem and never the loader,
+    /// and there is no second DLOAD round. With the switch off the two-round
+    /// behaviour of ios5_retires_the_download_function_with_the_last_done_reply_
+    /// only_on_9b206 is unchanged, and iOS 6 is untouched either way.
+    #[test]
+    fn ios5_single_pass_completes_the_programming_with_the_last_done_reply_only_on_9b206() -> Result<()> {
+        let _staging = IOS5_STAGING_LOCK.lock().unwrap();
+        let hsic_bb = dt_node(&[("name", b"hsic-baseband\0")], &[]);
+        let ehci = dt_node(&[("name", b"usb-ehci\0")], &[hsic_bb]);
+        let usb = dt_node(&[("name", b"usb-complex\0")], &[ehci]);
+        let arm = dt_node(&[("name", b"arm-io\0")], &[usb]);
+        let bb = dt_node(&[("name", b"baseband\0"), ("compatible", b"baseband,n94\0")], &[]);
+        let root_blob = dt_node(&[("name", b"device-tree\0")], &[arm, bb]);
+        for (build, single_pass) in [("9B206", true), ("9B206", false), ("10A403", true), ("10B329", true), ("9A334", true)] {
+            let ios5 = build == "9B206";
+            let on = ios5 && single_pass;
+            let mut pack = crate::pack::Pack::empty();
+            pack.build = build;
+            pack.tree = std::rc::Rc::new(crate::iokit::DeviceTree::parse(&root_blob)?);
+            let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+            let mut m = Machine::empty(pack, &resources, "/probe", false)?;
+            std::rc::Rc::get_mut(&mut m.world).unwrap().offline_modem = true;
+            crate::macho::map(&mut m.vm.cpu, 0x2000, 64 * 1024, 3)?;
+            crate::modem_usb::set_ios5_9b206(ios5);
+            crate::modem_usb::set_qmi_staged(false);
+            crate::modem_usb::set_single_pass(Some(single_pass));
+            crate::modem_usb::set_loader_stage(Some(true));
+            m.world.modem_download_mode.set(true);
+            let tag = format!("{build} single_pass={single_pass}");
+            let mut client = Client { node: Some(Service::TrekDownloadInterface), ..Default::default() };
+            assert_eq!(m.client_rpc(&mut client, 2865, &method_request(0, &[0]))?.status, 0, "{tag}: open the download function");
+            let interface = m.service_port(Service::TrekDownloadInterface);
+            let mut osbl = vec![0u8; 40];
+            osbl[0..4].copy_from_slice(&11u32.to_le_bytes());
+            client.sah = Some(crate::modem_usb::Sah::from_members(Some(&osbl), None));
+            let request = |selector: u32, scalars: &[u64], input: &[u8], max_bytes: u32| -> Vec<u8> {
+                let mut r = vec![0u8; 32];
+                r[20..24].copy_from_slice(&2865u32.to_le_bytes());
+                r.extend_from_slice(&selector.to_le_bytes());
+                r.extend_from_slice(&(scalars.len() as u32).to_le_bytes());
+                for scalar in scalars { r.extend_from_slice(&scalar.to_le_bytes()); }
+                r.extend_from_slice(&(input.len() as u32).to_le_bytes());
+                r.extend_from_slice(input);
+                r.resize(r.len().next_multiple_of(4), 0);
+                r.extend_from_slice(&0u64.to_le_bytes());
+                r.extend_from_slice(&0u64.to_le_bytes());
+                r.extend_from_slice(&max_bytes.to_le_bytes());
+                r.extend_from_slice(&0u32.to_le_bytes());
+                r.extend_from_slice(&0u64.to_le_bytes());
+                r.extend_from_slice(&0u64.to_le_bytes());
+                r
+            };
+            let mut hello_response = vec![0u8; 48];
+            hello_response[0..4].copy_from_slice(&2u32.to_le_bytes());
+            hello_response[4..8].copy_from_slice(&48u32.to_le_bytes());
+            assert_eq!(m.client_rpc(&mut client, 2865, &request(7, &[2, 1000, 1000, 0, 0], &hello_response, 0))?.status, 0, "{tag}: HelloResponse");
+            assert_eq!(m.client_rpc(&mut client, 2865, &request(6, &[1, 1000, 1000, 0, 0], &[], 2048))?.status, 0, "{tag}: read the ReadData request");
+            assert_eq!(m.client_rpc(&mut client, 2865, &request(7, &[2, 1000, 1000, 0, 0], &osbl, 0))?.status, 0, "{tag}: image data");
+            assert_eq!(m.client_rpc(&mut client, 2865, &request(6, &[1, 1000, 1000, 0, 0], &[], 2048))?.status, 0, "{tag}: read the EndImageTx request");
+            assert_eq!(m.client_rpc(&mut client, 2865, &request(7, &[2, 1000, 1000, 0, 0], &[5, 0, 0, 0, 8, 0, 0, 0], 0))?.status, 0, "{tag}: EndImageTx response");
+            assert_eq!(client.loader_reply.len(), 12, "{tag}: the Done reply is queued");
+            assert!(!m.world.modem_sah_complete.get(), "{tag}: nothing is complete before the host has the Done reply");
+            assert_eq!(m.client_rpc(&mut client, 2865, &request(6, &[1, 1000, 1000, 0, 0], &[], 2048))?.status, 0, "{tag}: read the Done reply");
+            if on {
+                assert_eq!(m.rights.devices.services.get(&interface), None, "{tag}: the download function is retired with the Done reply");
+                // Single pass: the programming is complete, download mode is off, and
+                // the baseband reboots into the AT/QMI personality.
+                assert!(m.world.modem_sah_complete.get(), "{tag}: complete with the Done reply");
+                assert!(!m.world.modem_download_mode.get(), "{tag}: download mode is off");
+                assert_eq!(m.world.modem_sah_rounds.get(), 1, "{tag}: one Sahara round, no second DLOAD round");
+                assert!(m.world.modem_apps_reboot_at.get().is_some(), "{tag}: the baseband reboots before it enumerates");
+                assert!(m.world.pending_modem_boot.get().is_none(), "{tag}: nothing is enumerated during the reboot");
+                // The host's close on the retired function finds a detached function,
+                // exactly as iOS 6 does on the same call once its download mode is off
+                // (node.download() != modem_download_mode): kIOReturnNoDevice, which
+                // the updater tolerates (§30.113). It completes nothing further and
+                // does not undo the completion.
+                assert_eq!(m.client_rpc(&mut client, 2865, &method_request(1, &[]))?.status, 0xe00002c0, "{tag}: close on the retired function answers kIOReturnNoDevice");
+                assert!(m.world.modem_sah_complete.get(), "{tag}: still complete after the close");
+                assert!(!m.world.modem_download_mode.get(), "{tag}: still not in download mode after the close");
+                let reboot = m.world.modem_apps_reboot_at.get().unwrap();
+                assert_eq!(reboot, m.world.clock.elapsed() + std::time::Duration::from_millis(apps_reboot_ms()), "{tag}: the reboot interval is apps_reboot_ms");
+                // The host's post-pass probe powers the baseband on again right away
+                // (BBUpdater 0x4bad8e): the modem comes up after the reboot interval,
+                // the loader never again.
+                let mut bb_client = Client { node: Some(Service::BasebandN94), ..Default::default() };
+                assert_eq!(m.client_rpc(&mut bb_client, 2865, &method_request(1, &[1]))?.status, 0, "{tag}: power on");
+                assert!(!m.world.modem_download_mode.get(), "{tag}: the power-on leaves download mode off");
+                assert!(!Service::TrekDownloadInterface.present(&m.pack.tree, true, true, m.pack.ios6(), m.world.modem_download_mode.get()), "{tag}: no loader function on the power-on");
+                assert!(!Service::TrekDownloadDevice.present(&m.pack.tree, true, true, m.pack.ios6(), m.world.modem_download_mode.get()), "{tag}: no loader device on the power-on");
+                let pump = |m: &mut Machine| -> Result<Vec<u32>> {
+                    let wake = m.rights.alloc("receive");
+                    let mut req = words(&[0x80000013, 0, 0, 0, 0, 2849, 1, wake, 0, 20 << 16, 0, 0]);
+                    append_string(&mut req, b"IOServiceFirstMatch");
+                    append_string(&mut req, b"<dict><key>IOProviderClass</key><string>IOUSBDevice</string></dict>");
+                    req.extend(words(&[3, 0, 0x101, 0x202]));
+                    let len = req.len() as u32;
+                    req[4..8].copy_from_slice(&len.to_le_bytes());
+                    let iter = m.device_rpc(Some("ioMaster"), 2849, 0, &req)?.unwrap().port.unwrap();
+                    m.deliver_modem_matches();
+                    let mut hits = Vec::new();
+                    for _ in 0..16 {
+                        let reply = m.device_rpc(Some("ioIterator"), 2802, iter, &[])?.unwrap();
+                        let Some(next) = reply.port.filter(|p| *p != 0) else { break; };
+                        hits.push(next);
+                    }
+                    Ok(hits)
+                };
+                // The reboot interval is kept by the slice loop (pump_modem_reboot),
+                // which a unit test drives by hand.
+                m.pump_modem_reboot();
+                assert!(m.world.pending_modem_boot.get().is_none(), "{tag}: still rebooting before the interval");
+                assert_eq!(pump(&mut m)?, Vec::<u32>::new(), "{tag}: nothing is enumerated during the reboot interval");
+                m.world.clock.advance(std::time::Duration::from_millis(apps_reboot_ms()));
+                m.pump_modem_reboot();
+                assert!(m.world.modem_apps_reboot_at.get().is_none(), "{tag}: the reboot is done");
+                let modem = m.service_port(Service::ModemUsb);
+                assert_eq!(pump(&mut m)?, vec![modem], "{tag}: the AT/QMI modem enumerates");
+                assert!(Service::ModemIf11.present(&m.pack.tree, true, true, m.pack.ios6(), false), "{tag}: interface 11 is published with the modem");
+                let mut stale = Client { node: Some(Service::TrekDownloadInterface), ..Default::default() };
+                assert_eq!(m.client_rpc(&mut stale, 2865, &method_request(0, &[0]))?.status, 0xe00002c0, "{tag}: the loader does not come back");
+            } else {
+                // Switch off (9B206) or another build: the programming is not complete
+                // with the Done reply; 9B206 keeps download mode on for the second
+                // DLOAD round, iOS 6 keeps the function until the host closes it.
+                assert!(!m.world.modem_sah_complete.get(), "{tag}: not complete with the Done reply");
+                assert!(m.world.modem_download_mode.get(), "{tag}: download mode is still on");
+                assert!(m.world.modem_apps_reboot_at.get().is_none(), "{tag}: no reboot is scheduled");
+                assert_eq!(m.world.modem_sah_rounds.get(), if ios5 { 1 } else { 0 }, "{tag}: Sahara round count is unchanged");
+                if ios5 {
+                    assert_eq!(m.rights.devices.services.get(&interface), None, "{tag}: the download function is retired with the Done reply");
+                    assert_eq!(m.client_rpc(&mut client, 2865, &request(6, &[1, 10_000, 10_000, 0, 0], &[], 4096))?.status, 0xe00002d6, "{tag}: the retired function has no data");
+                } else {
+                    assert!(m.rights.devices.services.contains_key(&interface), "{tag}: the function stays until the host closes it");
+                }
+            }
+            crate::modem_usb::set_single_pass(None);
+            crate::modem_usb::set_loader_stage(None);
+            crate::modem_usb::set_ios5_9b206(false);
+            crate::modem_usb::set_qmi_staged(false);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ios5_enumeration_delay_holds_the_interfaces_back_only_on_9b206() -> Result<()> {
+        let _staging = IOS5_STAGING_LOCK.lock().unwrap();
+        crate::modem_usb::set_single_pass(Some(false));
+        crate::modem_usb::set_ios5_9b206(false);
+        crate::modem_usb::arm_enum_delay_ms(Some(400));
+        assert!(crate::modem_usb::interface_present(0), "iOS 6 ignores the delay");
+        assert!(crate::modem_usb::interface_present(7), "iOS 6 ignores the delay");
+        crate::modem_usb::set_ios5_9b206(true);
+        assert!(!crate::modem_usb::interface_present(0), "9B206 holds interface 0 back");
+        assert!(!crate::modem_usb::interface_present(3), "9B206 holds interface 3 back");
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        assert!(crate::modem_usb::interface_present(0), "the interfaces appear once the delay has passed");
+        assert!(crate::modem_usb::interface_present(3));
+        assert!(!crate::modem_usb::interface_present(1), "stage one still publishes only 0 and 3");
+        // Without the environment variable the StartDevice path arms nothing.
+        // Tests share one process; this variable is never set by other tests.
+        unsafe { std::env::remove_var("ALUMINA_IOS5_ENUM_DELAY_MS") };
+        crate::modem_usb::arm_enum_delay_ms(None);
+        crate::modem_usb::arm_enum_delay();
+        assert!(crate::modem_usb::interface_present(0), "no delay is armed without the env");
+        let hsic_bb = dt_node(&[("name", b"hsic-baseband\0")], &[]);
+        let ehci = dt_node(&[("name", b"usb-ehci\0")], &[hsic_bb]);
+        let usb = dt_node(&[("name", b"usb-complex\0")], &[ehci]);
+        let arm = dt_node(&[("name", b"arm-io\0")], &[usb]);
+        let bb = dt_node(&[("name", b"baseband\0"), ("compatible", b"baseband,n94\0")], &[]);
+        let root_blob = dt_node(&[("name", b"device-tree\0")], &[arm, bb]);
+        let atcs_match = b"<dict><key>IOProviderClass</key><string>IOUSBInterface</string><key>bInterfaceClass</key><integer>255</integer><key>bInterfaceSubClass</key><integer>255</integer><key>idVendor</key><integer>1478</integer></dict>";
+        for build in ["9B206", "10B329"] {
+            let mut pack = crate::pack::Pack::empty();
+            pack.build = build;
+            pack.tree = std::rc::Rc::new(crate::iokit::DeviceTree::parse(&root_blob)?);
+            let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+            let mut m = Machine::empty(pack, &resources, "/probe", false)?;
+            std::rc::Rc::get_mut(&mut m.world).unwrap().offline_modem = true;
+            crate::macho::map(&mut m.vm.cpu, 0x2000, 0x10000, 3)?;
+            crate::modem_usb::set_ios5_9b206(build == "9B206");
+            let start = b"<dict><key>StartDevice</key><true/></dict>\0";
+            m.put(0x2000, start)?;
+            let port = m.service_port(Service::HsicBaseband);
+            let reply = m.device_rpc(Some("ioService"), 2828, port, &words(&[
+                0x80000013, 52, 0, 0, 0, 2828, 1, 0x2000, start.len() as u32, 0x01000100, 0, 0, start.len() as u32,
+            ]))?.unwrap();
+            assert_eq!(reply.status, 0, "{build}: StartDevice");
+            let wake = m.rights.alloc("receive");
+            let mut req = words(&[0x80000013, 0, 0, 0, 0, 2849, 1, wake, 0, 20 << 16, 0, 0]);
+            append_string(&mut req, b"IOServiceFirstMatch");
+            append_string(&mut req, atcs_match);
+            req.extend(words(&[3, 0, 0x101, 0x202]));
+            let len = req.len() as u32;
+            req[4..8].copy_from_slice(&len.to_le_bytes());
+            let iter = m.device_rpc(Some("ioMaster"), 2849, 0, &req)?.unwrap().port.unwrap();
+            m.deliver_modem_matches();
+            let mut hits = 0;
+            for _ in 0..16 {
+                let reply = m.device_rpc(Some("ioIterator"), 2802, iter, &[])?.unwrap();
+                if reply.port.filter(|p| *p != 0).is_none() { break; }
+                hits += 1;
+            }
+            // No env variable is set in the test process, so StartDevice arms no
+            // delay on either build and the stage-one set is unchanged.
+            assert_eq!(hits, if build == "9B206" { 2 } else { 8 }, "{build}: StartDevice without the env publishes at once");
+        }
+        crate::modem_usb::set_single_pass(None);
+        Ok(())
+    }
+
+    #[test]
+    fn ios5_interface0_sync_reads_share_the_at_stream_and_wait_like_the_real_function() -> Result<()> {
+        let _staging = IOS5_STAGING_LOCK.lock().unwrap();
+        let hsic_bb = dt_node(&[("name", b"hsic-baseband\0")], &[]);
+        let ehci = dt_node(&[("name", b"usb-ehci\0")], &[hsic_bb]);
+        let usb = dt_node(&[("name", b"usb-complex\0")], &[ehci]);
+        let arm = dt_node(&[("name", b"arm-io\0")], &[usb]);
+        let bb = dt_node(&[("name", b"baseband\0"), ("compatible", b"baseband,n94\0")], &[]);
+        let root_blob = dt_node(&[("name", b"device-tree\0")], &[arm, bb]);
+        for build in ["9B206", "10B329"] {
+            let mut pack = crate::pack::Pack::empty();
+            pack.build = build;
+            pack.tree = std::rc::Rc::new(crate::iokit::DeviceTree::parse(&root_blob)?);
+            let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+            let mut m = Machine::empty(pack, &resources, "/probe", false)?;
+            std::rc::Rc::get_mut(&mut m.world).unwrap().offline_modem = true;
+            std::rc::Rc::get_mut(&mut m.world).unwrap().pending_modem_boot.set(Some(std::time::Duration::ZERO));
+            crate::macho::map(&mut m.vm.cpu, 0x2000, 4096, 3)?;
+            crate::modem_usb::set_ios5_9b206(build == "9B206");
+            crate::modem_usb::set_loader_stage(Some(true));
+            let mut client = Client { node: Some(Service::ModemIf0), ..Default::default() };
+            assert_eq!(m.client_rpc(&mut client, 2865, &method_request(0, &[0]))?.status, 0, "{build}: open interface 0");
+            let request = |timeout: u64, max_bytes: u32| -> Vec<u8> {
+                let mut r = vec![0u8; 32];
+                r[20..24].copy_from_slice(&2865u32.to_le_bytes());
+                r.extend_from_slice(&6u32.to_le_bytes());
+                r.extend_from_slice(&5u32.to_le_bytes());
+                for scalar in [1u64, timeout, timeout, 0, 0] { r.extend_from_slice(&scalar.to_le_bytes()); }
+                r.extend_from_slice(&0u32.to_le_bytes());
+                r.extend_from_slice(&0u64.to_le_bytes());
+                r.extend_from_slice(&0u64.to_le_bytes());
+                r.extend_from_slice(&max_bytes.to_le_bytes());
+                r.extend_from_slice(&0u32.to_le_bytes());
+                r.extend_from_slice(&0u64.to_le_bytes());
+                r.extend_from_slice(&0u64.to_le_bytes());
+                r
+            };
+            // Nothing queued: the real function blocks for the caller's timeout; iOS 6's
+            // loader path keeps answering at once.
+            let started = std::time::Instant::now();
+            let reply = m.client_rpc(&mut client, 2865, &request(80, 4096))?;
+            let waited = started.elapsed();
+            assert_eq!(reply.status, 0xe00002d6, "{build}: no data");
+            if build == "9B206" {
+                assert!(waited >= std::time::Duration::from_millis(75), "9B206: the read waits for the timeout ({waited:?})");
+                assert!(waited < std::time::Duration::from_millis(2_000), "9B206: the read returns at the timeout ({waited:?})");
+            } else {
+                assert!(waited < std::time::Duration::from_millis(60), "{build}: iOS 6 does not wait ({waited:?})");
+            }
+            // Queued bytes go to whichever reader comes first.
+            m.world.modem_at_in.borrow_mut().push_back(vec![0x7f]);
+            let reply = m.client_rpc(&mut client, 2865, &request(80, 4096))?;
+            if build == "9B206" {
+                assert_eq!(reply.status, 0, "9B206: the synchronous read is answered");
+                assert!(reply.payload.contains(&0x7f), "9B206: the synchronous read gets the shared stream's bytes: {:02x?}", reply.payload);
+                assert!(m.world.modem_at_in.borrow().is_empty(), "9B206: the first reader consumes the bytes");
+            } else {
+                assert_eq!(reply.status, 0xe00002d6, "{build}: iOS 6 never reads the shared stream");
+                assert_eq!(m.world.modem_at_in.borrow().len(), 1);
+            }
+            crate::modem_usb::set_loader_stage(None);
+        }
+        Ok(())
+    }
+
+
+    #[test]
+    fn ios5_interface0_runs_the_sahara_stage_only_with_the_switch() -> Result<()> {
+        let _staging = IOS5_STAGING_LOCK.lock().unwrap();
+        let hsic_bb = dt_node(&[("name", b"hsic-baseband\0")], &[]);
+        let ehci = dt_node(&[("name", b"usb-ehci\0")], &[hsic_bb]);
+        let usb = dt_node(&[("name", b"usb-complex\0")], &[ehci]);
+        let arm = dt_node(&[("name", b"arm-io\0")], &[usb]);
+        let bb = dt_node(&[("name", b"baseband\0"), ("compatible", b"baseband,n94\0")], &[]);
+        let root_blob = dt_node(&[("name", b"device-tree\0")], &[arm, bb]);
+        let request = |selector: u32, scalars: &[u64], input: &[u8], max_bytes: u32| -> Vec<u8> {
+            let mut r = vec![0u8; 32];
+            r[20..24].copy_from_slice(&2865u32.to_le_bytes());
+            r.extend_from_slice(&selector.to_le_bytes());
+            r.extend_from_slice(&(scalars.len() as u32).to_le_bytes());
+            for scalar in scalars { r.extend_from_slice(&scalar.to_le_bytes()); }
+            r.extend_from_slice(&(input.len() as u32).to_le_bytes());
+            r.extend_from_slice(input);
+            r.resize(r.len().next_multiple_of(4), 0);
+            r.extend_from_slice(&0u64.to_le_bytes());
+            r.extend_from_slice(&0u64.to_le_bytes());
+            r.extend_from_slice(&max_bytes.to_le_bytes());
+            r.extend_from_slice(&0u32.to_le_bytes());
+            r.extend_from_slice(&0u64.to_le_bytes());
+            r.extend_from_slice(&0u64.to_le_bytes());
+            r
+        };
+        let hello = [1u32, 0x18, 1, 1, 0, 0].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let mut hello_response = vec![0u8; 48];
+        hello_response[0..4].copy_from_slice(&2u32.to_le_bytes());
+        hello_response[4..8].copy_from_slice(&48u32.to_le_bytes());
+        for build in ["9B206", "10B329"] {
+            for switch in [false, true] {
+                let mut pack = crate::pack::Pack::empty();
+                pack.build = build;
+                pack.tree = std::rc::Rc::new(crate::iokit::DeviceTree::parse(&root_blob)?);
+                // A 40-byte OSBL member (header id 11 transfers whole) and an 8-byte AMSS.
+                let mut osbl = vec![0u8; 40];
+                osbl[0..4].copy_from_slice(&11u32.to_le_bytes());
+                pack.seed_file("/usr/local/standalone/firmware/Baseband/Trek/osbl.mbn", std::sync::Arc::from(osbl));
+                pack.seed_file("/usr/local/standalone/firmware/Baseband/Trek/amss.mbn", std::sync::Arc::from(vec![0xaau8; 8]));
+                let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+                let mut m = Machine::empty(pack, &resources, "/probe", false)?;
+                std::rc::Rc::get_mut(&mut m.world).unwrap().offline_modem = true;
+                std::rc::Rc::get_mut(&mut m.world).unwrap().pending_modem_boot.set(Some(std::time::Duration::ZERO));
+                crate::macho::map(&mut m.vm.cpu, 0x2000, 4096, 3)?;
+                crate::modem_usb::set_ios5_9b206(build == "9B206");
+                crate::modem_usb::set_loader_stage(Some(true));
+                crate::modem_usb::set_at_sahara(Some(switch));
+                let mut client = Client { node: Some(Service::ModemIf0), ..Default::default() };
+                assert_eq!(m.client_rpc(&mut client, 2865, &method_request(0, &[0]))?.status, 0, "{build} switch={switch}: open interface 0");
+                let active = build == "9B206" && switch;
+                if active {
+                    // The updater waits for the target to speak first: the Hello is
+                    // already in the shared IN stream when the interface opens.
+                    assert_eq!(*m.world.modem_at_in.borrow(), vec![hello.clone()], "9B206: the Sahara Hello is queued at open");
+                    assert!(client.sah.is_some(), "9B206: interface 0 answers through the Sahara engine");
+                    let reply = m.client_rpc(&mut client, 2865, &request(6, &[1, 10_000, 10_000, 0, 0], &[], 4096))?;
+                    assert_eq!(reply.status, 0);
+                    assert_eq!(&reply.payload[4..28], &hello[..], "the updater's first read gets the Hello");
+                    assert!(m.world.modem_at_in.borrow().is_empty(), "the Hello is consumed");
+                } else {
+                    assert!(m.world.modem_at_in.borrow().is_empty(), "{build} switch={switch}: nothing is queued");
+                    assert!(client.sah.is_none(), "{build} switch={switch}: no Sahara engine without the switch");
+                    let started = std::time::Instant::now();
+                    let reply = m.client_rpc(&mut client, 2865, &request(6, &[1, 80, 80, 0, 0], &[], 4096))?;
+                    assert_eq!(reply.status, 0xe00002d6, "{build} switch={switch}: an empty read still times out");
+                    assert!(started.elapsed() < std::time::Duration::from_millis(2_000));
+                    crate::modem_usb::set_at_sahara(None);
+                    crate::modem_usb::set_loader_stage(None);
+                    continue;
+                }
+                // Hello response -> the engine asks for the whole OSBL member.
+                assert_eq!(m.client_rpc(&mut client, 2865, &request(7, &[2, 10_000, 10_000, 0, 0], &hello_response, 0))?.status, 0, "HelloResponse");
+                assert_eq!(client.loader_reply.len(), 20, "the ReadData request is queued");
+                let reply = m.client_rpc(&mut client, 2865, &request(6, &[1, 1_000, 1_000, 0, 0], &[], 4096))?;
+                assert_eq!(reply.status, 0);
+                assert_eq!(reply.payload.len(), 36, "count plus the 20-byte ReadData packet and the trailing counts");
+                assert_eq!(&reply.payload[4..8], &3u32.to_le_bytes(), "the synchronous read serves the Sahara reply first");
+                assert_eq!(&reply.payload[20..24], &40u32.to_le_bytes(), "image 0 is the 40-byte member");
+                assert_eq!(m.client_rpc(&mut client, 2865, &request(7, &[2, 60_000, 60_000, 0, 0], &[0x55u8; 40], 0))?.status, 0, "image 0 data");
+                let reply = m.client_rpc(&mut client, 2865, &request(6, &[1, 1_000, 1_000, 0, 0], &[], 4096))?;
+                assert_eq!(&reply.payload[4..12], &[4, 0, 0, 0, 0x10, 0, 0, 0], "end of image 0");
+                assert_eq!(m.client_rpc(&mut client, 2865, &request(7, &[2, 10_000, 10_000, 0, 0], &[5, 0, 0, 0, 8, 0, 0, 0], 0))?.status, 0, "Done 0");
+                let reply = m.client_rpc(&mut client, 2865, &request(6, &[1, 10_000, 10_000, 0, 0], &[], 4096))?;
+                assert_eq!(reply.payload.len(), 52, "DoneResponse followed by the next Hello");
+                assert_eq!(&reply.payload[16..40], &hello[..], "the second Hello follows the Done response");
+                // Second image: the AMSS member.
+                assert_eq!(m.client_rpc(&mut client, 2865, &request(7, &[2, 10_000, 10_000, 0, 0], &hello_response, 0))?.status, 0, "HelloResponse 2");
+                let reply = m.client_rpc(&mut client, 2865, &request(6, &[1, 1_000, 1_000, 0, 0], &[], 4096))?;
+                assert_eq!(&reply.payload[20..24], &8u32.to_le_bytes(), "image 1 is the 8-byte member");
+                assert_eq!(m.client_rpc(&mut client, 2865, &request(7, &[2, 60_000, 60_000, 0, 0], &[0xaau8; 8], 0))?.status, 0, "image 1 data");
+                let reply = m.client_rpc(&mut client, 2865, &request(6, &[1, 1_000, 1_000, 0, 0], &[], 4096))?;
+                assert_eq!(&reply.payload[4..12], &[4, 0, 0, 0, 0x10, 0, 0, 0], "end of image 1");
+                assert_eq!(m.client_rpc(&mut client, 2865, &request(7, &[2, 10_000, 10_000, 0, 0], &[5, 0, 0, 0, 8, 0, 0, 0], 0))?.status, 0, "Done 1");
+                let reply = m.client_rpc(&mut client, 2865, &request(6, &[1, 10_000, 10_000, 0, 0], &[], 4096))?;
+                assert_eq!(reply.payload.len(), 28, "the last Done response comes alone");
+                assert!(client.sah.as_ref().is_some_and(crate::modem_usb::Sah::finished));
+                assert!(m.world.modem_at_sahara_done.get(), "the interface-0 Sahara stage is over");
+                // The updater closes the function after the transfer; whatever opens it
+                // afterwards (the AT channel) gets an ordinary AT function again.
+                assert_eq!(m.client_rpc(&mut client, 2865, &method_request(1, &[]))?.status, 0, "close after Done");
+                assert_eq!(m.client_rpc(&mut client, 2865, &method_request(0, &[0]))?.status, 0, "reopen as the AT function");
+                assert!(m.world.modem_at_in.borrow().is_empty(), "no second Hello is queued");
+                assert!(client.sah.is_none(), "no Sahara engine after the stage");
+                // Interface 0 is the AT/QMI function, not the download one: the
+                // modem stays up and the programming flags are untouched.
+                assert_eq!(m.world.modem_sah_rounds.get(), 0, "no download retirement from interface 0");
+                assert!(!m.world.modem_sah_complete.get());
+                crate::modem_usb::set_at_sahara(None);
+                crate::modem_usb::set_loader_stage(None);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ios5_retires_the_download_function_with_the_last_done_reply_only_on_9b206() -> Result<()> {
+        let _staging = IOS5_STAGING_LOCK.lock().unwrap();
+        crate::modem_usb::set_single_pass(Some(false));
+        let hsic_bb = dt_node(&[("name", b"hsic-baseband\0")], &[]);
+        let ehci = dt_node(&[("name", b"usb-ehci\0")], &[hsic_bb]);
+        let usb = dt_node(&[("name", b"usb-complex\0")], &[ehci]);
+        let arm = dt_node(&[("name", b"arm-io\0")], &[usb]);
+        let bb = dt_node(&[("name", b"baseband\0"), ("compatible", b"baseband,n94\0")], &[]);
+        let root_blob = dt_node(&[("name", b"device-tree\0")], &[arm, bb]);
+        for build in ["9B206", "10B329"] {
+            let mut pack = crate::pack::Pack::empty();
+            pack.build = build;
+            pack.tree = std::rc::Rc::new(crate::iokit::DeviceTree::parse(&root_blob)?);
+            let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+            let mut m = Machine::empty(pack, &resources, "/probe", false)?;
+            std::rc::Rc::get_mut(&mut m.world).unwrap().offline_modem = true;
+            crate::macho::map(&mut m.vm.cpu, 0x2000, 4096, 3)?;
+            crate::modem_usb::set_ios5_9b206(build == "9B206");
+            m.world.modem_download_mode.set(true);
+            let mut client = Client { node: Some(Service::TrekDownloadInterface), ..Default::default() };
+            assert_eq!(m.client_rpc(&mut client, 2865, &method_request(0, &[0]))?.status, 0, "{build}: open the download function");
+            let interface = m.service_port(Service::TrekDownloadInterface);
+            // One 40-byte image: header id 11 with header[4] = 0.
+            let mut osbl = vec![0u8; 40];
+            osbl[0..4].copy_from_slice(&11u32.to_le_bytes());
+            client.sah = Some(crate::modem_usb::Sah::from_members(Some(&osbl), None));
+            let request = |selector: u32, scalars: &[u64], input: &[u8], max_bytes: u32| -> Vec<u8> {
+                let mut r = vec![0u8; 32];
+                r[20..24].copy_from_slice(&2865u32.to_le_bytes());
+                r.extend_from_slice(&selector.to_le_bytes());
+                r.extend_from_slice(&(scalars.len() as u32).to_le_bytes());
+                for scalar in scalars { r.extend_from_slice(&scalar.to_le_bytes()); }
+                r.extend_from_slice(&(input.len() as u32).to_le_bytes());
+                r.extend_from_slice(input);
+                r.resize(r.len().next_multiple_of(4), 0);
+                r.extend_from_slice(&0u64.to_le_bytes());
+                r.extend_from_slice(&0u64.to_le_bytes());
+                r.extend_from_slice(&max_bytes.to_le_bytes());
+                r.extend_from_slice(&0u32.to_le_bytes());
+                r.extend_from_slice(&0u64.to_le_bytes());
+                r.extend_from_slice(&0u64.to_le_bytes());
+                r
+            };
+            let mut hello_response = vec![0u8; 48];
+            hello_response[0..4].copy_from_slice(&2u32.to_le_bytes());
+            hello_response[4..8].copy_from_slice(&48u32.to_le_bytes());
+            assert_eq!(m.client_rpc(&mut client, 2865, &request(7, &[2, 1000, 1000, 0, 0], &hello_response, 0))?.status, 0, "{build}: HelloResponse");
+            assert_eq!(client.loader_reply.len(), 20, "{build}: the ReadData request is queued");
+            assert_eq!(m.client_rpc(&mut client, 2865, &request(6, &[1, 1000, 1000, 0, 0], &[], 2048))?.status, 0, "{build}: read the ReadData request");
+            assert!(client.loader_reply.is_empty());
+            assert_eq!(m.client_rpc(&mut client, 2865, &request(7, &[2, 1000, 1000, 0, 0], &osbl, 0))?.status, 0, "{build}: image data");
+            assert_eq!(client.loader_reply.len(), 16, "{build}: the EndImageTx request is queued");
+            assert_eq!(m.client_rpc(&mut client, 2865, &request(6, &[1, 1000, 1000, 0, 0], &[], 2048))?.status, 0);
+            assert_eq!(m.client_rpc(&mut client, 2865, &request(7, &[2, 1000, 1000, 0, 0], &[5, 0, 0, 0, 8, 0, 0, 0], 0))?.status, 0, "{build}: EndImageTx response");
+            assert_eq!(client.loader_reply.len(), 12, "{build}: the Done reply is queued");
+            assert!(!m.world.modem_sah_complete.get(), "{build}: nothing is retired before the host has the Done reply");
+            assert_eq!(m.client_rpc(&mut client, 2865, &request(6, &[1, 1000, 1000, 0, 0], &[], 2048))?.status, 0, "{build}: read the Done reply");
+            assert!(client.loader_reply.is_empty());
+            if build == "9B206" {
+                // The baseband has reset with the last Done: the function is gone at once,
+                // but the programming is not complete until the loader's second GO.
+                assert!(!m.world.modem_sah_complete.get(), "9B206: not complete before the second GO");
+                assert!(m.world.modem_download_mode.get());
+                assert_eq!(m.rights.devices.services.get(&interface), None, "9B206: the download function is retired");
+                // Download mode is still on (the loader returns on the next power-on), so the stale
+                // handle answers with no data rather than kIOReturnNoDevice.
+                assert_eq!(m.client_rpc(&mut client, 2865, &request(6, &[1, 10_000, 10_000, 0, 0], &[], 4096))?.status, 0xe00002d6, "9B206: the retired function has no data");
+                // The host's close after the round completes nothing either.
+                assert_eq!(m.client_rpc(&mut client, 2865, &method_request(1, &[]))?.status, 0, "9B206: close on the retired function");
+                assert!(!m.world.modem_sah_complete.get(), "9B206: still not complete after the close");
+                // Next power-on: the loader is back (PID 0x9008), DLOAD only.
+                let mut bb_client = Client { node: Some(Service::BasebandN94), ..Default::default() };
+                assert_eq!(m.client_rpc(&mut bb_client, 2865, &method_request(1, &[1]))?.status, 0, "9B206: power on again");
+                let second = m.service_port(Service::TrekDownloadInterface);
+                assert_ne!(second, interface, "9B206: a fresh download function");
+                let mut round2 = Client { node: Some(Service::TrekDownloadInterface), ..Default::default() };
+                assert_eq!(m.client_rpc(&mut round2, 2865, &method_request(0, &[0]))?.status, 0, "9B206: open the loader again");
+                assert!(round2.sah.is_none(), "9B206: the second round is DLOAD, not Sahara");
+                let go = [0x7e, 0x05, 0x20, 0x01, 0x20, 0x00, 0x9f, 0x1f, 0x7e];
+                assert_eq!(m.client_rpc(&mut round2, 2865, &request(7, &[2, 1000, 1000, 0, 0], &go, 0))?.status, 0, "9B206: second GO");
+                assert!(m.world.modem_sah_complete.get(), "9B206: the second GO completes the programming");
+                assert!(!m.world.modem_download_mode.get());
+                assert_eq!(m.rights.devices.services.get(&second), None, "9B206: the function is retired with the GO");
+                // The next power-on brings the AT/QMI modem up, never the loader again.
+                assert_eq!(m.client_rpc(&mut bb_client, 2865, &method_request(1, &[1]))?.status, 0);
+                let wake = m.rights.alloc("receive");
+                let mut req = words(&[0x80000013, 0, 0, 0, 0, 2849, 1, wake, 0, 20 << 16, 0, 0]);
+                append_string(&mut req, b"IOServiceFirstMatch");
+                append_string(&mut req, b"<dict><key>IOProviderClass</key><string>IOUSBDevice</string></dict>");
+                req.extend(words(&[3, 0, 0x101, 0x202]));
+                let len = req.len() as u32;
+                req[4..8].copy_from_slice(&len.to_le_bytes());
+                let iter = m.device_rpc(Some("ioMaster"), 2849, 0, &req)?.unwrap().port.unwrap();
+                m.deliver_modem_matches();
+                let reply = m.device_rpc(Some("ioIterator"), 2802, iter, &[])?.unwrap();
+                assert_eq!(reply.port, Some(m.service_port(Service::ModemUsb)), "9B206: the modem is back");
+            } else {
+                // iOS 6 keeps the function until the host closes it.
+                assert!(!m.world.modem_sah_complete.get(), "{build}: unchanged");
+                assert!(m.world.modem_download_mode.get());
+                assert!(m.rights.devices.services.contains_key(&interface));
+                assert_eq!(m.client_rpc(&mut client, 2865, &method_request(1, &[]))?.status, 0, "{build}: close");
+                assert!(m.world.modem_sah_complete.get(), "{build}: programmed on close");
+            }
+        }
+        crate::modem_usb::set_single_pass(None);
+        Ok(())
+    }
+
+
+    #[test]
+    fn ios5_stale_loader_device_handle_describes_the_re_enumerated_modem_only_on_9b206() -> Result<()> {
+        let _staging = IOS5_STAGING_LOCK.lock().unwrap();
+        let hsic_bb = dt_node(&[("name", b"hsic-baseband\0")], &[]);
+        let ehci = dt_node(&[("name", b"usb-ehci\0")], &[hsic_bb]);
+        let usb = dt_node(&[("name", b"usb-complex\0")], &[ehci]);
+        let arm = dt_node(&[("name", b"arm-io\0")], &[usb]);
+        let bb = dt_node(&[("name", b"baseband\0"), ("compatible", b"baseband,n94\0")], &[]);
+        let root_blob = dt_node(&[("name", b"device-tree\0")], &[arm, bb]);
+        let read = |selector: u32, scalars: &[u64], max_bytes: u32, max_scalars: u32| -> Vec<u8> {
+            let mut r = vec![0u8; 32];
+            r[20..24].copy_from_slice(&2865u32.to_le_bytes());
+            r.extend_from_slice(&selector.to_le_bytes());
+            r.extend_from_slice(&(scalars.len() as u32).to_le_bytes());
+            for scalar in scalars { r.extend_from_slice(&scalar.to_le_bytes()); }
+            r.extend_from_slice(&0u32.to_le_bytes());
+            r.extend_from_slice(&0u64.to_le_bytes());
+            r.extend_from_slice(&0u64.to_le_bytes());
+            r.extend_from_slice(&max_bytes.to_le_bytes());
+            r.extend_from_slice(&max_scalars.to_le_bytes());
+            r.extend_from_slice(&0u64.to_le_bytes());
+            r.extend_from_slice(&0u64.to_le_bytes());
+            r
+        };
+        for build in ["9B206", "10B329"] {
+            let mut pack = crate::pack::Pack::empty();
+            pack.build = build;
+            pack.tree = std::rc::Rc::new(crate::iokit::DeviceTree::parse(&root_blob)?);
+            let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+            let mut m = Machine::empty(pack, &resources, "/probe", false)?;
+            std::rc::Rc::get_mut(&mut m.world).unwrap().offline_modem = true;
+            crate::macho::map(&mut m.vm.cpu, 0x2000, 64 * 1024, 3)?;
+            crate::modem_usb::set_ios5_9b206(build == "9B206");
+            crate::modem_usb::set_loader_stage(Some(true));
+            crate::modem_usb::set_stale_handle_alias(Some(true));
+            // The host opened the loader device for the programming round.
+            m.world.pending_modem_boot.set(Some(Default::default()));
+            m.world.modem_download_mode.set(true);
+            let device = m.service_port(Service::TrekDownloadDevice);
+            let mut host = Client { node: Some(Service::TrekDownloadDevice), ..Default::default() };
+            let before = m.client_rpc(&mut host, 2865, &read(16, &[], 0, 1))?;
+            assert_eq!(before.status, 0, "{build}: GetDeviceInformation while the loader is up");
+            // The round ended and the programmed baseband enumerated as the modem.
+            m.retire_download_services();
+            assert_eq!(m.rights.devices.services.get(&device), None, "{build}: the download function is retired");
+            m.world.modem_download_mode.set(false);
+            m.world.modem_sah_complete.set(true);
+            let info = m.client_rpc(&mut host, 2865, &read(16, &[], 0, 1))?;
+            let config = m.client_rpc(&mut host, 2865, &read(4, &[0], 4096, 0))?;
+            if build == "9B206" {
+                assert_eq!(info.status, 0, "9B206: the loader device handle describes the modem at its location");
+                assert_eq!(word(&info.payload, 8)?, 1 | (1 << 2) | (1 << 3) | (1 << 4), "9B206: the HSIC port device flags");
+                assert_eq!(config.status, 0, "9B206: the configuration descriptor comes from the modem");
+                let expected = crate::modem_usb::configuration();
+                assert_eq!(word(&config.payload, 0)? as usize, expected.len());
+                assert_eq!(&config.payload[4..4 + expected.len()], &expected[..], "9B206: the AT/QMI configuration, not the download one");
+            } else {
+                assert_eq!(info.status, 0xe00002c0, "{build}: iOS 6 keeps kIOReturnNoDevice on the stale handle");
+                assert_eq!(config.status, 0xe00002c0, "{build}: iOS 6 keeps kIOReturnNoDevice on the stale handle");
+            }
+            // The stale interface handle stays a detached function on both builds.
+            let mut stale = Client { node: Some(Service::TrekDownloadInterface), ..Default::default() };
+            assert_eq!(m.client_rpc(&mut stale, 2865, &read(6, &[1, 10, 10, 0, 0], 4096, 0))?.status, 0xe00002c0, "{build}: the loader interface is gone");
+            // A powered-down baseband leaves no device to describe either.
+            m.world.pending_modem_boot.set(None);
+            assert_eq!(m.client_rpc(&mut host, 2865, &read(16, &[], 0, 1))?.status, 0xe00002c0, "{build}: nothing at the location");
+            // Without the alias the stale handle is a detached function on both builds.
+            crate::modem_usb::set_stale_handle_alias(Some(false));
+            m.world.pending_modem_boot.set(Some(Default::default()));
+            assert_eq!(m.client_rpc(&mut host, 2865, &read(16, &[], 0, 1))?.status, 0xe00002c0, "{build}: no alias, kIOReturnNoDevice");
+            crate::modem_usb::set_stale_handle_alias(None);
+            crate::modem_usb::set_loader_stage(None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ios5_power_cycle_of_the_programmed_modem_restarts_the_loader_handshake_only_on_9b206() -> Result<()> {
+        let _staging = IOS5_STAGING_LOCK.lock().unwrap();
+        let hsic_bb = dt_node(&[("name", b"hsic-baseband\0")], &[]);
+        let ehci = dt_node(&[("name", b"usb-ehci\0")], &[hsic_bb]);
+        let usb = dt_node(&[("name", b"usb-complex\0")], &[ehci]);
+        let arm = dt_node(&[("name", b"arm-io\0")], &[usb]);
+        let bb = dt_node(&[("name", b"baseband\0"), ("compatible", b"baseband,n94\0")], &[]);
+        let root_blob = dt_node(&[("name", b"device-tree\0")], &[arm, bb]);
+        for build in ["9B206", "10B329"] {
+            let mut pack = crate::pack::Pack::empty();
+            pack.build = build;
+            pack.tree = std::rc::Rc::new(crate::iokit::DeviceTree::parse(&root_blob)?);
+            let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+            let mut m = Machine::empty(pack, &resources, "/probe", false)?;
+            std::rc::Rc::get_mut(&mut m.world).unwrap().offline_modem = true;
+            crate::macho::map(&mut m.vm.cpu, 0x2000, 64 * 1024, 3)?;
+            crate::modem_usb::set_ios5_9b206(build == "9B206");
+            crate::modem_usb::set_loader_stage(Some(true));
+            let power = |m: &mut Machine, selector: u32, scalars: &[u64]| -> Result<()> {
+                let mut client = Client { node: Some(Service::BasebandN94), ..Default::default() };
+                assert_eq!(m.client_rpc(&mut client, 2865, &method_request(selector, scalars))?.status, 0, "{build}: BasebandN94 selector {selector}");
+                Ok(())
+            };
+            let devices = |m: &mut Machine| -> Result<Vec<u32>> {
+                let wake = m.rights.alloc("receive");
+                let mut req = words(&[0x80000013, 0, 0, 0, 0, 2849, 1, wake, 0, 20 << 16, 0, 0]);
+                append_string(&mut req, b"IOServiceFirstMatch");
+                append_string(&mut req, b"<dict><key>IOProviderClass</key><string>IOUSBDevice</string></dict>");
+                req.extend(words(&[3, 0, 0x101, 0x202]));
+                let len = req.len() as u32;
+                req[4..8].copy_from_slice(&len.to_le_bytes());
+                let iter = m.device_rpc(Some("ioMaster"), 2849, 0, &req)?.unwrap().port.unwrap();
+                m.deliver_modem_matches();
+                let mut hits = Vec::new();
+                for _ in 0..16 {
+                    let reply = m.device_rpc(Some("ioIterator"), 2802, iter, &[])?.unwrap();
+                    let Some(next) = reply.port.filter(|p| *p != 0) else { break; };
+                    hits.push(next);
+                }
+                Ok(hits)
+            };
+            // The modem is up: programmed, both Sahara rounds behind it, an AT
+            // boot signal queued for the AT function's reader.
+            m.world.modem_sah_complete.set(true);
+            power(&mut m, 1, &[1])?;
+            m.world.modem_sah_rounds.set(2);
+            m.world.modem_at_sahara_done.set(true);
+            m.world.modem_at_in.borrow_mut().push_back(vec![0x7f]);
+            m.world.modem_reenumeration_pending.set(false);
+            let modem = m.service_port(Service::ModemUsb);
+            assert!(devices(&mut m)?.contains(&modem), "{build}: the AT/QMI modem is enumerated");
+            // CommCenter's reset path (state 7) power-cycles the baseband.
+            power(&mut m, 7, &[])?;
+            if build == "9B206" {
+                assert!(!m.world.modem_sah_complete.get(), "9B206: the programming is gone with the power cycle");
+                assert_eq!(m.world.modem_sah_rounds.get(), 0, "9B206: no Sahara round has been delivered");
+                assert!(!m.world.modem_at_sahara_done.get(), "9B206: the interface-0 stage restarts");
+                assert!(m.world.modem_at_in.borrow().is_empty(), "9B206: no stale AT bytes survive the reset");
+                assert!(m.world.pending_modem_boot.get().is_none(), "9B206: the baseband is off until the next power-on");
+                assert!(!m.world.modem_download_mode.get(), "9B206: download mode is chosen by the next power-on");
+                assert!(devices(&mut m)?.is_empty(), "9B206: nothing is enumerated while the baseband is off");
+                // The stage's next power-on brings the loader back and the handshake
+                // runs from the Sahara round again.
+                power(&mut m, 1, &[1])?;
+                assert!(m.world.modem_download_mode.get(), "9B206: the loader comes first");
+                let loader = m.service_port(Service::TrekDownloadDevice);
+                assert_eq!(devices(&mut m)?, vec![loader], "9B206: the loader (PID 0x9008) alone");
+                let reply = m.device_rpc(Some("ioService"), 2811, loader, &[0; 24])?.unwrap();
+                assert_eq!(reply.status, 0);
+                let bytes = m.read(word(&reply.payload, 4)?, word(&reply.payload, 8)? as usize)?;
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(text.contains("<key>idProduct</key><integer>36872</integer>"), "9B206: the loader carries PID 0x9008: {text}");
+            } else {
+                assert!(m.world.modem_sah_complete.get(), "{build}: iOS 6 keeps the programmed state across the power cycle");
+                assert_eq!(m.world.modem_sah_rounds.get(), 2);
+                assert!(m.world.modem_at_sahara_done.get());
+                assert_eq!(m.world.modem_at_in.borrow().len(), 1);
+                assert!(m.world.pending_modem_boot.get().is_some());
+                assert_eq!(devices(&mut m)?, vec![modem], "{build}: the modem re-enumerates, no loader");
+                power(&mut m, 1, &[1])?;
+                assert!(!m.world.modem_download_mode.get(), "{build}: still the AT/QMI modem");
+                assert_eq!(devices(&mut m)?, vec![modem], "{build}: the modem stays");
+            }
+            crate::modem_usb::set_loader_stage(None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ios5_retiring_the_loader_tells_its_interest_holders_only_on_9b206() -> Result<()> {
+        let _staging = IOS5_STAGING_LOCK.lock().unwrap();
+        let hsic_bb = dt_node(&[("name", b"hsic-baseband\0")], &[]);
+        let ehci = dt_node(&[("name", b"usb-ehci\0")], &[hsic_bb]);
+        let usb = dt_node(&[("name", b"usb-complex\0")], &[ehci]);
+        let arm = dt_node(&[("name", b"arm-io\0")], &[usb]);
+        let bb = dt_node(&[("name", b"baseband\0"), ("compatible", b"baseband,n94\0")], &[]);
+        let root_blob = dt_node(&[("name", b"device-tree\0")], &[arm, bb]);
+        for build in ["9B206", "10B329"] {
+            let mut pack = crate::pack::Pack::empty();
+            pack.build = build;
+            pack.tree = std::rc::Rc::new(crate::iokit::DeviceTree::parse(&root_blob)?);
+            let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+            let mut m = Machine::empty(pack, &resources, "/probe", false)?;
+            std::rc::Rc::get_mut(&mut m.world).unwrap().offline_modem = true;
+            crate::macho::map(&mut m.vm.cpu, 0x2000, 64 * 1024, 3)?;
+            crate::modem_usb::set_ios5_9b206(build == "9B206");
+            crate::modem_usb::set_loader_stage(Some(true));
+            // The loader is up and the host has opened it.
+            m.world.pending_modem_boot.set(Some(Default::default()));
+            m.world.modem_download_mode.set(true);
+            let provider = m.service_port(Service::TrekDownloadDevice);
+            let reply_port = m.rights.alloc("receive");
+            let wake = m.rights.alloc("receive");
+            // 9B206's IOKit creates its notification port right before the
+            // registration (IONotificationPortCreate), then a run-loop port.
+            let notification = if build == "9B206" {
+                let p = m.rights.alloc("receive");
+                m.rights.mark_ionotification_port();
+                let _cf_runloop_port = m.rights.alloc("receive");
+                Some(p)
+            } else {
+                None
+            };
+            // IOServiceAddInterestNotification(provider, "IOGeneralInterest", ...) as
+            // captured on the wire (same 96-byte request the reset-interest test uses).
+            let mut req: Vec<u8> = vec![
+                0x13, 0x15, 0, 0x80, 1, 0, 0, 0, 3, 0xa8, 7, 0, 0, 0, 0, 0, 0xe9, 9, 0xe2, 0x2f, 0x22, 0x0b, 0, 0,
+                1, 0, 0, 0, 0, 0, 0, 0, 0x60, 0x5c, 0x60, 0, 0, 0, 0x14, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+                0x6c, 0xc5, 0x60, 0, 0x12, 0, 0, 0, b'I', b'O', b'G', b'e', b'n', b'e', b'r', b'a', b'l', b'I', b'n', b't', b'e', b'r', b'e', b's',
+                b't', 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0x85, 0x3f, 0x0a, 0, 0x30, 0xc6, 0x19, 0x50, 0, 0, 0, 0,
+            ];
+            req[12..16].copy_from_slice(&reply_port.to_le_bytes());
+            req[28..32].copy_from_slice(&if build == "9B206" { notification.unwrap() } else { wake }.to_le_bytes());
+            req[80..84].copy_from_slice(&provider.to_le_bytes());
+            req[92..96].copy_from_slice(&provider.to_le_bytes());
+            let reply = m.device_rpc(Some("ioService"), 2850, provider, &req)?.unwrap();
+            assert!(reply.port.is_some(), "{build}: a notification handle comes back");
+            let edge_port = if build == "9B206" { notification.unwrap() } else { wake };
+            assert_eq!(!m.rights.devices.download_interests.is_empty(), build == "9B206", "{build}: only 9B206 keeps the loader interest");
+            // Retiring the function (the baseband reset after a GO or the last
+            // Sahara reply) terminates the watched service for its holder.
+            m.retire_download_services();
+            let messages = m.rights.queues.borrow();
+            let delivered = messages.get(&edge_port).map_or(0, |q| q.len());
+            if build == "9B206" {
+                assert_eq!(delivered, 1, "9B206: one termination per registered interest");
+                let message = messages[&edge_port][0].bytes.clone();
+                let word_at = |at: usize| u32::from_le_bytes(message[at * 4..at * 4 + 4].try_into().unwrap());
+                assert_eq!(word_at(0), 0x80001111, "9B206: msgh_bits of an IOKit notification");
+                assert_eq!(word_at(2), 0, "9B206: no remote port, like the baseband reset edge");
+                assert_eq!(word_at(3), edge_port, "9B206: msgh_local_port is the notification port");
+                assert_eq!(word_at(5), 53, "9B206: the IOKit notification id");
+                assert_eq!(word_at(7), provider, "9B206: the terminated service travels in the descriptor");
+                assert_eq!(word_at(20), 0xe0000010, "9B206: kIOMessageServiceIsTerminated");
+                assert_eq!(word_at(13), 0x000a_3f85, "9B206: the holder's reference words are copied through");
+                assert_eq!(word_at(14), 0x5019_c630, "9B206: refcon and callback travel verbatim");
+            } else {
+                assert_eq!(delivered, 0, "{build}: iOS 6 does not tell the holder anything");
+            }
+            drop(messages);
+            assert!(m.rights.devices.download_interests.is_empty(), "{build}: the interest left with the function");
+            m.world.modem_download_mode.set(true);
+            m.service_port(Service::TrekDownloadDevice);
+            m.retire_download_services();
+            assert!(m.rights.queues.borrow().get(&edge_port).is_none_or(|q| q.len() == if build == "9B206" { 1 } else { 0 }), "{build}: nothing more without a new registration");
+            crate::modem_usb::set_loader_stage(None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ios5_retiring_the_loader_delivers_terminate_match_only_on_9b206() -> Result<()> {
+        let _staging = IOS5_STAGING_LOCK.lock().unwrap();
+        let hsic_bb = dt_node(&[("name", b"hsic-baseband\0")], &[]);
+        let ehci = dt_node(&[("name", b"usb-ehci\0")], &[hsic_bb]);
+        let usb = dt_node(&[("name", b"usb-complex\0")], &[ehci]);
+        let arm = dt_node(&[("name", b"arm-io\0")], &[usb]);
+        let bb = dt_node(&[("name", b"baseband\0"), ("compatible", b"baseband,n94\0")], &[]);
+        let root_blob = dt_node(&[("name", b"device-tree\0")], &[arm, bb]);
+        for build in ["9B206", "10B329"] {
+            let mut pack = crate::pack::Pack::empty();
+            pack.build = build;
+            pack.tree = std::rc::Rc::new(crate::iokit::DeviceTree::parse(&root_blob)?);
+            let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+            let mut m = Machine::empty(pack, &resources, "/probe", false)?;
+            std::rc::Rc::get_mut(&mut m.world).unwrap().offline_modem = true;
+            crate::macho::map(&mut m.vm.cpu, 0x2000, 64 * 1024, 3)?;
+            crate::modem_usb::set_ios5_9b206(build == "9B206");
+            crate::modem_usb::set_loader_stage(Some(true));
+
+            // Bring the loader up via the same enumeration path CommCenter sees so
+            // TrekDownloadDevice carries locationID 0x01200000.
+            m.world.modem_download_mode.set(true);
+            m.enumerate_offline_modem();
+
+            // Register IOServiceAddMatchingNotification("IOServiceTerminate", IOUSBDevice).
+            let wake = m.rights.alloc("receive");
+            let mut req = words(&[0x80000013, 0, 0, 0, 0, 2849, 1, wake, 0, 20 << 16, 0, 0]);
+            append_string(&mut req, b"IOServiceTerminate");
+            append_string(&mut req, b"<dict><key>IOProviderClass</key><string>IOUSBDevice</string></dict>");
+            req.extend(words(&[3, 0, 0x4d9661, 0x5019_c630]));
+            let len = req.len() as u32;
+            req[4..8].copy_from_slice(&len.to_le_bytes());
+            let iter = m.device_rpc(Some("ioMaster"), 2849, 0, &req)?.unwrap().port.unwrap();
+
+            assert_eq!(
+                m.rights.devices.download_terminates.contains_key(&iter),
+                build == "9B206",
+                "{build}: only 9B206 registers download_terminates"
+            );
+
+            // Initial IOIteratorNext must return 0 (empty) and arm the terminate watch.
+            let initial = m.device_rpc(Some("ioIterator"), 2802, iter, &[])?.unwrap();
+            assert_eq!(initial.port, Some(0), "{build}: initial IOServiceTerminate iterator is empty");
+
+            // Retiring the loader delivers notification_type == 102 on 9B206 only.
+            m.retire_download_services();
+            let delivered = m.rights.queues.borrow().get(&wake).map_or(0, |q| q.len());
+            if build == "9B206" {
+                assert_eq!(delivered, 1, "9B206: one IOServiceTerminate notification delivered");
+                let msg = m.rights.queues.borrow()[&wake][0].bytes.clone();
+                let word_at = |at: usize| u32::from_le_bytes(msg[at * 4..at * 4 + 4].try_into().unwrap());
+                assert_eq!(word_at(0), 19 | (20 << 8));
+                assert_eq!(word_at(1), (8 + 3) * 4);
+                assert_eq!(word_at(2), iter);
+                assert_eq!(word_at(3), wake);
+                assert_eq!(word_at(5), 53);
+                assert_eq!(word_at(7), 102, "9B206: kIOServiceTerminatedNotificationType");
+                assert_eq!(word_at(8), 0);
+                assert_eq!(word_at(9), 0x4d9661);
+                assert_eq!(word_at(10), 0x5019_c630);
+
+                // Retiring again while unarmed must NOT send a duplicate notification.
+                m.retire_download_services();
+                assert_eq!(m.rights.queues.borrow()[&wake].len(), 1, "9B206: no duplicate while unarmed");
+
+                // IOIteratorNext yields TrekDownloadDevice whose locationID reads 0x1200000 via MIG 2805.
+                let next = m.device_rpc(Some("ioIterator"), 2802, iter, &[])?.unwrap();
+                let term_port = next.port.expect("9B206: terminated TrekDownloadDevice port");
+                assert_ne!(term_port, 0);
+                assert_eq!(
+                    m.rights.devices.services.get(&term_port).copied(),
+                    Some(Service::TrekDownloadDevice)
+                );
+                let mut prop_req = vec![0; 32];
+                append_string(&mut prop_req, b"locationID");
+                let prop_reply = m.device_rpc(Some("ioService"), 2805, term_port, &prop_req)?.unwrap();
+                assert_eq!(prop_reply.status, 0, "9B206: MIG 2805 locationID succeeds on terminated port");
+                let prop_bytes = m.read(word(&prop_reply.payload, 4)?, word(&prop_reply.payload, 8)? as usize)?;
+                assert_eq!(property(&prop_bytes), Some(json!(0x0120_0000)), "9B206: terminated loader carries locationID 0x1200000");
+
+                // Draining again returns 0 and re-arms without sending a message immediately.
+                let drained = m.device_rpc(Some("ioIterator"), 2802, iter, &[])?.unwrap();
+                assert_eq!(drained.port, Some(0), "9B206: iterator drains back to 0");
+                assert!(m.rights.devices.download_terminates[&iter].armed, "9B206: draining re-arms watch");
+                assert_eq!(m.rights.queues.borrow()[&wake].len(), 1, "9B206: draining alone does not notify");
+            } else {
+                assert_eq!(delivered, 0, "{build}: iOS 6 never delivers download terminate match");
+                let next = m.device_rpc(Some("ioIterator"), 2802, iter, &[])?.unwrap();
+                assert_eq!(next.port, Some(0), "{build}: iOS 6 iterator stays empty");
+            }
+
+            crate::modem_usb::set_loader_stage(None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ios5_programmed_baseband_reboots_for_a_moment_before_it_enumerates_only_on_9b206() -> Result<()> {
+        let _staging = IOS5_STAGING_LOCK.lock().unwrap();
+        let hsic_bb = dt_node(&[("name", b"hsic-baseband\0")], &[]);
+        let ehci = dt_node(&[("name", b"usb-ehci\0")], &[hsic_bb]);
+        let usb = dt_node(&[("name", b"usb-complex\0")], &[ehci]);
+        let arm = dt_node(&[("name", b"arm-io\0")], &[usb]);
+        let bb = dt_node(&[("name", b"baseband\0"), ("compatible", b"baseband,n94\0")], &[]);
+        let root_blob = dt_node(&[("name", b"device-tree\0")], &[arm, bb]);
+        for build in ["9B206", "10B329"] {
+            let mut pack = crate::pack::Pack::empty();
+            pack.build = build;
+            pack.tree = std::rc::Rc::new(crate::iokit::DeviceTree::parse(&root_blob)?);
+            let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+            let mut m = Machine::empty(pack, &resources, "/probe", false)?;
+            std::rc::Rc::get_mut(&mut m.world).unwrap().offline_modem = true;
+            crate::macho::map(&mut m.vm.cpu, 0x2000, 64 * 1024, 3)?;
+            crate::modem_usb::set_ios5_9b206(build == "9B206");
+            crate::modem_usb::set_loader_stage(Some(true));
+            let devices = |m: &mut Machine| -> Result<Vec<u32>> {
+                let wake = m.rights.alloc("receive");
+                let mut req = words(&[0x80000013, 0, 0, 0, 0, 2849, 1, wake, 0, 20 << 16, 0, 0]);
+                append_string(&mut req, b"IOServiceFirstMatch");
+                append_string(&mut req, b"<dict><key>IOProviderClass</key><string>IOUSBDevice</string></dict>");
+                req.extend(words(&[3, 0, 0x101, 0x202]));
+                let len = req.len() as u32;
+                req[4..8].copy_from_slice(&len.to_le_bytes());
+                let iter = m.device_rpc(Some("ioMaster"), 2849, 0, &req)?.unwrap().port.unwrap();
+                m.deliver_modem_matches();
+                let mut hits = Vec::new();
+                for _ in 0..16 {
+                    let reply = m.device_rpc(Some("ioIterator"), 2802, iter, &[])?.unwrap();
+                    let Some(next) = reply.port.filter(|p| *p != 0) else { break; };
+                    hits.push(next);
+                }
+                Ok(hits)
+            };
+            // The programming is in its last round: the Sahara round is done, the
+            // host sends the final GO over the loader function.
+            m.world.pending_modem_boot.set(Some(Default::default()));
+            m.world.modem_download_mode.set(true);
+            m.world.modem_sah_rounds.set(1);
+            let mut round = Client { node: Some(Service::TrekDownloadInterface), ..Default::default() };
+            assert_eq!(m.client_rpc(&mut round, 2865, &method_request(0, &[0]))?.status, 0, "{build}: open the loader");
+            let go = [0x7e, 0x05, 0x20, 0x01, 0x20, 0x00, 0x9f, 0x1f, 0x7e];
+            let request = |selector: u32, scalars: &[u64], input: &[u8], max_bytes: u32| -> Vec<u8> {
+                let mut r = vec![0u8; 32];
+                r[20..24].copy_from_slice(&2865u32.to_le_bytes());
+                r.extend_from_slice(&selector.to_le_bytes());
+                r.extend_from_slice(&(scalars.len() as u32).to_le_bytes());
+                for scalar in scalars { r.extend_from_slice(&scalar.to_le_bytes()); }
+                r.extend_from_slice(&(input.len() as u32).to_le_bytes());
+                r.extend_from_slice(input);
+                r.resize(r.len().next_multiple_of(4), 0);
+                r.extend_from_slice(&0u64.to_le_bytes());
+                r.extend_from_slice(&0u64.to_le_bytes());
+                r.extend_from_slice(&max_bytes.to_le_bytes());
+                r.extend_from_slice(&0u32.to_le_bytes());
+                r.extend_from_slice(&0u64.to_le_bytes());
+                r.extend_from_slice(&0u64.to_le_bytes());
+                r
+            };
+            assert_eq!(m.client_rpc(&mut round, 2865, &request(7, &[2, 1000, 1000, 0, 0], &go, 0))?.status, 0, "{build}: final GO");
+            let modem = m.service_port(Service::ModemUsb);
+            if build == "9B206" {
+                assert!(m.world.modem_sah_complete.get(), "9B206: programming complete");
+                assert!(m.world.modem_apps_reboot_at.get().is_some(), "9B206: the baseband reboots before it enumerates");
+                assert!(m.world.pending_modem_boot.get().is_none(), "9B206: nothing is on the bus while it reboots");
+                m.pump_modem_reboot();
+                assert!(m.world.pending_modem_boot.get().is_none(), "9B206: still rebooting before the interval");
+                assert!(devices(&mut m)?.is_empty(), "9B206: neither the loader nor the modem matches meanwhile");
+                m.world.clock.advance(std::time::Duration::from_millis(200));
+                m.pump_modem_reboot();
+                assert!(m.world.modem_apps_reboot_at.get().is_none(), "9B206: the reboot is done");
+                assert_eq!(devices(&mut m)?, vec![modem], "9B206: the AT/QMI modem enumerates after the reboot");
+            } else {
+                assert!(m.world.modem_apps_reboot_at.get().is_none(), "{build}: iOS 6 has no reboot interval");
+                assert!(m.world.pending_modem_boot.get().is_some(), "{build}: iOS 6 keeps the modem powered");
+                m.pump_modem_reboot();
+                let loader = m.service_port(Service::TrekDownloadDevice);
+                assert_eq!(devices(&mut m)?, vec![loader], "{build}: iOS 6 keeps the loader until the host closes it");
+            }
+            crate::modem_usb::set_loader_stage(None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ios5_first_power_on_bring_up_the_loader_only_with_the_experiment_switch() -> Result<()> {
+        let _staging = IOS5_STAGING_LOCK.lock().unwrap();
+        let hsic_bb = dt_node(&[("name", b"hsic-baseband\0")], &[]);
+        let ehci = dt_node(&[("name", b"usb-ehci\0")], &[hsic_bb]);
+        let usb = dt_node(&[("name", b"usb-complex\0")], &[ehci]);
+        let arm = dt_node(&[("name", b"arm-io\0")], &[usb]);
+        let bb = dt_node(&[("name", b"baseband\0"), ("compatible", b"baseband,n94\0")], &[]);
+        let root_blob = dt_node(&[("name", b"device-tree\0")], &[arm, bb]);
+        let device = b"<dict><key>IOProviderClass</key><string>IOUSBDevice</string></dict>";
+        let interface = b"<dict><key>IOProviderClass</key><string>IOUSBInterface</string></dict>";
+        for build in ["9B206", "10B329"] {
+            let mut pack = crate::pack::Pack::empty();
+            pack.build = build;
+            pack.tree = std::rc::Rc::new(crate::iokit::DeviceTree::parse(&root_blob)?);
+            let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+            let mut m = Machine::empty(pack, &resources, "/probe", false)?;
+            std::rc::Rc::get_mut(&mut m.world).unwrap().offline_modem = true;
+            crate::macho::map(&mut m.vm.cpu, 0x2000, 0x10000, 3)?;
+            crate::modem_usb::set_ios5_9b206(build == "9B206");
+            let walk = |m: &mut Machine, dictionary: &[u8]| -> Result<Vec<u32>> {
+                let wake = m.rights.alloc("receive");
+                let mut req = words(&[0x80000013, 0, 0, 0, 0, 2849, 1, wake, 0, 20 << 16, 0, 0]);
+                append_string(&mut req, b"IOServiceFirstMatch");
+                append_string(&mut req, dictionary);
+                req.extend(words(&[3, 0, 0x101, 0x202]));
+                let len = req.len() as u32;
+                req[4..8].copy_from_slice(&len.to_le_bytes());
+                let iter = m.device_rpc(Some("ioMaster"), 2849, 0, &req)?.unwrap().port.unwrap();
+                m.deliver_modem_matches();
+                let mut hits = Vec::new();
+                for _ in 0..16 {
+                    let reply = m.device_rpc(Some("ioIterator"), 2802, iter, &[])?.unwrap();
+                    let Some(next) = reply.port.filter(|p| *p != 0) else { break; };
+                    hits.push(next);
+                }
+                Ok(hits)
+            };
+            let dict = |m: &mut Machine, service: Service| -> Result<String> {
+                let port = m.service_port(service);
+                let reply = m.device_rpc(Some("ioService"), 2811, port, &[0; 24])?.unwrap();
+                assert_eq!(reply.status, 0, "{build}: getProperties");
+                let bytes = m.read(word(&reply.payload, 4)?, word(&reply.payload, 8)? as usize)?;
+                Ok(String::from_utf8_lossy(&bytes).into_owned())
+            };
+            let power = |m: &mut Machine, selector: u32, scalars: &[u64]| -> Result<()> {
+                let mut client = Client { node: Some(Service::BasebandN94), ..Default::default() };
+                assert_eq!(m.client_rpc(&mut client, 2865, &method_request(selector, scalars))?.status, 0, "{build}: BasebandN94 selector {selector}");
+                Ok(())
+            };
+            // With the switch explicitly off, the power-on brings the modem up.
+            crate::modem_usb::set_loader_stage(Some(false));
+            crate::modem_usb::set_single_pass(Some(false));
+            power(&mut m, 1, &[1])?;
+            assert_eq!(walk(&mut m, device)?, vec![m.service_port(Service::ModemUsb)], "{build}: without the switch the power-on brings the modem up");
+            if build != "9B206" {
+                assert_eq!(walk(&mut m, interface)?.len(), 13, "{build}: every modem interface is published");
+                assert!(m.rights.devices.services.values().all(|s| !s.download()), "{build}: iOS 6 never sees the switch");
+                crate::modem_usb::set_loader_stage(None);
+                crate::modem_usb::set_single_pass(None);
+                continue;
+            }
+            assert_eq!(walk(&mut m, interface)?, vec![m.service_port(Service::ModemIf0), m.service_port(Service::ModemIf3)], "9B206: stage one is unchanged");
+            // With the default (None -> enabled on 9B206), the next power-on brings the loader up in place of the
+            // modem: the same USB identity the iOS 6 download device carries, and nothing
+            // else (no iOS 6 download class or property is published to the iOS 5 guest).
+            crate::modem_usb::set_loader_stage(None);
+            crate::modem_usb::set_single_pass(None);
+            power(&mut m, 7, &[])?;
+            assert_eq!(walk(&mut m, device)?, vec![m.service_port(Service::TrekDownloadDevice)], "9B206: the loader device is the only USB device");
+            assert_eq!(walk(&mut m, interface)?, vec![m.service_port(Service::TrekDownloadInterface)], "9B206: the loader interface is the only USB interface");
+            let properties = dict(&mut m, Service::TrekDownloadDevice)?;
+            assert!(properties.contains("<key>idProduct</key><integer>36872</integer>"), "9B206: the loader carries PID 0x9008: {properties}");
+            assert!(properties.contains("Qualcomm CDMA Technologies MSM"), "9B206: the loader keeps the modem's USB product name");
+            assert!(!properties.contains("Trek"), "9B206: no iOS 6 download class or property is published: {properties}");
+            // The replaced modem's registry ports stay mapped, but nothing matches it any more
+            // (both walks above saw the loader alone), which is what IOServiceTerminate conveys.
+        }
+        Ok(())
+    }
+
+
+    #[test]
+    fn ios5_hsic_baseband_accepts_the_host_ready_handshake_only_on_9b206() -> Result<()> {
+        let hsic_bb = dt_node(&[("name", b"hsic-baseband\0")], &[]);
+        let ehci = dt_node(&[("name", b"usb-ehci\0")], &[hsic_bb]);
+        let usb = dt_node(&[("name", b"usb-complex\0")], &[ehci]);
+        let arm = dt_node(&[("name", b"arm-io\0")], &[usb]);
+        let bb = dt_node(&[("name", b"baseband\0"), ("compatible", b"baseband,n94\0")], &[]);
+        let root_blob = dt_node(&[("name", b"device-tree\0")], &[arm, bb]);
+        let make_machine = |build: &'static str| -> Result<Machine> {
+            let mut pack = crate::pack::Pack::empty();
+            pack.build = build;
+            pack.tree = std::rc::Rc::new(crate::iokit::DeviceTree::parse(&root_blob)?);
+            let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+            let mut m = Machine::empty(pack, &resources, "/probe", false)?;
+            std::rc::Rc::get_mut(&mut m.world).unwrap().offline_modem = true;
+            crate::macho::map(&mut m.vm.cpu, 0x2000, 0x10000, 3)?;
+            Ok(m)
+        };
+        // io_registry_entry_set_property: 52-byte request, one out-of-line
+        // descriptor at [24], the dictionary address/length at [28]/[32],
+        // and the length repeated at [48].
+        for (build, accepts) in [("9B206", true), ("10A403", false), ("10B329", false)] {
+            let mut m = make_machine(build)?;
+            let port = m.service_port(Service::HsicBaseband);
+            for (value, step) in [(0u32, "clear"), (1u32, "set")] {
+                let xml = format!("<dict><key>SetHostReady</key><integer>{value}</integer></dict>\0").into_bytes();
+                m.put(0x2000, &xml)?;
+                let req = words(&[
+                    0x80000013, 52, 0, 0, 0, 2828, 1, 0x2000, xml.len() as u32, 0x01000100, 0, 0,
+                    xml.len() as u32,
+                ]);
+                let reply = m.device_rpc(Some("ioService"), 2828, port, &req)?.unwrap();
+                let status = word(&reply.payload, 0).unwrap_or(0xffff);
+                let stored = m
+                    .world
+                    .service_properties
+                    .borrow()
+                    .get(&(Service::HsicBaseband as u32, "SetHostReady".into()))
+                    .and_then(|v| v.as_u64());
+                if accepts {
+                    assert_eq!(status, 0, "{build}: {step} handshake accepted");
+                    assert_eq!(stored, Some(u64::from(value)), "{build}: {step} stored the value");
+                } else {
+                    assert_eq!(status, 0xe00002c7, "{build}: {step} keeps the iOS 6 answer");
+                    assert!(stored.is_none(), "{build}: {step} stored nothing");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn ios5_hsic_paths_ignore_empty_usb_ehci_node() -> Result<()> {
         let ehci = dt_node(&[("name", b"usb-ehci\0")], &[]);
         let usb = dt_node(&[("name", b"usb-complex\0")], &[ehci]);
@@ -4221,6 +6867,39 @@ mod matching_tests {
         let with_bb = crate::iokit::DeviceTree::parse(&dt_node(&[("name", b"device-tree\0")], &[bb]))?;
         for svc in [Service::AudioCodec, Service::BasebandVoice, Service::BasebandAudio] {
             assert!(svc.present(&with_bb, false, false, false, false));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_cs42l65_board_has_no_echo_canceller_or_baseband_port() -> Result<()> {
+        for (compatible, present) in [(b"audio-data,cs42l65\0", false), (b"audio-data,cs42l63\0", true)] {
+            let codec = dt_node(&[("name", b"audio-codec\0"), ("compatible", compatible)], &[]);
+            let i2s = dt_node(&[("name", b"i2s0\0")], &[codec]);
+            let arm = dt_node(&[("name", b"arm-io\0")], &[i2s]);
+            let bb = dt_node(&[("name", b"baseband\0")], &[]);
+            let tree = crate::iokit::DeviceTree::parse(&dt_node(&[("name", b"device-tree\0")], &[arm, bb]))?;
+            assert_eq!(Service::AudioCodec.present(&tree, false, false, true, false), present);
+            assert_eq!(Service::BasebandAudio.present(&tree, false, false, true, false), present);
+            assert!(Service::BasebandVoice.present(&tree, false, false, true, false));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_speaker_amplifier_follows_its_device_tree_node() -> Result<()> {
+        let codec = dt_node(&[("name", b"audio-codec\0")], &[]);
+        let speaker = dt_node(&[("name", b"audio-speaker\0")], &[]);
+        for (node, present) in [(codec, false), (speaker, true)] {
+            let mca = dt_node(&[("name", b"mca0\0")], &[node]);
+            let arm = dt_node(&[("name", b"arm-io\0")], &[mca]);
+            let tree = crate::iokit::DeviceTree::parse(&dt_node(&[("name", b"device-tree\0")], &[arm]))?;
+            assert_eq!(Service::SpeakerAmp.present(&tree, false, false, true, false), present);
+        }
+        assert_eq!(Service::SpeakerAmp.property("device UID"), Some(json!("Speaker")));
+        for (key, channels) in [("input streams", 5), ("output streams", 3)] {
+            let streams = Service::SpeakerAmp.property(key).unwrap();
+            assert_eq!(streams[0]["current format"]["channels per frame"], channels);
         }
         Ok(())
     }
@@ -4337,6 +7016,47 @@ mod surface_port_tests {
             assert!(receiver.read(addr,4).is_err());
             assert!(receiver.world.display.borrow().surface(id).is_none());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn serial_multiplexer_and_baseband_n90_appear_only_on_n90_not_n94() -> Result<()> {
+        let mk = |props: &[(&str, &[u8])], children: &[Vec<u8>]| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend((props.len() as u32).to_le_bytes());
+            out.extend((children.len() as u32).to_le_bytes());
+            for (k, v) in props {
+                let mut name = [0u8; 32];
+                name[..k.len()].copy_from_slice(k.as_bytes());
+                out.extend(name);
+                out.extend((v.len() as u32).to_le_bytes());
+                out.extend(*v);
+                out.resize(out.len().next_multiple_of(4), 0);
+            }
+            for c in children {
+                out.extend(c);
+            }
+            out
+        };
+        let n90_bb = mk(&[("name", b"baseband\0"), ("compatible", b"baseband,n90\0")], &[]);
+        let n90_tree = crate::iokit::DeviceTree::parse(&mk(&[("name", b"device-tree\0")], &[n90_bb]))?;
+        let n94_bb = mk(&[("name", b"baseband\0"), ("compatible", b"baseband,n94\0")], &[]);
+        let n94_tree = crate::iokit::DeviceTree::parse(&mk(&[("name", b"device-tree\0")], &[n94_bb]))?;
+
+        // The iPhone 4 modem exists only while the baseband switch is on.
+        for service in [Service::BasebandN90, Service::SerialMultiplexer] {
+            assert!(!service.present(&n90_tree, false, false, true, false));
+            assert!(service.present(&n90_tree, false, true, true, false));
+        }
+        assert!(!Service::BasebandN94.present(&n90_tree, false, true, true, false));
+
+        assert!(!Service::BasebandN90.present(&n94_tree, false, true, true, false));
+        assert!(!Service::SerialMultiplexer.present(&n94_tree, false, true, true, false));
+        assert!(Service::BasebandN94.present(&n94_tree, false, true, true, false));
+
+        let asm_match = serde_json::json!({"IONameMatch": "AppleSerialMultiplexer"});
+        assert!(Service::SerialMultiplexer.matches(&asm_match, &n90_tree));
+        assert!(!Service::BasebandN94.matches(&asm_match, &n94_tree));
         Ok(())
     }
 }

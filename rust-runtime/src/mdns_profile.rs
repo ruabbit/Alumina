@@ -7,7 +7,7 @@ pub(crate) struct ResolverProfile(Rc<[u8]>);
 
 impl ResolverProfile {
     pub(crate) fn load(pack: &mut crate::pack::Pack) -> Result<Self, u32> {
-        let offset = match pack.build { "10A403" => 0x25190, "10B329" => 0x25a10, _ => return Err(78) };
+        let offset = match pack.build { "10A403" | "10A405" | "10A406" => 0x25190, "10B329" => 0x25a10, _ => return Err(78) };
         let image = pack.file("/usr/libexec/sandboxd").map_err(|_| 2u32)?;
         let bytes = image.get(offset..offset + 5474).ok_or(22u32)?;
         if format!("{:x}", Sha256::digest(bytes)) != "12242790f12479872427ac0d439be0724cb8bea3daec33181b3f5c32aa75ceb5" { return Err(22); }

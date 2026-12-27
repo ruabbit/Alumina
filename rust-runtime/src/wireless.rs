@@ -95,18 +95,18 @@ pub fn snapshot() -> Wifi {
     s.0.clone()
 }
 
-pub const fn adapter_address(suffix: u8) -> [u8; 6] {
-    let uuid = crate::io_service::DEVICE_UUID;
+pub fn adapter_address(suffix: u8) -> [u8; 6] {
+    let uuid = crate::io_service::device_uuid();
     [(uuid[0] & 0xfc) | 2, uuid[1], uuid[2], uuid[3], uuid[4], suffix]
 }
 // The en0 link address follows the board's WLAN identity: the virtual board
-// UUID by default, or the donor device when its identity is mirrored.
-static ADAPTER: OnceLock<[u8; 6]> = OnceLock::new();
+// UUID by default, or the donor/virtual identity selected for this launch.
+static ADAPTER: RwLock<Option<[u8; 6]>> = RwLock::new(None);
 pub fn set_adapter_address(address: [u8; 6]) {
-    let _ = ADAPTER.set(address);
+    *ADAPTER.write().unwrap() = Some(address);
 }
 pub fn adapter() -> [u8; 6] {
-    *ADAPTER.get_or_init(|| adapter_address(1))
+    ADAPTER.read().unwrap().unwrap_or_else(|| adapter_address(1))
 }
 pub fn link() -> [u8; 17] {
     let [a,b,c,d,e,f] = adapter();
@@ -179,7 +179,24 @@ pub mod guest {
                     include_str!("../resources/iPod4,1/9B206/net-device.json"),
                     include_bytes!("../resources/iPod4,1/9B206/net-device.bin").as_slice(),
                 ),
-                (crate::pack::Device::IPod4_1, _) => (
+                (crate::pack::Device::IPhone3_1, "9B206") => (
+                    include_str!("../resources/iPhone3,1/9B206/net-device.json"),
+                    include_bytes!("../resources/iPhone3,1/9B206/net-device.bin").as_slice(),
+                ),
+                (crate::pack::Device::IPhone3_1, "9A334") => (
+                    include_str!("../resources/iPhone3,1/9A334/net-device.json"),
+                    include_bytes!("../resources/iPhone3,1/9A334/net-device.bin").as_slice(),
+                ),
+                (crate::pack::Device::IPhone3_3, "9B206") => (
+                    include_str!("../resources/iPhone3,3/9B206/net-device.json"),
+                    include_bytes!("../resources/iPhone3,3/9B206/net-device.bin").as_slice(),
+                ),
+                (crate::pack::Device::IPhone3_3, "9A334") => (
+                    include_str!("../resources/iPhone3,3/9A334/net-device.json"),
+                    include_bytes!("../resources/iPhone3,3/9A334/net-device.bin").as_slice(),
+                ),
+                (crate::pack::Device::IPod4_1 | crate::pack::Device::IPhone3_1 | crate::pack::Device::IPhone3_2 | crate::pack::Device::IPhone3_3
+                    | crate::pack::Device::IPhone5_1 | crate::pack::Device::IPhone5_2 | crate::pack::Device::IPod5_1, _) => (
                     include_str!("../resources/iPod4,1/9A334/net-device.json"),
                     include_bytes!("../resources/iPod4,1/9A334/net-device.bin").as_slice(),
                 ),
@@ -221,7 +238,7 @@ pub mod guest {
             macho::map(&mut m.vm.cpu, CODE + 0xf000, 4096, 3)?;
             for (&site, &(_, cellular)) in &self.hooks {
                 if site == self.photo_view && m.program != "/Applications/MobileSlideShow.app/MobileSlideShow" { continue; }
-                if !cellular || (m.pack.device.has_baseband() && !m.world.offline_modem) {
+                if !cellular || m.pack.device.telephony_stubs(m.world.offline_modem) {
                     let bytes = if site & 1 != 0 {
                         &[0x76, 0xdf][..]
                     } else {
@@ -341,34 +358,119 @@ pub mod guest {
         Ok((val, bytes))
     }
 
+    // Apple80211 kernel events (vendor 1, class 6, subclass 1) in the layout
+    // wifid's PF_SYSTEM reader parses: six header words {total size, vendor,
+    // class, subclass, id, event code}, the 16-byte interface name at 0x18 and
+    // the event-specific trailer at 0x28.
+    const SCAN_COMPLETE: u32 = 10;
+    const LINK_CHANGED: u32 = 4;
+    const RSSI_CHANGED: u32 = 37;
+    const CURRENT_NETWORK: u32 = 103;
+
+    pub(crate) fn kernel_event(id: u32, code: u32, trailer: &[u8]) -> Vec<u8> {
+        let mut event = vec![0u8; 0x28 + trailer.len()];
+        let total = event.len() as u32;
+        for (word, value) in event[..24].chunks_exact_mut(4).zip([total, 1, 6, 1, id, code]) {
+            word.copy_from_slice(&value.to_le_bytes());
+        }
+        event[24..27].copy_from_slice(b"en0");
+        event[0x28..].copy_from_slice(trailer);
+        event
+    }
+
+    // LINK_CHANGED carries {isLinkdown, rssi}. wifid reads the link-down reason
+    // fields behind them only when the byte at +0x68 is set, so a link-up record
+    // that omits them still spans 0x6c bytes.
+    pub(crate) fn link_up_trailer(rssi: i32) -> Vec<u8> {
+        let mut trailer = vec![0u8; 0x6c];
+        trailer[4..8].copy_from_slice(&rssi.to_le_bytes());
+        trailer
+    }
+
     impl Machine {
+        fn next_event_id(&self) -> u32 {
+            let id = self.world.event_id.get().wrapping_add(1);
+            self.world.event_id.set(id);
+            id
+        }
+        /// Queues one record on every PF_SYSTEM socket subscribed to the
+        /// Apple80211 event class and reports each socket that took it.
+        /// Darwin's filter is hierarchical: a zero level matches the rest of
+        /// the hierarchy.
+        fn deliver_kernel_event(&self, event: &[u8], mut delivered: impl FnMut(std::rc::Rc<crate::files::OpenFile>)) -> usize {
+            let mut count = 0;
+            for file in self.world.event_sockets.borrow().iter().filter_map(|s| s.upgrade()) {
+                let matches = {
+                    let options = file.options.borrow();
+                    options.get(&(32, 1)).filter(|filter| filter.len() == 12 && !file.defunct.get())
+                        .is_some_and(|filter| filter.chunks_exact(4).zip([1, 6, 1]).take_while(|(word, _)| *word != [0; 4])
+                            .all(|(word, expected)| u32::from_le_bytes(word.try_into().unwrap()) == expected))
+                };
+                if matches && file.event_kernel.as_ref().is_some_and(|ep| ep.post_record(event).is_ok()) {
+                    count += 1;
+                    delivered(file);
+                }
+            }
+            count
+        }
         fn start_wifi_scan(&self) {
             let wifi = super::snapshot();
             *self.world.wifi_scan.borrow_mut() = scan_results(&wifi);
-            let id = self.world.event_id.get().wrapping_add(1);
-            self.world.event_id.set(id);
-            let mut event = [0u8; 40];
-            for (word, value) in event[..24].chunks_exact_mut(4).zip([40, 1, 6, 1, id, 10]) {
-                word.copy_from_slice(&value.to_le_bytes());
-            }
-            event[24..27].copy_from_slice(b"en0");
-            let mut delivered = 0;
-            for file in self.world.event_sockets.borrow().iter().filter_map(|s| s.upgrade()) {
-                let options = file.options.borrow();
-                let Some(filter) = options.get(&(32, 1)) else { continue };
-                if filter.len() != 12 || file.defunct.get() { continue; }
-                // Darwin's filter is hierarchical: zero matches the rest of the hierarchy.
-                let matches = filter.chunks_exact(4).zip([1, 6, 1]).take_while(|(word, _)| *word != [0; 4])
-                    .all(|(word, expected)| u32::from_le_bytes(word.try_into().unwrap()) == expected);
-                if matches && file.event_kernel.as_ref().is_some_and(|ep| ep.post_record(&event).is_ok()) { delivered += 1; }
-            }
+            let event = kernel_event(self.next_event_id(), SCAN_COMPLETE, &[]);
+            let delivered = self.deliver_kernel_event(&event, |_| {});
             if std::env::var_os("ARMV7_TRACE_RADIO").is_some() {
                 eprintln!("wifi scan complete results={} subscribers={delivered}", self.world.wifi_scan.borrow().len());
             }
         }
+        /// A real driver reports a completed association as a LINK_CHANGED event
+        /// and later RSSI changes as RSSI_CHANGED. wifid takes the signal
+        /// strength it publishes to SpringBoard and Preferences from these two
+        /// events alone, never from the RSSI ioctl, so without them every Wi-Fi
+        /// indicator stays at its weakest bar. The virtual link is up from the
+        /// first request on, so the event is queued behind wifid's first request
+        /// for the current network that finds a subscriber: that is the point at
+        /// which a real driver's association completes and wifid has started its
+        /// device and armed its link-quality timers. A wifid that restarts opens
+        /// a new socket, which gets the announcement again.
+        pub(crate) fn sync_wifi_link_events(&self, wifi: &super::Wifi) {
+            let associated = wifi.current.as_deref().and_then(|ssid| wifi.networks.get(ssid));
+            if !self.world.wifi_power.get() || associated.is_none() {
+                self.world.wifi_link_reported.set(false);
+                return;
+            }
+            let rssi = associated.map_or(0, |ap| ap.rssi.clamp(-127, 0) as i32);
+            let sinks_alive = self.world.wifi_link_sinks.borrow().iter()
+                .all(|sink| sink.upgrade().is_some_and(|file| !file.defunct.get()));
+            let link = !self.world.wifi_link_reported.get() || !sinks_alive;
+            if !link && self.world.wifi_rssi_reported.get() == Some(rssi) {
+                return;
+            }
+            let trailer = if link { link_up_trailer(rssi) } else { rssi.to_le_bytes().to_vec() };
+            let event = kernel_event(self.next_event_id(), if link { LINK_CHANGED } else { RSSI_CHANGED }, &trailer);
+            let mut sinks = Vec::new();
+            let delivered = self.deliver_kernel_event(&event, |file| sinks.push(std::rc::Rc::downgrade(&file)));
+            if delivered == 0 {
+                return; // wifid has not opened its event socket yet; retry on the next request
+            }
+            if std::env::var_os("ARMV7_TRACE_RADIO").is_some() {
+                eprintln!("wifi kev code={} rssi={rssi} subscribers={delivered}", if link { LINK_CHANGED } else { RSSI_CHANGED });
+            }
+            if link {
+                *self.world.wifi_link_sinks.borrow_mut() = sinks;
+            }
+            self.world.wifi_link_reported.set(true);
+            self.world.wifi_rssi_reported.set(Some(rssi));
+        }
         /// ILP32 apple80211req, shared by the original iOS 6 Wi-Fi clients.
         pub fn wifi_ioctl(&mut self, request: u32, write: bool, uid: u32) -> Result<(), u32> {
             let result = self.wifi_ioctl_inner(request, write, uid);
+            // A failed read matters too: it is how a powered-down or
+            // disconnected radio reports that the link is gone.
+            if !write && self.read(request, 32)
+                .is_ok_and(|req| u32::from_le_bytes(req[16..20].try_into().unwrap()) == CURRENT_NETWORK)
+            {
+                self.sync_wifi_link_events(&super::snapshot());
+            }
             if std::env::var_os("ARMV7_TRACE_RADIO").is_some() {
                 let kind = self.read(request, 32)
                     .map(|req| u32::from_le_bytes(req[16..20].try_into().unwrap()))
@@ -471,7 +573,11 @@ pub mod guest {
                     4 => u32::from(self.world.bluetooth_power.get()),
                     5 => u32::from(self.world.bluetooth_power.replace(size != 0) != (size != 0)),
                     9 => {
-                        let version = crate::modem_usb::firmware_version(self.pack.build);
+                        let version = if self.pack.device.is_mdm9615_baseband() {
+                            crate::modem_mdm9615::firmware_version(self.pack.build).unwrap_or_default()
+                        } else {
+                            crate::modem_usb::firmware_version(self.pack.build)
+                        };
                         if size as usize <= version.len() { 22 } else {
                             self.put(addr, version.as_bytes())?;
                             self.put(addr + version.len() as u32, &[0])?;
@@ -499,7 +605,7 @@ pub mod guest {
                 .net_adapter
                 .get()
                 .and_then(|n| n.hooks.get(&site))
-                && (!cellular || (self.pack.device.has_baseband() && !self.world.offline_modem))
+                && (!cellular || self.pack.device.telephony_stubs(self.world.offline_modem))
             {
                 if std::env::var_os("ARMV7_TRACE_RADIO").is_some() {
                     eprintln!(
@@ -569,6 +675,125 @@ mod tests {
         assert_eq!(machine.u32(0x2104)?, 0);
         machine.put(0x2010, &1u32.to_le_bytes())?;
         assert_eq!(machine.wifi_ioctl(0x2000, false, 501), Err(6));
+        Ok(())
+    }
+
+    #[test]
+    fn kernel_event_records_follow_the_wifid_reader_layout() {
+        let word = |bytes: &[u8], at: usize| i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let link = guest::kernel_event(7, 4, &guest::link_up_trailer(-48));
+        assert_eq!(link.len(), 0x94);
+        assert_eq!((0..6).map(|i| word(&link, i * 4)).collect::<Vec<_>>(), [0x94, 1, 6, 1, 7, 4]);
+        assert_eq!(&link[24..40], b"en0\0\0\0\0\0\0\0\0\0\0\0\0\0");
+        assert_eq!(word(&link, 0x28), 0); // link up
+        assert_eq!(word(&link, 0x2c), -48);
+        assert!(link[0x30..].iter().all(|&byte| byte == 0)); // no link-down reason fields
+        let rssi = guest::kernel_event(9, 37, &(-60i32).to_le_bytes());
+        assert_eq!(rssi.len(), 0x2c);
+        assert_eq!((0..6).map(|i| word(&rssi, i * 4)).collect::<Vec<_>>(), [0x2c, 1, 6, 1, 9, 37]);
+        assert_eq!(&rssi[0x28..], &(-60i32).to_le_bytes());
+        let scan = guest::kernel_event(3, 10, &[]);
+        assert_eq!((scan.len(), word(&scan, 20)), (40, 10));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn event_subscriber(machine: &mut crate::machine::Machine) -> (crate::files::Endpoint, std::rc::Rc<crate::files::OpenFile>) {
+        use std::cell::RefCell;
+        let (reader, sender) = crate::files::Endpoint::pair(false);
+        let filter: Vec<u8> = [1u32, 6, 1].iter().flat_map(|level| level.to_le_bytes()).collect();
+        let file = std::rc::Rc::new(crate::files::OpenFile {
+            socket_family: 32,
+            socket_type: 3,
+            event_kernel: Some(sender),
+            options: RefCell::new(BTreeMap::from([((32, 1), filter)])),
+            ..crate::files::OpenFile::new("socket", 2)
+        });
+        machine.world.event_sockets.borrow_mut().push(std::rc::Rc::downgrade(&file));
+        (reader, file)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wifid_receives_one_link_event_then_only_signal_changes() -> anyhow::Result<()> {
+        use crate::{machine::Machine, pack::Pack, macho};
+        let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+        let mut machine = Machine::empty(Pack::empty(), &resources, "/probe", false)?;
+        let view = |rssi: i64| Wifi {
+            current: Some("lab".to_owned()),
+            networks: BTreeMap::from([("lab".to_owned(), AccessPoint { rssi, bssid: "02:00:00:00:00:09".to_owned(), channel: 6 })]),
+            simulated: true,
+        };
+        // Without a subscriber the link stays unreported so the event is retried.
+        machine.sync_wifi_link_events(&view(-48));
+        assert!(!machine.world.wifi_link_reported.get());
+        let (reader, file) = event_subscriber(&mut machine);
+        let next = |reader: &crate::files::Endpoint| -> Option<Vec<u8>> {
+            let size = reader.available();
+            if size == 0 { return None; }
+            let record = reader.peek(size);
+            reader.consume(size);
+            Some(record)
+        };
+        // The first request that finds wifid's socket reports the association once.
+        machine.sync_wifi_link_events(&view(-48));
+        let link = next(&reader).expect("link event");
+        assert_eq!(link[20..24], 4u32.to_le_bytes());
+        assert_eq!(link[0x28..0x30], [0, 0, 0, 0, 0xd0, 0xff, 0xff, 0xff]);
+        assert!(machine.world.wifi_link_reported.get());
+        machine.sync_wifi_link_events(&view(-48));
+        assert!(next(&reader).is_none());
+        // A changed strength goes out as RSSI_CHANGED; an unchanged one does not.
+        machine.sync_wifi_link_events(&view(-60));
+        // Event ids 1 and 2 went to the unreported link and the link event.
+        let mut expected = vec![0x2c, 0, 0, 0, 1, 0, 0, 0, 6, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 37, 0, 0, 0, b'e', b'n', b'0'];
+        expected.extend([0; 13]);
+        expected.extend((-60i32).to_le_bytes());
+        assert_eq!(next(&reader), Some(expected));
+        machine.sync_wifi_link_events(&view(-60));
+        assert!(next(&reader).is_none());
+        // Powering the radio down or losing the association forgets the link, so
+        // the next association is announced again.
+        machine.world.wifi_power.set(false);
+        machine.sync_wifi_link_events(&view(-60));
+        assert!(!machine.world.wifi_link_reported.get());
+        machine.world.wifi_power.set(true);
+        machine.sync_wifi_link_events(&view(-60));
+        let link = next(&reader).expect("link event after power cycle");
+        assert_eq!(link[20..24], 4u32.to_le_bytes());
+        assert_eq!(link[0x2c..0x30], (-60i32).to_le_bytes());
+        // A restarted wifid opens a new socket and is told about the link again.
+        drop(file);
+        let (reader, _restarted) = event_subscriber(&mut machine);
+        machine.sync_wifi_link_events(&view(-60));
+        assert_eq!(next(&reader).expect("link event for the restarted wifid")[20..24], 4u32.to_le_bytes());
+        // Only a read of the current network re-checks the link, so a scan
+        // request alone never queues an event. The scan-complete record
+        // reaches the same socket.
+        machine.sync_wifi_link_events(&super::snapshot());
+        while next(&reader).is_some() {}
+        macho::map(&mut machine.vm.cpu, 0x2000, 4096, 3)?;
+        machine.put(0x2000, b"en0\0")?;
+        machine.put(0x2010, &19u32.to_le_bytes())?;
+        machine.put(0x2014, &24u32.to_le_bytes())?;
+        machine.put(0x201c, &0x2100u32.to_le_bytes())?;
+        machine.world.wifi_link_reported.set(false);
+        assert_eq!(machine.wifi_ioctl(0x2000, false, 501), Ok(()));
+        assert!(next(&reader).is_none(), "a power read must not announce the link");
+        machine.put(0x2010, &103u32.to_le_bytes())?;
+        machine.put(0x2014, &140u32.to_le_bytes())?;
+        assert_eq!(machine.wifi_ioctl(0x2000, false, 501), Ok(()));
+        assert_eq!(next(&reader).expect("link announced with the current network")[20..24], 4u32.to_le_bytes());
+        // A current-network read that fails because the radio is off forgets the link.
+        machine.world.wifi_power.set(false);
+        assert_eq!(machine.wifi_ioctl(0x2000, false, 501), Err(6));
+        assert!(!machine.world.wifi_link_reported.get());
+        machine.world.wifi_power.set(true);
+        machine.put(0x2010, &10u32.to_le_bytes())?;
+        machine.put(0x2014, &0u32.to_le_bytes())?;
+        assert_eq!(machine.wifi_ioctl(0x2000, true, 0), Ok(()));
+        let scan = next(&reader).expect("scan event");
+        assert_eq!((scan.len(), scan[20..24].to_vec(), scan[24..27].to_vec()), (40, 10u32.to_le_bytes().to_vec(), b"en0".to_vec()));
+        assert!(next(&reader).is_none());
         Ok(())
     }
 

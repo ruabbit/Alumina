@@ -73,6 +73,24 @@ pub struct Ports {
     pub(crate) port_objects: BTreeMap<u32, PortObject>,
     catalog: Rc<RefCell<BTreeMap<u32, &'static str>>>,
     owns: std::collections::BTreeSet<u32>,
+    // The most recent receive port allocated in this task (Ports is per
+    // task; the pid is recorded so a reader can prove the port belongs to
+    // the caller) and still owned, with the thread that allocated it so a
+    // reader can tell a same-task allocation made on another thread apart.
+    // iOS 5's IOKit listens for interest notifications on the port
+    // IONotificationPortCreate makes right before registering, and does not
+    // name it in the request.
+    last_receive_port: std::collections::BTreeMap<(u32, u32), (u64, u32)>,
+    receive_alloc_seq: u64,
+    // The receive port IONotificationPortCreate made on each thread: the
+    // mach_port_allocate whose saved caller return address is the one
+    // inside IONotificationPortCreate (9B206: 0x33e8a253, i.e. the LR pushed
+    // by mach_port_allocate's five-register prologue). iOS 5 listens for
+    // interest notifications on this port (or the port set it joins) and
+    // does not name it in the registration request.
+    ionotification_port: std::collections::BTreeMap<(u32, u32), (u64, u32)>,
+    pub(crate) owner_pid: std::cell::Cell<u32>,
+    owner_tid: std::cell::Cell<u32>,
     pointer_hint: Rc<std::cell::Cell<Option<PointerHint>>>,
     notify: BTreeMap<(u32, u32), u32>,
     backups: Rc<RefCell<BTreeMap<u32, u32>>>,
@@ -265,6 +283,52 @@ impl Ports {
     pub(crate) fn can_receive(&self, name: u32) -> bool {
         self.kind(name)==Some("set") || self.owns.contains(&name)
     }
+    /// The receive port this task (pid) allocated most recently and still owns,
+    /// whichever thread made the allocation.
+    pub(crate) fn last_receive_port(&self, pid: u32) -> Option<u32> {
+        self.last_receive_port
+            .iter()
+            .filter(|((owner, _), _)| *owner == pid)
+            .max_by_key(|(_, (seq, _))| *seq)
+            .and_then(|(_, (_, port))| self.owns.contains(port).then_some(*port))
+    }
+    /// The receive port this task (pid) allocated most recently on the given
+    /// thread and still owns. Allocations made on other threads of the same
+    /// task do not count.
+    pub(crate) fn last_receive_port_in_thread(&self, pid: u32, tid: u32) -> Option<u32> {
+        self.last_receive_port
+            .get(&(pid, tid))
+            .and_then(|(_, port)| self.owns.contains(port).then_some(*port))
+    }
+    /// Records which thread the next receive allocation belongs to.
+    pub(crate) fn set_owner_tid(&self, tid: u32) {
+        self.owner_tid.set(tid);
+    }
+    /// The port IONotificationPortCreate allocated on the given thread of
+    /// the given task, if it is still owned.
+    pub(crate) fn ionotification_port(&self, pid: u32, tid: u32) -> Option<u32> {
+        self.ionotification_port
+            .get(&(pid, tid))
+            .and_then(|(_, port)| self.owns.contains(port).then_some(*port))
+    }
+    /// The task's most recent IONotificationPortCreate port on any thread, if
+    /// it is still owned (for registrations made from a thread that did not
+    /// create its own port).
+    pub(crate) fn ionotification_port_for_task(&self, pid: u32) -> Option<u32> {
+        self.ionotification_port
+            .iter()
+            .filter(|((owner, _), _)| *owner == pid)
+            .filter(|(_, (_, port))| self.owns.contains(port))
+            .max_by_key(|(_, (seq, _))| *seq)
+            .map(|(_, (_, port))| *port)
+    }
+    /// Marks the most recent receive allocation as IONotificationPortCreate's.
+    pub(crate) fn mark_ionotification_port(&mut self) {
+        let key = (self.owner_pid.get(), self.owner_tid.get());
+        let Some((_, port)) = self.last_receive_port.get(&key) else { return };
+        let seq = self.receive_alloc_seq;
+        self.ionotification_port.insert(key, (seq, *port));
+    }
     pub fn forked(&self, pid:u32) -> Self {
         let mut child = Self {
             catalog: self.catalog.clone(),
@@ -285,6 +349,7 @@ impl Ports {
             registered: self.registered,
             ..Default::default()
         };
+        child.owner_pid.set(pid);
         if self.self_name.is_some() {
             let local=child.next_name();
             child.self_name=Some(local);
@@ -459,6 +524,8 @@ impl Ports {
         if !matches!(kind, "fileport" | "surfacePort") {self.catalog.borrow_mut().insert(name, kind);}
         if kind == "receive" {
             self.owns.insert(name);
+            self.receive_alloc_seq += 1;
+            self.last_receive_port.insert((self.owner_pid.get(), self.owner_tid.get()), (self.receive_alloc_seq, name));
             self.send_rights.borrow_mut().ports.insert(name,SendState::default());
         }
         name
@@ -504,6 +571,13 @@ impl Machine {
         name
     }
     pub fn trap(&mut self, id: i32, a: u32, b: u32, c: u32, d: u32, _e: u32) -> Result<u32> {
+        if self.program.ends_with("/CommCenter") && std::env::var_os("ALUMINA_TRACE_BB_PC").is_some() && id != -3 && id != -90 {
+            let armed = crate::modem_usb::trap_trace_window();
+            if armed > 0 {
+                crate::modem_usb::set_trap_trace_window(armed - 1);
+                eprintln!("bb-trap id={id} a={a:#x} b={b:#x} c={c:#x} d={d:#x} tid={} pc={:#x}", self.threads.tid, self.vm.cpu.read_pc());
+            }
+        }
         Ok(match id {
             -3 => {
                 let n = self.world.clock.elapsed().as_nanos() as u64;
@@ -518,7 +592,10 @@ impl Machine {
                 self.threads.port
             }
             -29 => self.rights.copy_special_send("host"),
-            -26 => self.rights.alloc("receive"),
+            -26 => {
+                self.rights.set_owner_tid(self.threads.tid);
+                self.rights.alloc("receive")
+            },
             // sys_dcache_flush: guest writes are already visible in backing memory.
             i32::MIN if d == 1 => 0,
             i32::MIN if d != 2 => 46,
@@ -539,7 +616,26 @@ impl Machine {
                         4 => "dead",
                         _ => return Ok(4),
                     };
+                    self.rights.set_owner_tid(self.threads.tid);
                     let port = self.rights.alloc(k);
+                    if k == "receive" && matches!(self.pack.build, "9A334" | "9B206") {
+                        // mach_port_allocate pushed {r4,r5,r6,r7,lr}: the saved LR at
+                        // [sp+16] is its caller's return address in IONotificationPortCreate
+                        // (9A334: 0x34c834d7, 9B206: 0x33e8a253).
+                        let expected_lr = match self.pack.build {
+                            "9A334" => 0x34c834d7,
+                            _ => 0x33e8a253,
+                        };
+                        let sp = crate::machine::reg(&self.vm.cpu, 13);
+                        if self.u32(sp + 16).ok() == Some(expected_lr) {
+                            self.rights.mark_ionotification_port();
+                        }
+                    }
+                    if k == "receive" && std::env::var_os("ALUMINA_TRACE_INTEREST").is_some() && self.program.ends_with("/CommCenter") {
+                        let sp = crate::machine::reg(&self.vm.cpu, 13);
+                        let stack = (0..6).map(|i| self.u32(sp + 4 * i).unwrap_or(0)).collect::<Vec<_>>();
+                        eprintln!("io-port-alloc pid={} tid={} receive port={port:#x} lr={:#x} trap=-16 sp={sp:#x} stack=[{}]", self.process.pid, self.threads.tid, crate::machine::reg(&self.vm.cpu, 14), stack.iter().map(|w| format!("{w:#x}")).collect::<Vec<_>>().join(" "));
+                    }
                     self.put(c, &port.to_le_bytes())?;
                     0
                 }
@@ -551,12 +647,13 @@ impl Machine {
                 }
                 if id == -19 && std::env::var_os("ARMV7_TRACE_DEVICES").is_some() {
                     eprintln!(
-                        "bb-modrefs pid={} name={} right={} delta={} refs_before={}",
+                        "bb-modrefs pid={} name={} right={} delta={} refs_before={} lr={:#x}",
                         self.process.pid,
                         b,
                         c,
                         d as i32,
-                        self.rights.refs.get(&b).copied().unwrap_or(0)
+                        self.rights.refs.get(&b).copied().unwrap_or(0),
+                        crate::machine::reg(&self.vm.cpu, 14)
                     );
                 }
                 if let Some(extra) = self.rights.dead_credits.borrow_mut().remove(&(b,self.process.pid)) {
@@ -741,6 +838,9 @@ impl Machine {
                         if c != 0 {
                             self.rights.members.entry((c,b)).or_insert_with(ready_order);
                         }
+                    }
+                    if std::env::var_os("ALUMINA_TRACE_INTEREST").is_some() && self.program.ends_with("/CommCenter") {
+                        eprintln!("io-port-member pid={} tid={} trap={id} member={b:#x} set={c:#x}", self.process.pid, self.threads.tid);
                     }
                     0
                 }
@@ -1083,8 +1183,11 @@ impl Machine {
             if !(24..=1 << 20).contains(&send) {
                 return Ok(0x10000008);
             }
-            let req = self.read(addr, send as usize)?;
+            let Ok(req) = self.read(addr, send as usize) else { return Ok(0x10000002); }; // MACH_SEND_INVALID_DATA
             let remote = word(&req, 8)?;
+            if self.program.ends_with("/CommCenter") && std::env::var_os("ALUMINA_TRACE_BB_PC").is_some() && req.len() >= 24 && (word(&req, 20)? == 0xb1c || word(&req, 20)? == 2844 || word(&req, 20)? == 0x1513) {
+                eprintln!("bb-mig2844 msgh_id={:#x} remote={remote:#x}({:?}) local={:#x} size={} bytes={:02x?}", word(&req, 20)?, self.rights.names.get(&remote), word(&req, 12)?, req.len(), &req[..req.len().min(64)]);
+            }
                             if word(&req, 0)? >> 31 == 0 {
                 crate::netinfo_trace::ipc(
                     &self.program,
@@ -1374,6 +1477,9 @@ impl Machine {
         if opts & 2 == 0 {
             return Ok(0);
         }
+        if std::env::var_os("ALUMINA_TRACE_INTEREST").is_some() && self.program.ends_with("/CommCenter") {
+            eprintln!("io-port-recv pid={} tid={} recv_port={port:#x} name={:?} opts={opts:#x}", self.process.pid, self.threads.tid, self.rights.names.get(&port));
+        }
         let wait = crate::threads::Wait::Mach(
             receive_addr,
             recv,
@@ -1658,6 +1764,9 @@ impl Machine {
                     status = self.change_suspend(remote, id == 3605);
                 }
                 (Some("task"), 3409) if get(32)? == 4 => {
+                    if std::env::var_os("ALUMINA_TRACE_BOOTSTRAP").is_some() {
+                        eprintln!("bootstrap get pid={} cached={:?} kind={:?}", self.process.pid, self.rights.bootstrap, self.rights.bootstrap.and_then(|p| self.rights.kind(p)));
+                    }
                     port = Some(match self.rights.bootstrap {
                         Some(0) => 0,
                         Some(p) if self.rights.destroyed.borrow().contains(&p) => u32::MAX,
@@ -1759,7 +1868,14 @@ impl Machine {
                 }
                 (Some("task"), 3204) if req.len() == 36 => {
                     match get(32)? {
-                        1 => data = words(&[self.rights.alloc("receive")]),
+                        1 => {
+                            self.rights.set_owner_tid(self.threads.tid);
+                            let port = self.rights.alloc("receive");
+                            if std::env::var_os("ALUMINA_TRACE_INTEREST").is_some() && self.program.ends_with("/CommCenter") {
+                                eprintln!("io-port-alloc pid={} tid={} receive port={port:#x} lr={:#x} mig=3204", self.process.pid, self.threads.tid, crate::machine::reg(&self.vm.cpu, 14));
+                            }
+                            data = words(&[port]);
+                        }
                         3 => data = words(&[self.rights.alloc("set")]),
                         4 => data = words(&[self.rights.alloc("dead")]),
                         _ => status = 4,
@@ -2184,6 +2300,9 @@ impl Machine {
                     if get(48)? != 4 || p != 0 && !self.rights.names.contains_key(&p) {
                         status = 4
                     } else {
+                        if std::env::var_os("ALUMINA_TRACE_BOOTSTRAP").is_some() {
+                            eprintln!("bootstrap SET pid={} port={p:#x} kind={:?}", self.process.pid, self.rights.kind(p));
+                        }
                         self.rights.bootstrap = Some(p);
                     }
                 }
@@ -2303,7 +2422,14 @@ impl Machine {
                         if status == 0 {port = Some(prev.unwrap_or(0)); disposition = 18;}
                     }
                 }
-                (Some("bootstrap"), 404) => status = 1102,
+                (Some("bootstrap"), 404) => {
+                    if std::env::var_os("ALUMINA_TRACE_BOOTSTRAP").is_some() {
+                        let n = get(32)?.min(256) as usize;
+                        let name = String::from_utf8_lossy(&req[36..(36 + n).min(req.len())]).into_owned();
+                        eprintln!("bootstrap LOOKUP SHORT-CIRCUIT pid={} id=404 name={name:?} -> 1102", self.process.pid);
+                    }
+                    status = 1102;
+                }
                 (Some("bootstrap"), 416) => data = words(&[0, 0]),
                 _ => {
                     status = (-303i32) as u32;
@@ -2588,6 +2714,54 @@ mod tests {
         Ok(())
     }
     #[test]
+
+    #[test]
+    fn ionotification_port_is_the_marked_allocation_not_a_later_one() -> Result<()> {
+        // The trap path marks the allocation whose caller return address is
+        // IONotificationPortCreate's; later receive allocations on the same
+        // thread (the CFRunLoop port) must not replace it.
+        let mut rights = Ports::default();
+        rights.owner_pid.set(121);
+        rights.set_owner_tid(1006);
+        let _older = rights.alloc("receive");
+        let p = rights.alloc("receive");
+        rights.mark_ionotification_port();
+        let cf = rights.alloc("receive");
+        assert_eq!(rights.ionotification_port(121, 1006), Some(p));
+        assert_eq!(rights.last_receive_port_in_thread(121, 1006), Some(cf), "the plain latest-receive lookup would pick the CFRunLoop port");
+        rights.set_owner_tid(1007);
+        let _other = rights.alloc("receive");
+        assert_eq!(rights.ionotification_port(121, 1006), Some(p), "another thread does not disturb the mark");
+        assert_eq!(rights.ionotification_port(121, 1007), None, "an unmarked thread has no IONotificationPortCreate port");
+        rights.owns.remove(&p);
+        assert_eq!(rights.ionotification_port(121, 1006), None, "a released port is no longer a candidate");
+        Ok(())
+    }
+
+    #[test]
+    fn receive_port_lookup_tells_another_threads_allocation_apart() -> Result<()> {
+        // iOS 5 CommCenter names no wake port in its interest registration, so
+        // the handler takes the task's latest live receive port. The thread-aware
+        // lookup must ignore a same-task allocation made on another thread after
+        // P; the per-task lookup does not, which is what the dump has to rule out.
+        let mut rights = Ports::default();
+        rights.owner_pid.set(77);
+        rights.set_owner_tid(1000);
+        let _older = rights.alloc("receive");
+        let notification = rights.alloc("receive");
+        assert_eq!(rights.last_receive_port(77), Some(notification));
+        assert_eq!(rights.last_receive_port_in_thread(77, 1000), Some(notification));
+        rights.set_owner_tid(1007);
+        let other_thread = rights.alloc("receive");
+        assert_eq!(rights.last_receive_port(77), Some(other_thread), "the per-task lookup is misled by another thread");
+        assert_eq!(rights.last_receive_port_in_thread(77, 1000), Some(notification), "the thread-aware lookup still names P");
+        assert_eq!(rights.last_receive_port_in_thread(77, 1007), Some(other_thread));
+        assert_eq!(rights.last_receive_port_in_thread(78, 1000), None, "another task's allocations never count");
+        rights.owns.remove(&notification);
+        assert_eq!(rights.last_receive_port_in_thread(77, 1000), None, "a released port is no longer a candidate");
+        Ok(())
+    }
+
     fn received_send_rights_and_host_self_can_each_be_deallocated() -> Result<()> {
         let mut m = Machine::empty(Pack::empty(), &Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"), "/probe", false)?;
         map(&mut m.vm.cpu, 0x2000, 4096, 3)?;

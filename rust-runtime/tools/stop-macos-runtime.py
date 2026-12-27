@@ -30,7 +30,11 @@ def stop_previous():
                         (info.get('CFBundleIdentifier') == 'dev.armv7.runtime.native' or
                          (path.parent.parent.parent.name == 'ARMv7 Runtime.app' and
                           info.get('CFBundleName') == 'ARMv7 Runtime')))
-            except (OSError, ValueError):
+            except Exception:
+                # Any other bundled executable of this user (app plugins,
+                # system extensions) may ship an Info.plist this parser
+                # rejects, e.g. with ExpatError, which is not a ValueError.
+                # It is not the simulator either way.
                 return False
         return path.is_relative_to(project) and path.name in {'armv7-runtime','mac-runtime'}
 

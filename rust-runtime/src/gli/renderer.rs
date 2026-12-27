@@ -21,7 +21,17 @@ struct Attribute {
 }
 struct SurfaceAttachment {surface: Surface, uploaded: std::cell::Cell<u64>}
 type SurfaceObjects = std::rc::Rc<std::cell::RefCell<BTreeMap<(u32, u32), SurfaceAttachment>>>;
+/// The part of the vertex state a vertex array object captures.
+#[derive(Default)]
+struct VertexArray {
+    attributes: BTreeMap<u32, Attribute>,
+    enabled: BTreeSet<u32>,
+    element: u32,
+}
 pub struct Renderer {
+    vertex_array: u32,
+    vertex_arrays: BTreeMap<u32, VertexArray>,
+    next_vertex_array: u32,
     gl: std::rc::Rc<glow::Context>,
     platform: Platform,
     default_fbo: glow::NativeFramebuffer,
@@ -84,7 +94,7 @@ fn shader_source(src: &str) -> String {
     }
 }
 impl Renderer {
-    pub fn new(shared: Option<&Self>) -> Result<Self> {
+    pub fn new(shared: Option<&Self>, screen: crate::display::ScreenSize) -> Result<Self> {
         let platform = Platform::new(shared.map(|s| &s.platform))?;
         unsafe {
             let gl = glow::Context::from_loader_function_cstr(|n| {
@@ -110,8 +120,8 @@ impl Renderer {
                 glow::TEXTURE_2D,
                 0,
                 glow::RGBA as i32,
-                640,
-                960,
+                screen.width as i32,
+                screen.height as i32,
                 0,
                 glow::RGBA,
                 glow::UNSIGNED_BYTE,
@@ -137,7 +147,10 @@ impl Renderer {
                 gl: std::rc::Rc::new(gl),
                 platform,
                 default_fbo: fbo,
-                attributes: Default::default(),
+                vertex_array: 0,
+            vertex_arrays: Default::default(),
+            next_vertex_array: 1,
+            attributes: Default::default(),
                 enabled: Default::default(),
                 buffers: Default::default(),
                 strings: Default::default(),
@@ -584,6 +597,27 @@ impl Renderer {
         }
         self.sync_color_attachment()
     }
+    /// Vertex arrays live here because `draw` already submits attributes from
+    /// this state; the driver only needs its enables and index buffer switched.
+    fn bind_vertex_array(&mut self, name: u32) {
+        if name == self.vertex_array { return; }
+        if name != 0 && !self.vertex_arrays.contains_key(&name) {
+            self.error = glow::INVALID_OPERATION;
+            return;
+        }
+        let next = self.vertex_arrays.remove(&name).unwrap_or_default();
+        let old = VertexArray {
+            attributes: std::mem::replace(&mut self.attributes, next.attributes),
+            enabled: std::mem::replace(&mut self.enabled, next.enabled),
+            element: std::mem::replace(&mut self.element, next.element),
+        };
+        unsafe {
+            for &index in old.enabled.difference(&self.enabled) { self.gl.disable_vertex_attrib_array(index); }
+            for &index in self.enabled.difference(&old.enabled) { self.gl.enable_vertex_attrib_array(index); }
+            self.gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, native(self.element).map(glow::NativeBuffer));
+        }
+        self.vertex_arrays.insert(std::mem::replace(&mut self.vertex_array, name), old);
+    }
     pub fn call(&mut self, m: &mut Machine, id: u32, r: [u32; 4], sp: u32) -> Result<u32> {
         self.platform.make_current()?;
         let n = arity(id);
@@ -599,6 +633,35 @@ impl Renderer {
         #[cfg(target_os = "macos")]
         if matches!(id, 59 | 301 | 307 | 667 | 669 | 673 | 677 | 679 | 681) || (id == 672 && self.framebuffer != a[1]) {
             super::readback::finish();
+        }
+        // A zero object name is the guest's error to handle, not a reason to stop it.
+        if matches!(id, 593 | 595 | 596 | 598 | 599 | 601 | 625 | 630 | 632 | 657..=660)
+            && (a[0] == 0 || matches!(id, 593 | 598) && a[1] == 0) {
+            self.error = glow::INVALID_VALUE;
+            return Ok(if matches!(id, 625 | 632) { u32::MAX } else { 0 });
+        }
+        match id {
+            768 => { self.bind_vertex_array(a[0]); return Ok(0); }
+            769 | 770 => {
+                ensure!(a[0] <= 65536, "invalid GL object count");
+                for j in 0..a[0] {
+                    let p = a[1].wrapping_add(j * 4);
+                    if id == 770 {
+                        let name = self.next_vertex_array;
+                        self.next_vertex_array += 1;
+                        self.vertex_arrays.insert(name, Default::default());
+                        m.put(p, &name.to_le_bytes())?;
+                    } else {
+                        let name = m.u32(p)?;
+                        if name == 0 { continue; }
+                        if name == self.vertex_array { self.bind_vertex_array(0); }
+                        self.vertex_arrays.remove(&name);
+                    }
+                }
+                return Ok(0);
+            }
+            771 => return Ok(u32::from(a[0] != 0 && (a[0] == self.vertex_array || self.vertex_arrays.contains_key(&a[0])))),
+            _ => {}
         }
         let f = |i: usize| f32::from_bits(a[i]);
         let u = |i: usize| a[i];
@@ -722,6 +785,24 @@ impl Renderer {
                         .get_uniform_location(program(0)?, &m.string(a[1])?)
                         .map_or(u32::MAX, |v| v.0));
                 }
+                657 => {
+                    let v = match a[1] {
+                        glow::COMPILE_STATUS => u32::from(gl.get_shader_compile_status(shader(0)?)),
+                        glow::INFO_LOG_LENGTH => match gl.get_shader_info_log(shader(0)?).len() as u32 { 0 => 0, n => n + 1 },
+                        _ => { self.error = glow::INVALID_ENUM; return Ok(0); }
+                    };
+                    m.put(a[2], &v.to_le_bytes())?;
+                }
+                658 => {
+                    let v = match a[1] {
+                        glow::INFO_LOG_LENGTH => match gl.get_program_info_log(program(0)?).len() as i32 { 0 => 0, n => n + 1 },
+                        glow::LINK_STATUS | glow::VALIDATE_STATUS | glow::DELETE_STATUS | glow::ATTACHED_SHADERS
+                        | glow::ACTIVE_ATTRIBUTES | glow::ACTIVE_ATTRIBUTE_MAX_LENGTH
+                        | glow::ACTIVE_UNIFORMS | glow::ACTIVE_UNIFORM_MAX_LENGTH => gl.get_program_parameter_i32(program(0)?, a[1]),
+                        _ => { self.error = glow::INVALID_ENUM; return Ok(0); }
+                    };
+                    m.put(a[2], &v.to_le_bytes())?;
+                }
                 622 => {
                     let v = if a[1] == glow::COMPILE_STATUS {
                         u32::from(gl.get_shader_compile_status(shader(0)?))
@@ -734,8 +815,8 @@ impl Renderer {
                     };
                     m.put(a[2], &v.to_le_bytes())?;
                 }
-                623 => {
-                    let s = if gl.is_program(program(0)?) {
+                623 | 659 | 660 => {
+                    let s = if id == 660 || id == 623 && gl.is_program(program(0)?) {
                         gl.get_program_info_log(program(0)?)
                     } else {
                         gl.get_shader_info_log(shader(0)?)
@@ -1046,17 +1127,24 @@ impl Renderer {
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+impl Renderer {
+    fn take_error(&mut self) -> u32 {
+        match std::mem::take(&mut self.error) { 0 => unsafe { self.gl.get_error() }, error => error }
+    }
+}
+
 fn arity(id: u32) -> usize {
     match id {
         5 | 7 | 59 | 98 | 99 | 103 | 104 | 128 | 195 | 201 | 458 | 459 | 593 | 598 | 602 | 606
-        | 625 | 632 | 642 | 643 | 644 | 662 | 666 | 667 | 668 | 672 | 673 | 674 | 847 => 2,
+        | 625 | 632 | 642 | 643 | 644 | 662 | 666 | 667 | 668 | 672 | 673 | 674 | 769 | 770 | 847 => 2,
         10 | 15 | 57 | 60 | 61 | 63 | 72 | 95 | 117 | 143 | 145 | 155 | 255 | 338 | 342 | 512
-        | 513 | 591 | 594 | 596 | 599 | 600 | 601 | 645 | 665 | 671 | 675 | 681 | 842 => 1,
+        | 513 | 591 | 594 | 596 | 599 | 600 | 601 | 645 | 665 | 671 | 675 | 681 | 768 | 771 | 842 => 1,
         12 | 49 | 67 | 251 | 335 | 336 | 337 | 586 | 595 | 604 | 608 | 618 | 619 | 620 | 623
-        | 646 | 647 | 661 | 669 | 679 | 680 | 899 => 4,
+        | 646 | 647 | 659 | 660 | 661 | 669 | 679 | 680 | 899 => 4,
         54 | 56 => 8,
         65 | 127 | 254 | 256 | 302 | 304 | 603 | 607 | 610 | 611 | 612 | 613 | 614 | 615 | 616
-        | 617 | 622 | 630 | 670 => 3,
+        | 617 | 622 | 630 | 657 | 658 | 670 => 3,
         237 => 7,
         301 | 307 => 9,
         511 => 6,
@@ -1065,17 +1153,78 @@ fn arity(id: u32) -> usize {
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn shader_queries_and_vertex_arrays_answer_the_guest() -> Result<()> {
+    let mut renderer = Renderer::new(None, crate::display::ScreenSize::RETINA_3_5)?;
+    let mut m = Machine::empty(crate::pack::Pack::empty(), &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"), "/gl-test", false)?;
+    let page = m.allocate(4096, 3)?;
+    let (text, out, log, stack) = (page + 256, page + 16, page + 1024, page + 3072);
+    let mut shaders = vec![];
+    for (kind, source, good) in [
+        (glow::VERTEX_SHADER, "attribute vec4 p; void main() { gl_Position = p; }\0", 1u32),
+        (glow::FRAGMENT_SHADER, "void main() { gl_FragColor = vec4(1.0); }\0", 1),
+        (glow::FRAGMENT_SHADER, "void main() { broken }\0", 0),
+    ] {
+        m.put(text, source.as_bytes())?;
+        m.put(page, &text.to_le_bytes())?;
+        let shader = renderer.call(&mut m, 594, [0, kind, 0, 0], stack)?;
+        m.put(stack, &0u32.to_le_bytes())?;
+        renderer.call(&mut m, 595, [0, shader, 1, page], stack)?;
+        renderer.call(&mut m, 596, [0, shader, 0, 0], stack)?;
+        renderer.call(&mut m, 657, [0, shader, glow::COMPILE_STATUS, out], stack)?;
+        assert_eq!(m.u32(out)?, good, "{source}");
+        // VectorKit allocates whatever length comes back, so it must be written.
+        m.put(out, &0x5014_b000u32.to_le_bytes())?;
+        renderer.call(&mut m, 657, [0, shader, glow::INFO_LOG_LENGTH, out], stack)?;
+        let length = m.u32(out)?;
+        assert!(length < 1024 && (good == 1 || length > 1), "{length}");
+        m.put(stack, &log.to_le_bytes())?;
+        renderer.call(&mut m, 659, [0, shader, 1024, out], stack)?;
+        assert_eq!(m.u32(out)?, length.saturating_sub(1));
+        assert_eq!(m.string(log)?.len() as u32, length.saturating_sub(1));
+        shaders.push(shader);
+    }
+    let program = renderer.call(&mut m, 597, [0; 4], stack)?;
+    for &shader in &shaders[..2] { renderer.call(&mut m, 598, [0, program, shader, 0], stack)?; }
+    renderer.call(&mut m, 599, [0, program, 0, 0], stack)?;
+    renderer.call(&mut m, 658, [0, program, glow::LINK_STATUS, out], stack)?;
+    assert_eq!(m.u32(out)?, 1);
+    // A null shader is a GL error and leaves the guest running.
+    while renderer.take_error() != glow::NO_ERROR {}
+    renderer.call(&mut m, 598, [0, program, 0, 0], stack)?;
+    assert_eq!(renderer.take_error(), glow::INVALID_VALUE);
+
+    renderer.call(&mut m, 770, [0, 2, out, 0], stack)?;
+    let (first, second) = (m.u32(out)?, m.u32(out + 4)?);
+    assert!(first != 0 && second != 0 && first != second);
+    renderer.call(&mut m, 768, [0, first, 0, 0], stack)?;
+    renderer.call(&mut m, 512, [0, 3, 0, 0], stack)?;
+    renderer.call(&mut m, 768, [0, second, 0, 0], stack)?;
+    assert!(renderer.enabled.is_empty());
+    renderer.call(&mut m, 768, [0, first, 0, 0], stack)?;
+    assert!(renderer.enabled.contains(&3));
+    m.put(out, &first.to_le_bytes())?;
+    renderer.call(&mut m, 769, [0, 1, out, 0], stack)?;
+    assert!(renderer.vertex_array == 0 && renderer.enabled.is_empty());
+    assert_eq!(renderer.call(&mut m, 771, [0, first, 0, 0], stack)?, 0);
+    assert_eq!(renderer.call(&mut m, 771, [0, second, 0, 0], stack)?, 1);
+    renderer.call(&mut m, 768, [0, first, 0, 0], stack)?;
+    assert_eq!(renderer.take_error(), glow::INVALID_OPERATION);
+    Ok(())
+}
+
 #[cfg(all(test,target_os="macos"))]
 #[test]
 fn shared_iosurface_textures_show_later_cpu_writes_in_another_context() -> Result<()> {
-    let mut uploader = Renderer::new(None)?;
+    let mut uploader = Renderer::new(None, crate::display::ScreenSize::RETINA_3_5)?;
     let mut display = crate::display::Display::default();
     let bitmap = display.allocate(1,1,4,None,None,RGBA).unwrap();
     bitmap.data.borrow_mut()[..4].copy_from_slice(&[100,0,0,255]);
     let texture = unsafe {uploader.gl.create_texture().map_err(glerr)?};
     unsafe {uploader.gl.bind_texture(glow::TEXTURE_2D,Some(texture));}
     uploader.attach(bitmap.clone(),glow::TEXTURE_2D)?;
-    let mut consumer = Renderer::new(Some(&uploader))?;
+    let mut consumer = Renderer::new(Some(&uploader), crate::display::ScreenSize::RETINA_3_5)?;
     let mut m = Machine::empty(crate::pack::Pack::empty(),&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"),"/gl-test",false)?;
     consumer.call(&mut m,5,[0,glow::TEXTURE_2D,texture.0.get(),0],0)?;
     unsafe {
@@ -1095,8 +1244,33 @@ fn shared_iosurface_textures_show_later_cpu_writes_in_another_context() -> Resul
 
 #[cfg(all(test, target_os = "macos"))]
 #[test]
+fn default_framebuffer_covers_the_whole_panel() -> Result<()> {
+    use crate::display::ScreenSize;
+    for screen in [ScreenSize::RETINA_3_5, ScreenSize::RETINA_4] {
+        let renderer = Renderer::new(None, screen)?;
+        let gl = &renderer.gl;
+        let (w, h) = (screen.width as i32, screen.height as i32);
+        let mut corner = [0; 4];
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(renderer.default_fbo));
+            gl.disable(glow::SCISSOR_TEST);
+            gl.clear_color(0., 1., 0., 1.);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+            gl.read_pixels(w - 1, h - 1, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut corner)));
+            assert_eq!(corner, [0, 255, 0, 255], "{screen:?}");
+            // One row further is outside the attachment and leaves the buffer alone.
+            corner = [7; 4];
+            gl.read_pixels(0, h, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut corner)));
+            assert_ne!(corner, [0, 255, 0, 255], "{screen:?}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
 fn texture_upload_reads_bgra_rows_with_offset_and_padding() -> Result<()> {
-    let mut renderer = Renderer::new(None)?;
+    let mut renderer = Renderer::new(None, crate::display::ScreenSize::RETINA_3_5)?;
     let mut display = crate::display::Display::default();
     for stride in [16, 13] {
         let element = crate::display::Element { bytes: 4, width: 1, height: 1 };
@@ -1128,7 +1302,7 @@ fn texture_upload_reads_bgra_rows_with_offset_and_padding() -> Result<()> {
 #[cfg(all(test, target_os = "macos"))]
 #[test]
 fn springboard_alpha8_mask_preserves_alpha_stride_and_offset() -> Result<()> {
-    let mut renderer = Renderer::new(None)?;
+    let mut renderer = Renderer::new(None, crate::display::ScreenSize::RETINA_3_5)?;
     let mut display = crate::display::Display::default();
     let (width, height, stride, offset) = (52usize, 63usize, 64usize, 7usize);
     let size = offset + stride * height;
@@ -1171,7 +1345,7 @@ fn springboard_alpha8_mask_preserves_alpha_stride_and_offset() -> Result<()> {
 #[cfg(all(test, target_os = "macos"))]
 #[test]
 fn readback_preserves_bgra_order_row_padding_and_surface_offset() -> Result<()> {
-    let mut renderer = Renderer::new(None)?;
+    let mut renderer = Renderer::new(None, crate::display::ScreenSize::RETINA_3_5)?;
     let mut display = crate::display::Display::default();
     let element = crate::display::Element { bytes: 4, width: 1, height: 1 };
     let surface = display.allocate_elements(3, 2, element, Some(32), None, 4, crate::display::BGRA).unwrap();
@@ -1199,7 +1373,7 @@ fn readback_preserves_bgra_order_row_padding_and_surface_offset() -> Result<()> 
 #[test]
 fn repeated_draws_materialize_on_observation_or_framebuffer_change() -> Result<()> {
     use crate::gli::readback::counts;
-    let mut renderer = Renderer::new(None)?;
+    let mut renderer = Renderer::new(None, crate::display::ScreenSize::RETINA_3_5)?;
     let mut display = crate::display::Display::default();
     let surface = display.allocate(2, 1, 4, None, None, RGBA).unwrap();
     let mut m = Machine::empty(crate::pack::Pack::empty(), &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"), "/probe", false)?;

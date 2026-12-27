@@ -41,6 +41,7 @@ impl Pool {
             let run = move || -> anyhow::Result<()> {
                 let mut vm = template.instantiate(&Machine::cpu_config(true))?;
                 crate::neon::install(&mut vm);
+                crate::armv7s::install(&mut vm);
                 let lifts = SharedLifts::default();
                 for &(addr, size, _) in &ranges {
                     vm.share_text(u64::from(addr)..u64::from(addr) + size, &lifts);
@@ -227,10 +228,25 @@ pub struct DiskCacheStatus {
     pub bytes: u64,
 }
 
-fn meta_compatible(saved: &serde_json::Value, expected: &serde_json::Value) -> bool {
-    ["version", "identity", "spec", "lifter", "firmware"]
+fn meta_runtime_compatible(saved: &serde_json::Value, expected: &serde_json::Value) -> bool {
+    ["version", "identity", "spec", "lifter"]
         .iter()
         .all(|k| saved.get(*k) == expected.get(*k))
+}
+
+/// IR (P-Code lifts) stay valid across compiler-build identity changes as
+/// long as the cache format version, SLEIGH spec, and lifter are unchanged:
+/// generated P-Code is revalidated against live source bytes on restore.
+/// Native images are stricter -- they embed the compiler identity and are
+/// only trusted when it matches exactly (see meta_runtime_compatible).
+fn meta_ir_compatible(saved: &serde_json::Value, expected: &serde_json::Value) -> bool {
+    ["version", "spec", "lifter"]
+        .iter()
+        .all(|k| saved.get(*k) == expected.get(*k))
+}
+
+fn meta_compatible(saved: &serde_json::Value, expected: &serde_json::Value) -> bool {
+    meta_runtime_compatible(saved, expected) && saved.get("firmware") == expected.get("firmware")
 }
 
 fn disk_cache_meta(
@@ -287,6 +303,110 @@ pub fn inspect_disk_cache(cache_dir: &std::path::Path, fingerprint: &str) -> Dis
     }
 }
 
+const MAX_FALLBACK_CACHES: usize = 4;
+
+fn cache_build_tag(name: &str) -> Option<&str> {
+    name.rsplit_once('-').map(|(_, build)| build)
+}
+
+fn install_fallback_pool(
+    lifts: &SharedLifts,
+    cache_dir: &std::path::Path,
+    identity: [u8; 32],
+    expected_meta: &serde_json::Value,
+) -> usize {
+    if std::env::var_os("ALUMINA_DISABLE_SHARED_FALLBACK").is_some() {
+        return 0;
+    }
+    let Some(pool_dir) = cache_dir.parent() else {
+        return 0;
+    };
+    if pool_dir.file_name().and_then(|n| n.to_str()) != Some("jit-cache") {
+        return 0;
+    }
+    let self_name = cache_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let self_build = cache_build_tag(self_name);
+    let Ok(entries) = std::fs::read_dir(pool_dir) else {
+        return 0;
+    };
+
+    let mut candidates: Vec<(bool, bool, u64, u64, String, std::path::PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name == self_name {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(path.join("meta.json")) else {
+            continue;
+        };
+        let Ok(saved_meta) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if !meta_ir_compatible(&saved_meta, expected_meta) {
+            continue;
+        }
+        if !path.join("lifts.ir").is_file() {
+            continue;
+        }
+        let same_build = self_build.is_some() && cache_build_tag(name) == self_build;
+        let identity_match = saved_meta.get("identity") == expected_meta.get("identity");
+        let native = saved_meta.get("native").and_then(|v| v.as_u64()).unwrap_or(0);
+        let groups = saved_meta.get("groups").and_then(|v| v.as_u64()).unwrap_or(0);
+        candidates.push((identity_match, same_build, native, groups, name.to_owned(), path));
+    }
+
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| a.4.cmp(&b.4))
+    });
+
+    let t0 = std::time::Instant::now();
+    let mut loaded = 0usize;
+    let mut summary = Vec::new();
+    for (_, _, _, _, name, dir) in candidates.into_iter().take(MAX_FALLBACK_CACHES) {
+        let Ok(ir_bytes) = std::fs::read(dir.join("lifts.ir")) else {
+            continue;
+        };
+        let Some(archive) = icicle_vm::LiftArchive::from_owned(ir_bytes) else {
+            continue;
+        };
+        let image = std::fs::read(dir.join("native.bin"))
+            .ok()
+            .and_then(|bytes| {
+                icicle_vm::NativeImage::from_bytes(std::sync::Arc::from(bytes), identity)
+                    .ok()
+                    .flatten()
+            });
+        let groups = archive.count();
+        let native = image.as_deref().map_or(0, icicle_vm::NativeImage::native_count);
+        lifts.add_fallback_cache(archive, image);
+        loaded += 1;
+        summary.push(format!("{name}({groups}/{native})"));
+    }
+
+    if loaded > 0
+        && (std::env::var_os("ARMV7_FRAME_TIMING").is_some()
+            || std::env::var_os("ALUMINA_TRACE_JIT_CACHE").is_some())
+    {
+        eprintln!(
+            "jit-cache fallback pool: {} read-only sources loaded in {:.3}s [{}]",
+            loaded,
+            t0.elapsed().as_secs_f64(),
+            summary.join(", "),
+        );
+    }
+    loaded
+}
+
 pub fn install_disk_cache(
     lifts: &SharedLifts,
     cpu: &icicle_vm::cpu::Cpu,
@@ -302,48 +422,66 @@ pub fn install_disk_cache(
         return Ok(false);
     }
     lifts.enable_persistence(true);
+    let (identity, expected_meta) = disk_cache_meta(cpu, spec, fingerprint, false, None)?;
     let meta_path = cache_dir.join("meta.json");
     let ir_path = cache_dir.join("lifts.ir");
     let native_path = cache_dir.join("native.bin");
-    let Ok(saved_meta_raw) = std::fs::read_to_string(&meta_path) else {
-        return Ok(false);
-    };
-    let Ok(saved_meta) = serde_json::from_str::<serde_json::Value>(&saved_meta_raw) else {
-        return Ok(false);
-    };
-    let (identity, expected_meta) = disk_cache_meta(cpu, spec, fingerprint, false, None)?;
-    if !meta_compatible(&saved_meta, &expected_meta) {
-        return Ok(false);
-    }
-    let t0 = std::time::Instant::now();
-    let Ok(ir_bytes) = std::fs::read(&ir_path) else {
-        return Ok(false);
-    };
-    let Some(archive) = icicle_vm::LiftArchive::from_owned(ir_bytes) else {
-        return Ok(false);
-    };
-    let Ok(native_bytes) = std::fs::read(&native_path) else {
-        return Ok(false);
-    };
-    let Ok(Some(image)) =
-        icicle_vm::NativeImage::from_bytes(std::sync::Arc::from(native_bytes), identity)
-    else {
-        return Ok(false);
-    };
-    let groups = archive.count();
-    let native = image.native_count();
-    lifts.use_native_image(image);
-    lifts.use_archive(archive);
-    if std::env::var_os("ARMV7_FRAME_TIMING").is_some()
-        || std::env::var_os("ALUMINA_TRACE_JIT_CACHE").is_some()
+    let mut primary_loaded = false;
+    let saved_meta = std::fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+    if let Some(_saved_meta) = saved_meta
+        .as_ref()
+        .filter(|saved| meta_compatible(saved, &expected_meta))
     {
-        eprintln!(
-            "jit-cache loaded {groups} groups ({native} native) in {:.3}s from {}",
-            t0.elapsed().as_secs_f64(),
-            cache_dir.display()
-        );
+        let t0 = std::time::Instant::now();
+        if let Ok(ir_bytes) = std::fs::read(&ir_path)
+            && let Some(archive) = icicle_vm::LiftArchive::from_owned(ir_bytes)
+            && let Ok(native_bytes) = std::fs::read(&native_path)
+            && let Ok(Some(image)) =
+                icicle_vm::NativeImage::from_bytes(std::sync::Arc::from(native_bytes), identity)
+        {
+            let groups = archive.count();
+            let native = image.native_count();
+            lifts.use_native_image(image);
+            lifts.use_archive(archive);
+            primary_loaded = true;
+            if std::env::var_os("ARMV7_FRAME_TIMING").is_some()
+                || std::env::var_os("ALUMINA_TRACE_JIT_CACHE").is_some()
+            {
+                eprintln!(
+                    "jit-cache loaded {groups} groups ({native} native) in {:.3}s from {}",
+                    t0.elapsed().as_secs_f64(),
+                    cache_dir.display()
+                );
+            }
+        }
+    } else if let Some(saved_meta) = saved_meta.as_ref().filter(|saved| {
+        meta_ir_compatible(saved, &expected_meta)
+            && saved.get("firmware") == expected_meta.get("firmware")
+    }) {
+        // Compiler identity changed (e.g. first launch after an upgrade):
+        // reuse the saved P-Code lifts, but never trust the old native image.
+        let _ = saved_meta;
+        let t0 = std::time::Instant::now();
+        if let Ok(ir_bytes) = std::fs::read(&ir_path)
+            && let Some(archive) = icicle_vm::LiftArchive::from_owned(ir_bytes)
+        {
+            let groups = archive.count();
+            lifts.use_archive(archive);
+            if std::env::var_os("ARMV7_FRAME_TIMING").is_some()
+                || std::env::var_os("ALUMINA_TRACE_JIT_CACHE").is_some()
+            {
+                eprintln!(
+                    "jit-cache loaded {groups} groups IR-only (identity mismatch; native ignored) in {:.3}s from {}",
+                    t0.elapsed().as_secs_f64(),
+                    cache_dir.display()
+                );
+            }
+        }
     }
-    Ok(true)
+    install_fallback_pool(lifts, cache_dir, identity, &expected_meta);
+    Ok(primary_loaded)
 }
 
 const PRECOMPILED_SAVE_MIN_NATIVE: usize = 512;
@@ -451,11 +589,25 @@ pub fn save_disk_cache(
     std::fs::write(&meta_tmp, serde_json::to_vec_pretty(&meta)?)?;
     std::fs::rename(&meta_tmp, cache_dir.join("meta.json"))?;
     if trace {
-        eprintln!(
-            "jit-cache saved {groups} groups ({native} native) in {:.3}s (resident={resident} image_hits={image_hits} async_hits={async_hits} sync_compiles={sync_compiles}) to {}",
-            t0.elapsed().as_secs_f64(),
-            cache_dir.display()
-        );
+        let (fb_sources, fb_hits, fb_lookups, fb_native) = lifts.fallback_stats();
+        if fb_sources > 0 {
+            let fb_pct = if fb_lookups > 0 {
+                fb_hits as f64 * 100.0 / fb_lookups as f64
+            } else {
+                0.0
+            };
+            eprintln!(
+                "jit-cache saved {groups} groups ({native} native) in {:.3}s (resident={resident} image_hits={image_hits} async_hits={async_hits} sync_compiles={sync_compiles} fallback={fb_hits}/{fb_lookups} {fb_pct:.1}% native={fb_native} sources={fb_sources}) to {}",
+                t0.elapsed().as_secs_f64(),
+                cache_dir.display()
+            );
+        } else {
+            eprintln!(
+                "jit-cache saved {groups} groups ({native} native) in {:.3}s (resident={resident} image_hits={image_hits} async_hits={async_hits} sync_compiles={sync_compiles}) to {}",
+                t0.elapsed().as_secs_f64(),
+                cache_dir.display()
+            );
+        }
     }
     Ok(Some((groups, native)))
 }
@@ -464,6 +616,7 @@ pub fn relift(spec: &std::path::Path, dst: &std::path::Path) -> anyhow::Result<(
     let config = Machine::cpu_config(true);
     let mut vm = VmTemplate::compile(&config, spec)?.instantiate(&config)?;
     crate::neon::install(&mut vm);
+    crate::armv7s::install(&mut vm);
     let output = std::fs::File::create_new(dst)?;
     let (count,total) = icicle_vm::LiftArchive::new(ARCHIVE).context("invalid bundled IR")?
         .relift(&mut vm,std::io::BufWriter::new(output))?;
@@ -482,6 +635,7 @@ pub fn compile_image(spec: &std::path::Path, dst: &std::path::Path, reuse: bool)
     let factory = || -> anyhow::Result<_> {
         let mut vm = template.instantiate(&config)?;
         crate::neon::install(&mut vm);
+        crate::armv7s::install(&mut vm);
         let compiler = icicle_vm::NativeCompiler::new_for_image(&vm.cpu, true);
         Ok((vm, compiler))
     };
@@ -662,5 +816,209 @@ fn precompiled_disk_cache_skips_small_rewrite_on_shutdown() -> anyhow::Result<()
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn cross_firmware_readonly_fallback_reuses_ir_and_native_with_stats() -> anyhow::Result<()> {
+    use icicle_vm::cpu::mem::{Mapping, perm};
+    use icicle_vm::cpu::ValueSource;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrd};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "alumina-fallback-pool-test-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, AtomicOrd::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let pool_dir = root.join("jit-cache");
+    let src_dir = pool_dir.join("iPhone4,1-10B329");
+    let dst_dir = pool_dir.join("iPod4,1-10B329");
+    let spec = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+    let rx = Mapping { perm: perm::READ | perm::EXEC | perm::INIT, value: 0 };
+
+    let run_at = |m: &mut Machine, addr: u32, init_r0: u32| -> u32 {
+        let r0 = m.vm.cpu.arch.sleigh.get_varnode("r0").unwrap();
+        m.vm.cpu.write_var(r0, init_r0);
+        m.vm.cpu.set_isa_mode(0);
+        m.vm.cpu.write_pc(u64::from(addr));
+        let _ = m.vm.run();
+        m.vm.cpu.read_var(r0)
+    };
+    let make_machine = |second_imm: u32| -> anyhow::Result<Machine> {
+        let mut m = Machine::empty(crate::pack::Pack::empty(), &spec, "/sbin/launchd", true)?;
+        m.vm.jit_warmup = 0;
+        assert!(m.vm.cpu.mem.map_memory_len(0x10000, 0x2000, rx));
+        // 0x10000: identical across both firmwares (add r0, r0, #1; svc #0)
+        m.vm.cpu.mem.write_bytes(0x10000, &0xe280_0001u32.to_le_bytes(), perm::NONE)?;
+        m.vm.cpu.mem.write_bytes(0x10004, &0xef00_0000u32.to_le_bytes(), perm::NONE)?;
+        // 0x11000: differs between firmwares (add r0, r0, #second_imm; svc #0)
+        let inst = 0xe280_0000u32 | (second_imm & 0xff);
+        m.vm.cpu.mem.write_bytes(0x11000, &inst.to_le_bytes(), perm::NONE)?;
+        m.vm.cpu.mem.write_bytes(0x11004, &0xef00_0000u32.to_le_bytes(), perm::NONE)?;
+        m.vm.share_text(0x10000..0x12000, &m.world.lifts);
+        Ok(m)
+    };
+
+    // 1. Seed source firmware cache (iPhone4,1-10B329) with both 0x10000 and 0x11000 compiled.
+    {
+        let mut src = make_machine(2)?;
+        assert!(!install_disk_cache(&src.world.lifts, &src.vm.cpu, &spec, &src_dir, "iPhone4,1-10B329:1:aaa")?);
+        assert_eq!(run_at(&mut src, 0x10000, 10), 11);
+        assert_eq!(run_at(&mut src, 0x11000, 10), 12);
+        let (groups, native) = save_disk_cache(&src.world.lifts, &src.vm.cpu, &spec, &src_dir, "iPhone4,1-10B329:1:aaa")?
+            .expect("source firmware cache must save");
+        assert_eq!((groups, native), (2, 2));
+    }
+    let src_meta_before = std::fs::read(src_dir.join("meta.json"))?;
+    let src_ir_before = std::fs::read(src_dir.join("lifts.ir"))?;
+    let src_native_before = std::fs::read(src_dir.join("native.bin"))?;
+
+    // 2. Cold boot target firmware (iPod4,1-10B329): no primary cache, falls back read-only to iPhone4,1-10B329.
+    {
+        let mut dst = make_machine(5)?;
+        dst.vm.jit_warmup = 24;
+        assert!(!install_disk_cache(&dst.world.lifts, &dst.vm.cpu, &spec, &dst_dir, "iPod4,1-10B329:2:bbb")?);
+        assert_eq!(dst.world.lifts.fallback_stats(), (1, 0, 0, 0));
+
+        // Same address + identical bytes -> hits cross-firmware fallback IR + native code without sync compile.
+        assert_eq!(run_at(&mut dst, 0x10000, 20), 21);
+        assert!(dst.vm.shared_jit_reuses > 0, "matching fallback block must reuse native code");
+        assert_eq!(dst.world.lifts.fallback_stats(), (1, 1, 1, 1));
+        let (_, image_hits, _, sync_compiles) = dst.world.lifts.stats();
+        assert_eq!(image_hits, 1);
+        assert_eq!(sync_compiles, 0);
+
+        // Same address + DIFFERENT bytes -> must NOT falsely reuse fallback; falls through to live lift.
+        assert_eq!(run_at(&mut dst, 0x11000, 20), 25);
+        assert_eq!(dst.world.lifts.fallback_stats(), (1, 1, 2, 1));
+
+        // Saving target firmware promotes hit fallback block (including native bytes) and keeps source read-only.
+        let (groups, native) = save_disk_cache(&dst.world.lifts, &dst.vm.cpu, &spec, &dst_dir, "iPod4,1-10B329:2:bbb")?
+            .expect("target firmware must persist promoted fallback block");
+        assert_eq!((groups, native), (2, 1));
+    }
+
+    // Source firmware cache must remain byte-for-byte untouched.
+    assert_eq!(std::fs::read(src_dir.join("meta.json"))?, src_meta_before);
+    assert_eq!(std::fs::read(src_dir.join("lifts.ir"))?, src_ir_before);
+    assert_eq!(std::fs::read(src_dir.join("native.bin"))?, src_native_before);
+
+    // 3. Second boot of target firmware hits its own primary cache directly (0 fallback lookups).
+    {
+        let mut dst = make_machine(5)?;
+        dst.vm.jit_warmup = 24;
+        assert!(install_disk_cache(&dst.world.lifts, &dst.vm.cpu, &spec, &dst_dir, "iPod4,1-10B329:2:bbb")?);
+        assert_eq!(run_at(&mut dst, 0x10000, 30), 31);
+        assert_eq!(dst.world.lifts.fallback_stats(), (1, 0, 0, 0));
+        let (_, image_hits, _, sync_compiles) = dst.world.lifts.stats();
+        assert_eq!(image_hits, 1);
+        assert_eq!(sync_compiles, 0);
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn cross_build_ir_only_fallback_and_primary_reuse_lifts_without_native() -> anyhow::Result<()> {
+    use icicle_vm::cpu::ValueSource;
+    use icicle_vm::cpu::mem::{Mapping, perm};
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrd};
+
+    fn corrupt_identity(dir: &std::path::Path) -> anyhow::Result<()> {
+        let meta_path = dir.join("meta.json");
+        let mut meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&meta_path)?)?;
+        meta["identity"] = serde_json::json!("00".repeat(32));
+        std::fs::write(&meta_path, serde_json::to_vec_pretty(&meta)?)?;
+        let native_path = dir.join("native.bin");
+        let mut bytes = std::fs::read(&native_path)?;
+        assert!(bytes.len() > 36);
+        bytes[4..36].fill(0xff);
+        std::fs::write(&native_path, bytes)?;
+        Ok(())
+    }
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "alumina-ir-only-test-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, AtomicOrd::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let pool_dir = root.join("jit-cache");
+    let src_dir = pool_dir.join("iPhone4,1-10B329");
+    let dst_dir = pool_dir.join("iPod4,1-10B329");
+    let spec = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+    let rx = Mapping { perm: perm::READ | perm::EXEC | perm::INIT, value: 0 };
+
+    let run_at = |m: &mut Machine, addr: u32, init_r0: u32| -> u32 {
+        let r0 = m.vm.cpu.arch.sleigh.get_varnode("r0").unwrap();
+        m.vm.cpu.write_var(r0, init_r0);
+        m.vm.cpu.set_isa_mode(0);
+        m.vm.cpu.write_pc(u64::from(addr));
+        let _ = m.vm.run();
+        m.vm.cpu.read_var(r0)
+    };
+    let make_machine = |second_imm: u32| -> anyhow::Result<Machine> {
+        let mut m = Machine::empty(crate::pack::Pack::empty(), &spec, "/sbin/launchd", true)?;
+        m.vm.jit_warmup = 0;
+        assert!(m.vm.cpu.mem.map_memory_len(0x10000, 0x2000, rx));
+        m.vm.cpu.mem.write_bytes(0x10000, &0xe280_0001u32.to_le_bytes(), perm::NONE)?;
+        m.vm.cpu.mem.write_bytes(0x10004, &0xef00_0000u32.to_le_bytes(), perm::NONE)?;
+        let inst = 0xe280_0000u32 | (second_imm & 0xff);
+        m.vm.cpu.mem.write_bytes(0x11000, &inst.to_le_bytes(), perm::NONE)?;
+        m.vm.cpu.mem.write_bytes(0x11004, &0xef00_0000u32.to_le_bytes(), perm::NONE)?;
+        m.vm.share_text(0x10000..0x12000, &m.world.lifts);
+        Ok(m)
+    };
+
+    // Seed source firmware cache, then simulate a previous compiler build by
+    // rewriting its identity in both meta.json and the native image header.
+    {
+        let mut src = make_machine(2)?;
+        assert!(!install_disk_cache(&src.world.lifts, &src.vm.cpu, &spec, &src_dir, "iPhone4,1-10B329:1:aaa")?);
+        assert_eq!(run_at(&mut src, 0x10000, 10), 11);
+        assert_eq!(run_at(&mut src, 0x11000, 10), 12);
+        let (groups, native) = save_disk_cache(&src.world.lifts, &src.vm.cpu, &spec, &src_dir, "iPhone4,1-10B329:1:aaa")?
+            .expect("source cache must save");
+        assert_eq!((groups, native), (2, 2));
+    }
+    corrupt_identity(&src_dir)?;
+
+    // Cold target firmware: fallback pool must reuse IR but distrust native.
+    {
+        let mut dst = make_machine(5)?;
+        dst.vm.jit_warmup = 24;
+        assert!(!install_disk_cache(&dst.world.lifts, &dst.vm.cpu, &spec, &dst_dir, "iPod4,1-10B329:2:bbb")?);
+        assert_eq!(dst.world.lifts.fallback_stats(), (1, 0, 0, 0));
+        assert_eq!(run_at(&mut dst, 0x10000, 20), 21);
+        assert_eq!(dst.world.lifts.fallback_stats(), (1, 1, 1, 0));
+        let (_, _, image_hits, _, _) = dst.world.lifts.cache_hit_stats();
+        assert_eq!(image_hits, 0);
+        assert_eq!(run_at(&mut dst, 0x11000, 20), 25);
+        assert_eq!(dst.world.lifts.fallback_stats(), (1, 1, 2, 0));
+        let (groups, _) = save_disk_cache(&dst.world.lifts, &dst.vm.cpu, &spec, &dst_dir, "iPod4,1-10B329:2:bbb")?
+            .expect("target cache must save");
+        assert_eq!(groups, 2);
+    }
+    corrupt_identity(&dst_dir)?;
+
+    // Second boot of target firmware: primary cache is IR-only after the
+    // identity change, so lifts hit without any native image use.
+    {
+        let mut dst = make_machine(5)?;
+        dst.vm.jit_warmup = 24;
+        assert!(!install_disk_cache(&dst.world.lifts, &dst.vm.cpu, &spec, &dst_dir, "iPod4,1-10B329:2:bbb")?);
+        assert_eq!(run_at(&mut dst, 0x10000, 30), 31);
+        assert_eq!(dst.world.lifts.fallback_stats(), (1, 0, 0, 0));
+        let (lift_hits, _, image_hits, _, _) = dst.world.lifts.cache_hit_stats();
+        assert!(lift_hits >= 1, "primary IR-only archive must register a lift hit");
+        assert_eq!(image_hits, 0);
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
     Ok(())
 }

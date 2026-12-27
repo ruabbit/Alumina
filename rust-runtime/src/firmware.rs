@@ -109,13 +109,159 @@ pub static IPOD4_613: Release = Release {
     member: "048-2642-005.dmg",
     devtree_member: "Firmware/all_flash/all_flash.n81ap.production/DeviceTree.n81ap.img3",
 };
+pub static IPHONE4_613: Release = Release {
+    device: Device::IPhone3_1,
+    version: "6.1.3", build: "10B329",
+    url: "https://secure-appldnld.apple.com/iOS6.1/091-2610.20130319.Bedr4/iPhone3,1_6.1.3_10B329_Restore.ipsw",
+    ipsw_bytes: 938891219, ipsw_hash: "6bcce44ca93851cecfc87e932f6272ff84bf73b9bab0c2f0c8aeb30eedfda6fa",
+    member: "048-2748-005.dmg",
+    devtree_member: "Firmware/all_flash/all_flash.n90ap.production/DeviceTree.n90ap.img3",
+};
+pub static IPHONE4_32_613: Release = Release {
+    device: Device::IPhone3_2,
+    version: "6.1.3", build: "10B329",
+    url: "https://secure-appldnld.apple.com/iOS6.1/091-2444.20130319.exFqm/iPhone3,2_6.1.3_10B329_Restore.ipsw",
+    ipsw_bytes: 938612166, ipsw_hash: "449c14b58e57068ba2d6d3abe0c0796b77605aab1af0373619c170872be91689",
+    member: "048-2727-005.dmg",
+    devtree_member: "Firmware/all_flash/all_flash.n90bap.production/DeviceTree.n90bap.img3",
+};
+pub static IPHONE4_33_613: Release = Release {
+    device: Device::IPhone3_3,
+    version: "6.1.3", build: "10B329",
+    url: "https://secure-appldnld.apple.com/iOS6.1/091-2351.20130319.Fe431/iPhone3,3_6.1.3_10B329_Restore.ipsw",
+    ipsw_bytes: 936050758, ipsw_hash: "987af91243af4c6fa89a125250ce4a2b2c7413e678e06431a11e3700273ab6e1",
+    member: "048-2443-005.dmg",
+    devtree_member: "Firmware/all_flash/all_flash.n92ap.production/DeviceTree.n92ap.img3",
+};
+pub static IPHONE4_50: Release = Release {
+    device: Device::IPhone3_1,
+    version: "5.0", build: "9A334",
+    url: "https://secure-appldnld.apple.com/iPhone4/041-8358.20111012.FFc34/iPhone3,1_5.0_9A334_Restore.ipsw",
+    ipsw_bytes: 811948143, ipsw_hash: "fce4fa81e1fe34c0f6af301168a18f89e1922fa9055fb5a4b190075e51a36c8e",
+    member: "018-7879-364.dmg",
+    devtree_member: "Firmware/all_flash/all_flash.n90ap.production/DeviceTree.n90ap.img3",
+};
+pub static IPHONE4_511: Release = Release {
+    device: Device::IPhone3_1,
+    version: "5.1.1", build: "9B206",
+    url: "https://secure-appldnld.apple.com/iOS5.1.1/041-4293.20120427.3DRyb/iPhone3,1_5.1.1_9B206_Restore.ipsw",
+    ipsw_bytes: 821442817, ipsw_hash: "a3703857bc978bb94886dbe68dedd8fa447552209898d9dff6ecb19db233c195",
+    member: "038-4292-008.dmg",
+    devtree_member: "Firmware/all_flash/all_flash.n90ap.production/DeviceTree.n90ap.img3",
+};
+pub static IPHONE4_60: Release = Release {
+    device: Device::IPhone3_1,
+    version: "6.0", build: "10A403",
+    url: "https://secure-appldnld.apple.com/iOS6/Restore/041-7175.20120919.wvv7Y/iPhone3,1_6.0_10A403_Restore.ipsw",
+    ipsw_bytes: 930637985, ipsw_hash: "f1c3cfc30f626a60ccbf98495f2670cc247b16095978f38d75fce09986e13cff",
+    member: "038-6494-001.dmg",
+    devtree_member: "Firmware/all_flash/all_flash.n90ap.production/DeviceTree.n90ap.img3",
+};
+pub static IPHONE4_32_60: Release = Release {
+    device: Device::IPhone3_2,
+    version: "6.0", build: "10A403",
+    url: "https://secure-appldnld.apple.com/iOS6/Restore/041-7177.20120919.xqoqs/iPhone3,2_6.0_10A403_Restore.ipsw",
+    ipsw_bytes: 930555533, ipsw_hash: "d628037b4c86fedf1733f883efa481277bb6cbafc6dac267d4ca8827d6d4c451",
+    member: "038-6497-001.dmg",
+    devtree_member: "Firmware/all_flash/all_flash.n90bap.production/DeviceTree.n90bap.img3",
+};
+pub static IPHONE4_33_50: Release = Release {
+    device: Device::IPhone3_3,
+    version: "5.0", build: "9A334",
+    url: "https://secure-appldnld.apple.com/iPhone4/041-9743.20111012.vjhfp/iPhone3,3_5.0_9A334_Restore.ipsw",
+    ipsw_bytes: 819821067, ipsw_hash: "976e37b516de8f8fe7d0d6915e8c3cc30b3691c240233333efc8d4a5b42c1fc1",
+    member: "018-9768-361.dmg",
+    devtree_member: "Firmware/all_flash/all_flash.n92ap.production/DeviceTree.n92ap.img3",
+};
+pub static IPHONE4_33_511: Release = Release {
+    device: Device::IPhone3_3,
+    version: "5.1.1", build: "9B206",
+    url: "https://secure-appldnld.apple.com/iOS5.1.1/041-4291.20120427.Zs8F0/iPhone3,3_5.1.1_9B206_Restore.ipsw",
+    ipsw_bytes: 829725323, ipsw_hash: "9858070c6e36dd013474223a38359d03f4cb60dfb0215c730ef1e0ed536f6404",
+    member: "038-4297-008.dmg",
+    devtree_member: "Firmware/all_flash/all_flash.n92ap.production/DeviceTree.n92ap.img3",
+};
+pub static IPHONE4_33_60: Release = Release {
+    device: Device::IPhone3_3,
+    version: "6.0", build: "10A403",
+    url: "https://secure-appldnld.apple.com/iOS6/Restore/041-7179.20120919.bDw4g/iPhone3,3_6.0_10A403_Restore.ipsw",
+    ipsw_bytes: 927983821, ipsw_hash: "34cb027eff52e287bb582ae6f86538032721246481317be346032c111e6b9454",
+    member: "038-6500-001.dmg",
+    devtree_member: "Firmware/all_flash/all_flash.n92ap.production/DeviceTree.n92ap.img3",
+};
+pub static IPHONE5_60: Release = Release {
+    device: Device::IPhone5_1,
+    version: "6.0", build: "10A405",
+    url: "https://secure-appldnld.apple.com/iOS6/Restore/041-7169.20120919.5Mial/iPhone5,1_6.0_10A405_Restore.ipsw",
+    ipsw_bytes: 1030720411, ipsw_hash: "dcd8bb200796ad7fc98e529ca26dcdf41c9ea56a77fb5a415ad2e4b0ce3559e0",
+    member: "038-6485-002.dmg",
+    devtree_member: "Firmware/all_flash/all_flash.n41ap.production/DeviceTree.n41ap.img3",
+};
+pub static IPHONE5_613: Release = Release {
+    device: Device::IPhone5_1,
+    version: "6.1.3", build: "10B329",
+    url: "https://secure-appldnld.apple.com/iOS6.1/091-2341.20130319.C24tg/iPhone5,1_6.1.3_10B329_Restore.ipsw",
+    ipsw_bytes: 1037540044, ipsw_hash: "1128ca371623fc2bdbc5e3d705dda890de73271d4667eb49926495815a08ccd5",
+    member: "048-2670-005.dmg",
+    devtree_member: "Firmware/all_flash/all_flash.n41ap.production/DeviceTree.n41ap.img3",
+};
+pub static IPHONE5_2_60: Release = Release {
+    device: Device::IPhone5_2,
+    version: "6.0", build: "10A405",
+    url: "https://secure-appldnld.apple.com/iOS6/Restore/041-7171.20120919.doJ1e/iPhone5,2_6.0_10A405_Restore.ipsw",
+    ipsw_bytes: 1030868962, ipsw_hash: "07208d48552f6bfe3c74d43b770fc9e01679d7a07b3d070f90da25b5aa9d9235",
+    member: "038-6488-002.dmg",
+    devtree_member: "Firmware/all_flash/all_flash.n42ap.production/DeviceTree.n42ap.img3",
+};
+pub static IPHONE5_2_613: Release = Release {
+    device: Device::IPhone5_2,
+    version: "6.1.3", build: "10B329",
+    url: "https://secure-appldnld.apple.com/iOS6.1/091-2516.20130319.7164R/iPhone5,2_6.1.3_10B329_Restore.ipsw",
+    ipsw_bytes: 1037889939, ipsw_hash: "e704280a907ba4fd1b0ded4227282428582047c376436f526f5b5f420d861320",
+    member: "048-2681-005.dmg",
+    devtree_member: "Firmware/all_flash/all_flash.n42ap.production/DeviceTree.n42ap.img3",
+};
+pub static IPOD5_60: Release = Release {
+    device: Device::IPod5_1,
+    version: "6.0", build: "10A406",
+    url: "https://secure-appldnld.apple.com/iOS6/Restore/041-3517.20120919.9ln3Q/iPod5,1_6.0_10A406_Restore.ipsw",
+    ipsw_bytes: 930354630, ipsw_hash: "556ce06f454f16c81d75738616337f4df1db41d9dc7d36e4c8f226921c0652ac",
+    member: "038-3851-234.dmg",
+    devtree_member: "Firmware/all_flash/all_flash.n78ap.production/DeviceTree.n78ap.img3",
+};
+pub static IPOD5_613: Release = Release {
+    device: Device::IPod5_1,
+    version: "6.1.3", build: "10B329",
+    url: "https://secure-appldnld.apple.com/iOS6.1/091-2520.20130319.5gty7/iPod5,1_6.1.3_10B329_Restore.ipsw",
+    ipsw_bytes: 936891855, ipsw_hash: "5f89884a98dd51ab08d9e91edb31e2852f391403e16ca897e55a4b4da13cdc1a",
+    member: "048-2630-005.dmg",
+    devtree_member: "Firmware/all_flash/all_flash.n78ap.production/DeviceTree.n78ap.img3",
+};
 pub const DEVELOPMENT_RELEASES: [&Release; 2] = [&IOS_60, &IOS_613];
 pub const RELEASES: [&Release; 2] = [&IOS_50, &IOS_511];
+pub const IPHONE4_RELEASES: [&Release; 10] = [
+    &IPHONE4_50, &IPHONE4_511, &IPHONE4_60, &IPHONE4_613,
+    &IPHONE4_32_60, &IPHONE4_32_613,
+    &IPHONE4_33_50, &IPHONE4_33_511, &IPHONE4_33_60, &IPHONE4_33_613,
+];
+pub const IPHONE5_RELEASES: [&Release; 4] = [&IPHONE5_60, &IPHONE5_613, &IPHONE5_2_60, &IPHONE5_2_613];
 pub const IPOD4_RELEASES: [&Release; 6] = [
     &IPOD4_41, &IPOD4_435, &IPOD4_50, &IPOD4_511, &IPOD4_60, &IPOD4_613,
 ];
+pub const IPOD5_RELEASES: [&Release; 2] = [&IPOD5_60, &IPOD5_613];
+
+/// Bootable with `--device`/`--ios`, but not offered in the interface until
+/// the target has passed acceptance on its own. All supported releases have
+/// passed acceptance and are offered in the interface.
+const UNDER_ACCEPTANCE: [&Release; 0] = [];
 
 impl Release {
+    /// The releases the interface lists for a device.
+    pub fn offered(device: Device) -> impl Iterator<Item = &'static Release> {
+        Self::for_device(device)
+            .filter(|release| !UNDER_ACCEPTANCE.iter().any(|pending| std::ptr::eq(*pending, *release)))
+    }
+
     pub fn ipsw_name(&self) -> &'static str {
         self.url.rsplit('/').next().unwrap_or(self.build)
     }
@@ -130,6 +276,10 @@ impl Release {
 
     pub fn volume_dir(&self, storage: &Path) -> PathBuf {
         storage.join("volumes").join(self.selected_id())
+    }
+
+    pub fn profile_volume_dir(&self, storage: &Path, profile_id: &str) -> PathBuf {
+        self.volume_dir(storage).join(profile_id)
     }
 
     pub fn jit_cache_dir(&self, storage: &Path) -> PathBuf {
@@ -175,18 +325,25 @@ impl Release {
 
     /// Every system the interface can select, oldest first.
     pub fn all() -> impl Iterator<Item = &'static Release> {
-        RELEASES.into_iter().chain(DEVELOPMENT_RELEASES).chain(IPOD4_RELEASES)
+        RELEASES.into_iter().chain(DEVELOPMENT_RELEASES).chain(IPHONE4_RELEASES).chain(IPHONE5_RELEASES).chain(IPOD4_RELEASES).chain(IPOD5_RELEASES)
     }
 
     pub fn for_device(device: Device) -> impl Iterator<Item = &'static Release> {
         Self::all().filter(move |release| release.device == device)
     }
 
-    pub fn default_for_device(device: Device) -> &'static Release {
-        match device {
+    /// `None` until a model has a bootable release.
+    pub fn default_for_device(device: Device) -> Option<&'static Release> {
+        Some(match device {
             Device::IPhone4_1 => &IOS_50,
+            Device::IPhone3_1 => &IPHONE4_613,
+            Device::IPhone3_2 => &IPHONE4_32_613,
+            Device::IPhone3_3 => &IPHONE4_33_613,
             Device::IPod4_1 => &IPOD4_613,
-        }
+            Device::IPhone5_1 => &IPHONE5_613,
+            Device::IPhone5_2 => &IPHONE5_2_613,
+            Device::IPod5_1 => &IPOD5_613,
+        })
     }
 
     pub fn find(key: &str) -> Option<&'static Release> {
@@ -202,9 +359,11 @@ impl Release {
 
     /// The packaged iPhone 4s baseband is the only modem these guests can
     /// drive, so iOS 6 uses it unless the interface turns it off. iOS 5 keeps
-    /// its recorded session unless the user opts in.
+    /// its recorded session unless the user opts in. iPhone 4 models start
+    /// their virtual baseband only on request (`--offline-baseband` or the
+    /// Device panel).
     pub fn offline_baseband_default(&self) -> bool {
-        self.device.has_baseband()
+        self.device == Device::IPhone4_1
             && DEVELOPMENT_RELEASES
                 .iter()
                 .any(|release| std::ptr::eq(*release, self))
@@ -634,10 +793,10 @@ fn ensure_firmware_keys(
         );
     }
     urls.push(format!(
-        "https://raw.githubusercontent.com/LukeZGD/Legacy-iOS-Kit-Keys/main/{product}/{build}/index.html"
+        "https://raw.githubusercontent.com/LukeZGD/Legacy-iOS-Kit-Keys/master/{product}/{build}/index.html"
     ));
     urls.push(format!(
-        "https://api.m1sta.xyz/wikiproxy/firmware/{product}/{build}"
+        "https://cdn.jsdelivr.net/gh/LukeZGD/Legacy-iOS-Kit-Keys@master/{product}/{build}/index.html"
     ));
     let mut last_err = None;
     for url in &urls {
@@ -1551,5 +1710,92 @@ mod tests {
         })();
         let _ = fs::remove_dir_all(&root);
         result
+    }
+
+    #[test]
+    fn the_interface_offers_only_accepted_releases_and_always_the_default() {
+        for device in Device::ALL {
+            let offered: Vec<_> = Release::offered(device).map(Release::selected_id).collect();
+            assert!(!offered.is_empty(), "{device:?} should be offered once accepted");
+            assert!(offered.contains(&Release::default_for_device(device).unwrap().selected_id()), "{device:?}");
+            for pending in UNDER_ACCEPTANCE { assert!(!offered.contains(&pending.selected_id())); }
+        }
+        assert!(Release::find_by_device_and_version(Device::IPhone3_1, "5.0").is_some(), "the command line still reaches it");
+        for device in [Device::IPhone3_1, Device::IPhone3_2, Device::IPhone3_3, Device::IPhone5_1, Device::IPhone5_2, Device::IPod5_1] {
+            assert!(Release::offered(device).any(|release| release.version == "6.0"), "{device:?} 6.0 is accepted");
+        }
+    }
+
+    #[test]
+    fn ipod5_1_has_its_own_releases_and_no_baseband() {
+        for (version, build) in [("6.0", "10A406"), ("6.1.3", "10B329")] {
+            let ipod = Release::find_by_device_and_version(Device::IPod5_1, version).expect("iPod5,1 release");
+            assert_eq!(ipod.selected_id(), format!("iPod5,1-{build}"));
+            assert!(std::ptr::eq(Release::find(&ipod.selected_id()).unwrap(), ipod));
+            assert!(ipod.url.contains("/iPod5,1_") && ipod.devtree_member.contains("n78ap"));
+            assert!(!ipod.offline_baseband_default());
+        }
+        assert_eq!(Release::for_device(Device::IPod5_1).count(), 2, "iOS 5 never shipped for this model");
+        assert_eq!(Release::offered(Device::IPod5_1).count(), 2, "accepted and offered in the UI");
+        assert_eq!(Device::IPod5_1.board(false), "N78AP");
+        assert!(!Device::IPod5_1.has_baseband());
+        assert_eq!(Release::find("10B329").unwrap().device, Device::IPhone4_1, "a bare build still means the iPhone 4s");
+    }
+
+    #[test]
+    fn iphone3_1_10b329_is_isolated_from_iphone4_1_10b329() {
+        let i4 = Release::find("iPhone3,1-10B329").expect("iPhone3,1-10B329 release");
+        let i4s = Release::find("iPhone4,1-10B329").expect("iPhone4,1-10B329 release");
+        let bare = Release::find("10B329").expect("bare 10B329 resolves to iPhone4,1");
+        assert_eq!(i4.device, Device::IPhone3_1);
+        assert_eq!(i4s.device, Device::IPhone4_1);
+        assert_eq!(bare.device, Device::IPhone4_1);
+        assert_eq!(i4.device.board(false), "N90AP");
+        assert_eq!(i4s.device.board(false), "N94AP");
+        assert!(!i4.offline_baseband_default(), "iPhone3,1 starts its virtual baseband only on request");
+        assert!(i4s.offline_baseband_default(), "iPhone4,1 10B329 keeps offline baseband default");
+        assert!(!IOS_50.offline_baseband_default(), "iPhone4,1 5.0 keeps offline baseband off by default");
+        assert!(!IOS_511.offline_baseband_default(), "iPhone4,1 5.1.1 keeps offline baseband off by default");
+        assert!(!IPOD4_613.offline_baseband_default(), "iPod4,1 has no baseband");
+        assert_eq!(Release::find_by_device_and_version(Device::IPhone3_1, "6.1.3").unwrap().selected_id(), "iPhone3,1-10B329");
+    }
+
+    #[test]
+    fn iphone3_2_10b329_is_isolated_from_iphone4_1_and_iphone3_1_10b329() {
+        let i32 = Release::find("iPhone3,2-10B329").expect("iPhone3,2-10B329 release");
+        let i31 = Release::find("iPhone3,1-10B329").expect("iPhone3,1-10B329 release");
+        let i4s = Release::find("iPhone4,1-10B329").expect("iPhone4,1-10B329 release");
+        assert_eq!(i32.device, Device::IPhone3_2);
+        assert_eq!(i32.device.board(false), "N90bAP");
+        assert!(i32.device.is_ice3_baseband());
+        assert!(!i4s.device.is_ice3_baseband());
+        assert!(!i32.offline_baseband_default(), "iPhone3,2 starts its virtual baseband only on request");
+        assert_eq!(Release::find_by_device_and_version(Device::IPhone3_2, "6.1.3").unwrap().selected_id(), "iPhone3,2-10B329");
+        assert_ne!(i32.url, i31.url);
+        assert_ne!(i32.url, i4s.url);
+    }
+
+    #[test]
+    fn iphone3_3_10b329_is_isolated_from_all_other_10b329_devices() {
+        let i33 = Release::find("iPhone3,3-10B329").expect("iPhone3,3-10B329 release");
+        let i32 = Release::find("iPhone3,2-10B329").expect("iPhone3,2-10B329 release");
+        let i31 = Release::find("iPhone3,1-10B329").expect("iPhone3,1-10B329 release");
+        let i4s = Release::find("iPhone4,1-10B329").expect("iPhone4,1-10B329 release");
+        let bare = Release::find("10B329").expect("bare 10B329 resolves to iPhone4,1");
+        assert_eq!(i33.device, Device::IPhone3_3);
+        assert_eq!(i33.device.board(false), "N92AP");
+        assert_eq!(i33.device.board(true), "N92DEV");
+        assert!(i33.device.has_baseband());
+        assert!(i33.device.is_phoenix_baseband());
+        assert!(!i33.device.is_ice3_baseband(), "iPhone3,3 (Phoenix CDMA) must never match ICE3 predicate");
+        assert!(!i31.device.is_phoenix_baseband());
+        assert!(!i32.device.is_phoenix_baseband());
+        assert!(!i4s.device.is_phoenix_baseband());
+        assert!(!i33.offline_baseband_default(), "iPhone3,3 starts its virtual baseband only on request");
+        assert_eq!(bare.device, Device::IPhone4_1);
+        assert_eq!(Release::find_by_device_and_version(Device::IPhone3_3, "6.1.3").unwrap().selected_id(), "iPhone3,3-10B329");
+        assert_ne!(i33.url, i31.url);
+        assert_ne!(i33.url, i32.url);
+        assert_ne!(i33.url, i4s.url);
     }
 }

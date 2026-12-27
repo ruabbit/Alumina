@@ -56,7 +56,9 @@ impl Machine {
             if !self.process.tcc_profile || self.program != TCCD { return Err(1); }
             let image = self.pack.file(TCCD).map_err(|_| 1u32)?;
             let expected = match self.pack.build {
-                "10A403" => "81d94f9946878bc0e10a7f52a7595f593140ffb94dc6482c7d4cddfded89955b",
+                "10A403" | "10A406" => "81d94f9946878bc0e10a7f52a7595f593140ffb94dc6482c7d4cddfded89955b",
+                "10A405" if self.pack.device.is_armv7s() => "82cfb7695ddb4189f6f570327841470bb2201fe6fbea1b6f374678abc530d30f",
+                "10B329" if self.pack.device.is_armv7s() => "448359f353ffb418e3147d8bab588c022dbe7ab9f02d5222d587424149ae312b",
                 "10B329" => "b6003fb5f4735089233ff92f9f5ca5ebcb1bcaf05f9a336e69607f92df79c432",
                 _ => return Err(78),
             };

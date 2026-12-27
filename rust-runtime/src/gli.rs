@@ -335,7 +335,7 @@ impl Gli {
                     .values()
                     .find(|(g, _)| *g == group)
                     .map(|(_, ctx)| ctx.borrow());
-                let renderer = match Renderer::new(share.as_deref()) {
+                let renderer = match Renderer::new(share.as_deref(), m.screen_size()) {
                     Ok(r) => r,
                     Err(e) => {
                         m.stdout

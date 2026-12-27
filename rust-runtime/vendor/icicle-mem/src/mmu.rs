@@ -857,6 +857,241 @@ impl Mmu {
         None
     }
 
+    pub fn fast_strnlen(&mut self, addr: u64, maxlen: usize) -> Option<usize> {
+        if maxlen == 0 {
+            return Some(0);
+        }
+        if addr > self.address_mask {
+            return None;
+        }
+        let page_size = self.page_size() as usize;
+        let mut cur = addr;
+        let mut total = 0usize;
+        let limit = maxlen.min(16 * 1024 * 1024);
+        while total < limit {
+            let page_start = self.page_aligned(cur);
+            let off = (cur as usize) & (page_size - 1);
+            let chunk = (page_size - off).min(limit - total);
+            let sp = self.ensure_fast_read_page(page_start, off, 1)?;
+            let data = unsafe {
+                std::slice::from_raw_parts(std::ptr::addr_of!((*sp).data).cast::<u8>().add(off), chunk)
+            };
+            let perms = unsafe {
+                std::slice::from_raw_parts(std::ptr::addr_of!((*sp).perm).cast::<u8>().add(off), chunk)
+            };
+            let req = perm::READ | perm::INIT;
+            if Self::slice_has_perm(perms, req) {
+                if let Some(pos) = data.iter().position(|&b| b == 0) {
+                    return Some(total + pos);
+                }
+                total += chunk;
+                if total == limit {
+                    return if limit == maxlen { Some(maxlen) } else { None };
+                }
+                cur = cur.checked_add(chunk as u64)?;
+                if cur > self.address_mask {
+                    return None;
+                }
+            } else {
+                for i in 0..chunk {
+                    if (perms[i] & req) != req {
+                        return None;
+                    }
+                    if data[i] == 0 {
+                        return Some(total + i);
+                    }
+                }
+                total += chunk;
+                if total == limit {
+                    return if limit == maxlen { Some(maxlen) } else { None };
+                }
+                cur = cur.checked_add(chunk as u64)?;
+                if cur > self.address_mask {
+                    return None;
+                }
+            }
+        }
+        if limit == maxlen { Some(maxlen) } else { None }
+    }
+
+    pub fn fast_strcmp(&mut self, a: u64, b: u64) -> Option<i32> {
+        self.fast_strncmp(a, b, usize::MAX)
+    }
+
+    pub fn fast_strncmp(&mut self, a: u64, b: u64, len: usize) -> Option<i32> {
+        if len == 0 {
+            return Some(0);
+        }
+        if a > self.address_mask || b > self.address_mask {
+            return None;
+        }
+        if a == b {
+            // Still validate readability up to NUL or len so invalid pointers fault via fallback.
+            self.fast_strnlen(a, len)?;
+            return Some(0);
+        }
+        let page_size = self.page_size() as usize;
+        let mut ca = a;
+        let mut cb = b;
+        let mut rem = len;
+        let mut scanned = 0usize;
+        const MAX_STRCMP: usize = 16 * 1024 * 1024;
+        while rem > 0 {
+            if scanned >= MAX_STRCMP {
+                return None;
+            }
+            let pa = self.page_aligned(ca);
+            let oa = (ca as usize) & (page_size - 1);
+            let pb = self.page_aligned(cb);
+            let ob = (cb as usize) & (page_size - 1);
+            let chunk = (page_size - oa).min(page_size - ob).min(rem).min(MAX_STRCMP - scanned);
+            let sa_ptr = self.ensure_fast_read_page(pa, oa, 1)?;
+            let sb_ptr = self.ensure_fast_read_page(pb, ob, 1)?;
+            let da = unsafe {
+                std::slice::from_raw_parts(std::ptr::addr_of!((*sa_ptr).data).cast::<u8>().add(oa), chunk)
+            };
+            let db = unsafe {
+                std::slice::from_raw_parts(std::ptr::addr_of!((*sb_ptr).data).cast::<u8>().add(ob), chunk)
+            };
+            let pma = unsafe {
+                std::slice::from_raw_parts(std::ptr::addr_of!((*sa_ptr).perm).cast::<u8>().add(oa), chunk)
+            };
+            let pmb = unsafe {
+                std::slice::from_raw_parts(std::ptr::addr_of!((*sb_ptr).perm).cast::<u8>().add(ob), chunk)
+            };
+            let req = perm::READ | perm::INIT;
+            if Self::slice_has_perm(pma, req) && Self::slice_has_perm(pmb, req) {
+                for (&x, &y) in da.iter().zip(db.iter()) {
+                    if x != y {
+                        return Some(i32::from(x) - i32::from(y));
+                    }
+                    if x == 0 {
+                        return Some(0);
+                    }
+                }
+            } else {
+                for i in 0..chunk {
+                    if (pma[i] & req) != req || (pmb[i] & req) != req {
+                        return None;
+                    }
+                    let x = da[i];
+                    let y = db[i];
+                    if x != y {
+                        return Some(i32::from(x) - i32::from(y));
+                    }
+                    if x == 0 {
+                        return Some(0);
+                    }
+                }
+            }
+            ca = ca.checked_add(chunk as u64)?;
+            cb = cb.checked_add(chunk as u64)?;
+            rem -= chunk;
+            scanned += chunk;
+            if rem > 0 && (ca > self.address_mask || cb > self.address_mask) {
+                return None;
+            }
+        }
+        Some(0)
+    }
+
+    pub fn fast_strchr(&mut self, addr: u64, needle: u8) -> Option<u64> {
+        if addr > self.address_mask {
+            return None;
+        }
+        let page_size = self.page_size() as usize;
+        let mut cur = addr;
+        let mut total = 0usize;
+        const MAX_SCAN: usize = 16 * 1024 * 1024;
+        while total < MAX_SCAN {
+            let page_start = self.page_aligned(cur);
+            let off = (cur as usize) & (page_size - 1);
+            let chunk = (page_size - off).min(MAX_SCAN - total);
+            let sp = self.ensure_fast_read_page(page_start, off, 1)?;
+            let data = unsafe {
+                std::slice::from_raw_parts(std::ptr::addr_of!((*sp).data).cast::<u8>().add(off), chunk)
+            };
+            let perms = unsafe {
+                std::slice::from_raw_parts(std::ptr::addr_of!((*sp).perm).cast::<u8>().add(off), chunk)
+            };
+            let req = perm::READ | perm::INIT;
+            if Self::slice_has_perm(perms, req) {
+                for (i, &b) in data.iter().enumerate() {
+                    if b == needle {
+                        return Some(cur + i as u64);
+                    }
+                    if b == 0 {
+                        return Some(0);
+                    }
+                }
+            } else {
+                for i in 0..chunk {
+                    if (perms[i] & req) != req {
+                        return None;
+                    }
+                    let b = data[i];
+                    if b == needle {
+                        return Some(cur + i as u64);
+                    }
+                    if b == 0 {
+                        return Some(0);
+                    }
+                }
+            }
+            total += chunk;
+            cur = cur.checked_add(chunk as u64)?;
+            if cur > self.address_mask {
+                return None;
+            }
+        }
+        None
+    }
+
+    pub fn fast_memchr(&mut self, addr: u64, needle: u8, len: usize) -> Option<u64> {
+        if len == 0 {
+            return Some(0);
+        }
+        if addr > self.address_mask {
+            return None;
+        }
+        let page_size = self.page_size() as usize;
+        let mut cur = addr;
+        let mut rem = len;
+        while rem > 0 {
+            let page_start = self.page_aligned(cur);
+            let off = (cur as usize) & (page_size - 1);
+            let chunk = (page_size - off).min(rem);
+            let sp = self.ensure_fast_read_page(page_start, off, 1)?;
+            let data = unsafe {
+                std::slice::from_raw_parts(std::ptr::addr_of!((*sp).data).cast::<u8>().add(off), chunk)
+            };
+            let perms = unsafe {
+                std::slice::from_raw_parts(std::ptr::addr_of!((*sp).perm).cast::<u8>().add(off), chunk)
+            };
+            let req = perm::READ | perm::INIT;
+            if Self::slice_has_perm(perms, req) {
+                if let Some(pos) = data.iter().position(|&b| b == needle) {
+                    return Some(cur + pos as u64);
+                }
+            } else {
+                for i in 0..chunk {
+                    if (perms[i] & req) != req {
+                        return None;
+                    }
+                    if data[i] == needle {
+                        return Some(cur + i as u64);
+                    }
+                }
+            }
+            cur = cur.checked_add(chunk as u64)?;
+            rem -= chunk;
+            if rem > 0 && cur > self.address_mask {
+                return None;
+            }
+        }
+        Some(0)
+    }
+
     pub fn fast_read_visit(&mut self, addr: u64, len: usize, mut visit: impl FnMut(&[u8])) -> bool {
         if len == 0 {
             return true;

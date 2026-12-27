@@ -484,16 +484,26 @@ impl LiftArchive {
         code: Rc<SharedCode>,
         native_image: Option<&icicle_jit::NativeImage>,
     ) -> Option<Versions> {
+        self.get_with_slot(addr, ctx, code, native_image, None)
+    }
+    pub(super) fn get_with_slot(
+        &mut self,
+        addr: u64,
+        ctx: u64,
+        code: Rc<SharedCode>,
+        native_image: Option<&icicle_jit::NativeImage>,
+        fallback_image: Option<u16>,
+    ) -> Option<Versions> {
         let page = addr >> 12;
         if !self.decoded.contains_key(&page) {
             let entries = self.page(self.index(page)?)?;
             self.decoded.insert(page, entries);
         }
         let mut candidates = self.decoded.get(&page)?.range((addr,ctx,0)..=(addr,ctx,u32::MAX));
-        let first = Self::decode(candidates.next()?.1, self.count, code.clone(), native_image)?;
+        let first = Self::decode(candidates.next()?.1, self.count, code.clone(), native_image, fallback_image)?;
         let mut versions = Versions::new(Rc::new(first));
         for (_, bytes) in candidates {
-            versions.others.push(Rc::new(Self::decode(bytes, self.count, code.clone(), native_image)?));
+            versions.others.push(Rc::new(Self::decode(bytes, self.count, code.clone(), native_image, fallback_image)?));
         }
         Some(versions)
     }
@@ -502,6 +512,7 @@ impl LiftArchive {
         count: usize,
         code: Rc<SharedCode>,
         native_image: Option<&icicle_jit::NativeImage>,
+        fallback_image: Option<u16>,
     ) -> Option<CachedGroup> {
         let slot = word(bytes, 0)?;
         if slot >= count {
@@ -515,8 +526,15 @@ impl LiftArchive {
             return None;
         }
         let has_native = native_image.is_some_and(|img| img.has_entry(slot as u32));
+        let native_slot = has_native.then(|| match fallback_image {
+            Some(image) => NativeSlot::Fallback {
+                image,
+                slot: slot as u32,
+            },
+            None => NativeSlot::Primary(slot as u32),
+        });
         Some(CachedGroup {
-            native_slot: has_native.then_some(slot as u32),
+            native_slot,
             source: record.source,
             blocks: record
                 .blocks
@@ -676,11 +694,13 @@ enum NativeSource {
     None,
     Prepared(icicle_jit::PreparedCode),
     OldSlot(u32),
+    FallbackSlot(usize, u32),
 }
 
 fn write_archive_and_image(
     pages: BTreeMap<u32, Vec<(u64, u64, Vec<u8>, NativeSource)>>,
     old_image: Option<&icicle_jit::NativeImage>,
+    fallback_images: &[Arc<icicle_jit::NativeImage>],
     ir_path: &Path,
     native_path: &Path,
     identity: [u8; 32],
@@ -691,6 +711,7 @@ fn write_archive_and_image(
         return Ok((0, 0));
     }
     let slot_index = old_image.map(|img| img.slot_index());
+    let mut fallback_indices: Vec<_> = (0..fallback_images.len()).map(|_| None).collect();
     let mut image = icicle_jit::ImageBuilder::new(total_count);
     let mut compressed_pages = Vec::with_capacity(pages.len());
     let mut slot = 0u32;
@@ -711,6 +732,14 @@ fn write_archive_and_image(
                 NativeSource::Prepared(code) => image.insert(slot as usize, code)?,
                 NativeSource::OldSlot(old_slot) => {
                     if let Some(ref idx) = slot_index {
+                        image.insert_from_image(slot as usize, idx, old_slot)?
+                    } else {
+                        false
+                    }
+                }
+                NativeSource::FallbackSlot(img_idx, old_slot) => {
+                    if let Some(img) = fallback_images.get(img_idx) {
+                        let idx = fallback_indices[img_idx].get_or_insert_with(|| img.slot_index());
                         image.insert_from_image(slot as usize, idx, old_slot)?
                     } else {
                         false
@@ -757,6 +786,7 @@ fn write_archive_and_image(
 pub(super) fn export_merged(
     archive: Option<&LiftArchive>,
     old_image: Option<&icicle_jit::NativeImage>,
+    fallback_images: &[Arc<icicle_jit::NativeImage>],
     groups: &HashMap<(u64, u64), Versions>,
     ir_path: &Path,
     native_path: &Path,
@@ -779,7 +809,12 @@ pub(super) fn export_merged(
             } else if let Some(code) = g.prepared.borrow().as_ref().cloned() {
                 NativeSource::Prepared(code)
             } else if let Some(slot) = g.native_slot {
-                NativeSource::OldSlot(slot)
+                match slot {
+                    NativeSlot::Primary(s) => NativeSource::OldSlot(s),
+                    NativeSlot::Fallback { image, slot } => {
+                        NativeSource::FallbackSlot(usize::from(image), slot)
+                    }
+                }
             } else {
                 NativeSource::None
             };
@@ -836,7 +871,7 @@ pub(super) fn export_merged(
         }
     }
 
-    write_archive_and_image(pages, old_image, ir_path, native_path, identity)
+    write_archive_and_image(pages, old_image, fallback_images, ir_path, native_path, identity)
 }
 
 pub(super) fn export_precompiled(
@@ -917,5 +952,5 @@ pub(super) fn export_precompiled(
         }
     }
 
-    write_archive_and_image(pages, old_image, ir_path, native_path, identity)
+    write_archive_and_image(pages, old_image, &[], ir_path, native_path, identity)
 }

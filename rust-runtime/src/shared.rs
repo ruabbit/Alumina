@@ -18,6 +18,13 @@ impl SharedBytes {
         self.readback.replace(Some(readback));
         self.version.set(self.version.get().wrapping_add(1));
     }
+    /// Records another write into a target whose read is still pending.
+    #[cfg(target_os = "macos")]
+    pub fn bump_unissued_readback(&self) -> bool {
+        let pending = self.readback.borrow().as_ref().is_some_and(|r| !r.issued());
+        if pending { self.version.set(self.version.get().wrapping_add(1)); }
+        pending
+    }
     #[cfg(target_os = "macos")]
     pub fn materialize(&self) {
         if self.readback.borrow().is_none() { return; }

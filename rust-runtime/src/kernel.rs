@@ -6,10 +6,13 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use icicle_vm::cpu::{ValueSource, mem::perm};
 use std::rc::Rc;
-const CACHE: &str = "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_armv7";
 static TRACE_PAGES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 impl Machine {
+    /// Which device files CommCenter opens and writes (ALUMINA_TRACE_BB_OPEN).
+    fn trace_modem_files(&self) -> bool {
+        self.program.ends_with("/CommCenter") && std::env::var_os("ALUMINA_TRACE_BB_OPEN").is_some()
+    }
     pub(crate) fn bsd_return(&mut self, value: u32, error: bool) {
         let cpu = &mut self.vm.cpu;
         cpu.write_var(cpu.arch.sleigh.get_varnode("CY").unwrap(), u8::from(error));
@@ -193,7 +196,7 @@ impl Machine {
                         err!(22)
                     }
                 }
-                if self.put(a, &crate::io_service::DEVICE_UUID).is_err() {
+                if self.put(a, &crate::io_service::device_uuid()).is_err() {
                     err!(14)
                 }
                 0
@@ -419,6 +422,9 @@ impl Machine {
                 };
                 let mut child_bootstrap = None;
                 let mut watchports = Vec::new();
+                if c != 0 && std::env::var_os("ALUMINA_TRACE_SPAWN").is_some() {
+                    eprintln!("spawn {path} attr flags={flags:#x} binpref=[{:#x},{:#x},{:#x},{:#x}]", self.u32(c + 16)?, self.u32(c + 20)?, self.u32(c + 24)?, self.u32(c + 28)?);
+                }
                 if c != 0 && self.u32(c + 16)? != 0 {
                     let length = self.u32(c + 16)? as usize;
                     if !(8..=65536).contains(&length) { err!(22); }
@@ -527,8 +533,16 @@ impl Machine {
             }
             4 | 397 | 121 | 412 => {
                 let Some(file) = self.files.open.get(&a).cloned() else {
+                    if self.trace_modem_files() {
+                        let bytes = self.read(b, c.min(32) as usize).unwrap_or_default();
+                        eprintln!("bb-write fd={} closed errno=9 length={c} prefix={bytes:02x?} tid={}", a as i32, self.threads.tid);
+                    }
                     err!(9)
                 };
+                if file.name.starts_with("/dev/") && self.trace_modem_files() {
+                    let bytes = self.read(b, c.min(32) as usize).unwrap_or_default();
+                    eprintln!("bb-write fd={a} name={:?} length={c} prefix={bytes:02x?} tid={}", file.name, self.threads.tid);
+                }
                 if file.flags.get() & 3 == 0 {
                     err!(9)
                 }
@@ -540,7 +554,11 @@ impl Machine {
                 }
                 let bytes = if matches!(id,121|412) {
                     match self.gather_iov(b,c) { Ok(data) => data, Err(errno) => err!(errno) }
-                } else { self.read(b, c as usize)? };
+                } else {
+                    if c > i32::MAX as u32 { err!(22); }
+                    // A write may be short, so an enormous one is split by its caller.
+                    match self.read(b, c.min(256 << 20) as usize) { Ok(data) => data, Err(_) => err!(14) }
+                };
                 let byte_count = bytes.len() as u32;
                 #[cfg(target_os="macos")]
                 if let Some(route)=&file.route_kernel {
@@ -552,7 +570,33 @@ impl Machine {
                     let seq=u32::from_le_bytes(bytes[20..24].try_into()?);let reply=crate::wireless::route_message(self.process.pid,seq,bytes[96..100].try_into()?);
                     if let Err(e)=route.write(&reply){err!(e);}self.bsd_return(byte_count,false);return Ok(());
                 }
-                if let Some(ep) = file.endpoint.get() {
+                if file.socket_family == 32 && file.socket_type == 2 {
+                    if file.endpoint.get().is_none() {
+                        err!(57)
+                    }
+                    self.bsd_return(byte_count, false);
+                    return Ok(());
+                }
+                if let Some(ch) = &file.ice3_channel {
+                    ch.feed_tx(&bytes);
+                } else if let Some(ch) = &file.phoenix_channel {
+                    let now = self.world.clock.elapsed();
+                    let delayed = ch.feed_tx(&bytes);
+                    if !delayed.is_empty() {
+                        let mut pending = self.world.phoenix_pending_writes.borrow_mut();
+                        for (delay, frame) in delayed {
+                            pending.push((now + delay, std::rc::Rc::downgrade(&ch.peer), frame));
+                        }
+                    }
+                } else if let Some(modem) = &file.modem_uart {
+                    let reply = self.world.modem_uart.borrow_mut().receive_with_pri(
+                        &bytes,
+                        self.world.modem_sah_complete.get(),
+                        self.pack.build,
+                        &self.world.modem_pri,
+                    );
+                    if !reply.is_empty() && let Err(e) = modem.write(&reply) { err!(e) }
+                } else if let Some(ep) = file.endpoint.get() {
                     if let Err(e) = ep.write(&bytes) {
                         err!(e)
                     }
@@ -594,15 +638,40 @@ impl Machine {
                 let name = match self.copy_path(a) {Ok(p) => p, Err(e) => err!(e)};
                 let name = self.process.path(&name);
                 let path = self.pack.resolve(&name)?;
-                let device = matches!(
-                    path.as_str(),
-                    "/dev/urandom" | "/dev/random" | "/dev/null" | "/dev/console" | "/dev/tlinput"
-                );
+                let modem = self.pack.device.modem_node(&path, crate::modem_usb::enabled());
+                let ice3_dev = modem == Some(crate::pack::ModemNode::Ice3);
+                let phoenix_dev = modem == Some(crate::pack::ModemNode::Phoenix);
+                let uart_dev = modem == Some(crate::pack::ModemNode::Mdm9615Uart);
+                let device = ice3_dev
+                    || phoenix_dev
+                    || uart_dev
+                    || matches!(
+                        path.as_str(),
+                        "/dev/urandom" | "/dev/random" | "/dev/null" | "/dev/console" | "/dev/tlinput"
+                    );
                 if path == "/dev/tlinput" && b & 3 != 0 {
                     err!(13)
                 }
                 let mut file = OpenFile::new(&path, b);
                 file.guard = guard;
+                if ice3_dev {
+                    let (user, peer) = crate::files::Endpoint::pair(true);
+                    let _ = file.endpoint.set(user);
+                    file.ice3_channel = Some(crate::modem_ice3::Ice3Channel::new(&path, peer, self.pack.build));
+                } else if phoenix_dev {
+                    let (user, peer) = crate::files::Endpoint::pair(true);
+                    let _ = file.endpoint.set(user);
+                    file.phoenix_channel = Some(crate::modem_phoenix::PhoenixChannel::new(&path, peer, self.pack.build));
+                } else if uart_dev {
+                    let (user, peer) = crate::files::Endpoint::pair(true);
+                    let _ = file.endpoint.set(user);
+                    let peer = std::rc::Rc::new(peer);
+                    let weak = std::rc::Rc::downgrade(&peer);
+                    file.modem_uart = Some(peer);
+                    let mut uart = self.world.modem_uart.borrow_mut();
+                    uart.open();
+                    uart.attach_peer(weak);
+                }
                 if !device {
                     let exists = self.pack.stat(&path);
                     if self.program.ends_with("/CommCenter")
@@ -626,6 +695,14 @@ impl Machine {
                             Err(e) => err!(e),
                         }
                     } else {
+                        if self.pack.device.is_ice3_baseband()
+                            && self.program.ends_with("/CommCenterClassic")
+                            && std::env::var_os("ARMV7_TRACE_DEVICES").is_some()
+                            && path.starts_with("/dev/")
+                        {
+                            eprintln!("ice3-open-fail path={path:?} flags={b:#x} errno=2");
+                        }
+                        if self.trace_modem_files() { eprintln!("bb-open-fail path={path:?} errno=2 tid={}", self.threads.tid); }
                         err!(2)
                     };
                     if let Some(n) = &node {
@@ -882,12 +959,7 @@ impl Machine {
                 0
             }
             75 => {
-                if a % 4096 != 0 || c > 9 {
-                    err!(22)
-                }
-                if b != 0 {
-                    self.read(a, b as usize)?;
-                }
+                if let Err(e) = self.madvise(a, b, c) { err!(e); }
                 0
             }
             159 => {
@@ -940,6 +1012,10 @@ impl Machine {
                 let entries = [(".".into(), serde_json::json!([dir, "d"])), ("..".into(), serde_json::json!([parent, "d"]))]
                     .into_iter().chain(self.pack.list(dir));
                 let start = file.pos.get();
+                let entries_count = self.pack.list(dir).len();
+                if std::env::var_os("ALUMINA_TRACE_DIR").is_some() && self.program.ends_with("launchctl") {
+                    eprintln!("getdirentries pid={} dir={dir} start={start} cap={c}", self.process.pid);
+                }
                 let mut buffer = Vec::new();
                 let mut count = 0;
                 for (i, (name, meta)) in entries.enumerate().skip(start) {
@@ -973,6 +1049,9 @@ impl Machine {
                 self.put(b, &buffer)?;
                 if d != 0 {
                     self.put(d, &(start as u64).to_le_bytes())?
+                }
+                if std::env::var_os("ALUMINA_TRACE_DIR").is_some() && self.program.ends_with("launchctl") {
+                    eprintln!("getdirentries pid={} dir={dir} start={start} -> count={count} bytes={} total_entries={}", self.process.pid, buffer.len(), entries_count);
                 }
                 file.pos.set(start + count);
                 buffer.len() as u32
@@ -1246,7 +1325,7 @@ impl Machine {
                     1 | 2 | 30 => matches!(b, 1 | 2),
                     17 => b == 3,
                     29 => b == 3 && c == 2,
-                    32 => b == 3 && matches!(c, 0 | 1),
+                    32 => (b == 3 && matches!(c, 0 | 1)) || (b == 2 && c == 2),
                     _ => err!(47),
                 };
                 if a == 32 && std::env::var_os("ARMV7_TRACE_RADIO").is_some() {
@@ -1260,7 +1339,7 @@ impl Machine {
                 }
                 #[cfg(target_os="macos")]
                 if a==17 {let (user,kernel)=crate::files::Endpoint::pair(true);let route=OpenFile{socket_family:a,socket_type:b,route_kernel:Some(kernel),endpoint:std::cell::OnceCell::from(user),..OpenFile::new("socket",2)};let result=self.files.insert(Rc::new(route),0);match result{Ok(fd)=>self.bsd_return(fd,false),Err(e)=>self.bsd_return(e,true)};return Ok(());}
-                if a == 32 {
+                if a == 32 && b == 3 {
                     let (reader, sender) = crate::files::Endpoint::pair(false);
                     let file = Rc::new(OpenFile {
                         socket_family: a, socket_type: b, event_kernel: Some(sender),
@@ -1767,9 +1846,10 @@ impl Machine {
                     if file.flags.get() & 3 == 0 {
                         err!(9)
                     }
-                    let bytes = self.read(b, c as usize)?;
+                    if c > i32::MAX as u32 { err!(22); }
+                    let Ok(bytes) = self.read(b, c.min(256 << 20) as usize) else { err!(14); };
                     self.pack.write_node(node, offset as usize, &bytes)?;
-                    c
+                    bytes.len() as u32
                 }
             }
             199 => {
@@ -1912,7 +1992,7 @@ impl Machine {
                 0
             }
             294 => {
-                let file = self.pack.file(CACHE)?;
+                let file = self.pack.file(self.pack.device.dyld_cache())?;
                 ensure!(file.starts_with(b"dyld_v1"), "invalid shared cache");
                 let start = word(&file, 16)? as usize;
                 let count = word(&file, 20)? as usize;
@@ -2031,6 +2111,10 @@ impl Machine {
                     );
                 }
                 let size = (b as u64).next_multiple_of(4096);
+                let trace_usblib = d & 0x1000 == 0
+                    && self.program.ends_with("/CommCenter")
+                    && std::env::var_os("ALUMINA_TRACE_BB_PC").is_some()
+                    && self.files.open.get(&e).is_some_and(|file| file.name.ends_with("/IOUSBLib"));
                 let mut shared = None;
                 let mut maximum = 7;
                 let bytes = if d & 0x1000 == 0 {
@@ -2088,6 +2172,16 @@ impl Machine {
                 }
                 let mapping_offset = if d & 0x1000 == 0 { u64::from(f) | (u64::from(g) << 32) } else { 0 };
                 self.regions.record(addr.into(), size, mapping_offset, maximum, if shared.is_some() {0} else {1}, shared.is_some());
+                if d & 0x1000 == 0 && self.program.ends_with("/Setup") && std::env::var_os("ARMV7_TRACE_DEVICES").is_some()
+                    && let Some(file) = self.files.open.get(&e)
+                {
+                    let length = file.node.as_ref().map(|node| node.borrow().meta[4].clone());
+                    eprintln!("file-map pid={} addr={addr:#x} requested={b} offset={mapping_offset} file_size={length:?} name={}", self.process.pid, file.name);
+                }
+                if trace_usblib {
+                    if mapping_offset == 0 { crate::modem_usb::set_usblib_base(addr as u32); }
+                    eprintln!("bb-usblib mmap addr={addr:#x} size={size:#x} offset={mapping_offset:#x}");
+                }
                 if let Some(bytes) = bytes {
                     copy_in(&mut self.vm.cpu, addr, &bytes, perm::NONE)?;
                 }
@@ -2189,10 +2283,11 @@ impl Machine {
                     .and_then(|f| f.shm.as_ref())
                 {
                     (0o100000, shm.mode as u16, shm.len.get() as u64, [0; 4])
-                } else if matches!(
+                } else if (matches!(
                     path.as_str(),
                     "/dev/console" | "/dev/null" | "/dev/random" | "/dev/urandom" | "/dev/tlinput"
-                ) && node.is_none()
+                ) || self.pack.device.modem_node(&path, crate::modem_usb::enabled()).is_some())
+                    && node.is_none()
                 {
                     (0o020000, 0o666, 0, [0; 4])
                 } else if let Some(n) = &node {
@@ -2307,6 +2402,12 @@ impl Machine {
             }
             54 => {
                 let Some(file) = self.files.open.get(&a).cloned() else {
+                    if self.pack.device.is_ice3_baseband()
+                        && self.program.ends_with("/CommCenterClassic")
+                        && std::env::var_os("ARMV7_TRACE_DEVICES").is_some()
+                    {
+                        eprintln!("ice3-ioctl-ebadf fd={a} req={b:#010x}");
+                    }
                     err!(9)
                 };
                 if self.program == "/usr/sbin/wifid" && std::env::var_os("ARMV7_TRACE_RADIO").is_some() {
@@ -2330,13 +2431,102 @@ impl Machine {
                     self.bsd_return(0, false);
                     return Ok(());
                 }
-                if b == 0x8004667e && (file.socket_family != 0 || file.endpoint.get().is_some()) {
+                if b == 0x8004667e
+                    && (file.socket_family != 0
+                        || file.endpoint.get().is_some()
+                        || self.pack.device.modem_node(&file.name, crate::modem_usb::enabled()).is_some())
+                {
                     let flags = file.flags.get() & !4;
                     file.flags.set(flags | if self.u32(c)? != 0 { 4 } else { 0 });
                     self.bsd_return(0, false);
                     return Ok(());
                 }
+                let modem = self.pack.device.modem_node(&file.name, crate::modem_usb::enabled());
+                if file.modem_uart.is_some() {
+                    let size = ((b >> 16) & 0x1fff) as usize;
+                    // IOC_IN requests bring their argument along.
+                    let mut argument = if b & 0x8000_0000 != 0 {
+                        match self.read(c, size) { Ok(bytes) => bytes, Err(_) => err!(14) }
+                    } else { vec![0; size] };
+                    let result = self.world.modem_uart.borrow_mut().ioctl(b, &mut argument);
+                    match result {
+                        Ok(written) => if written > 0 && self.put(c, &argument[..written]).is_err() { err!(14) },
+                        Err(errno) => err!(errno),
+                    }
+                    self.bsd_return(0, false);
+                    return Ok(());
+                }
+                if modem == Some(crate::pack::ModemNode::Ice3) {
+                    let dir = b >> 28;
+                    let sz = ((b >> 16) & 0x1fff) as usize;
+                    let mut buf = if matches!(dir, 8 | 0xc) && sz > 0 {
+                        match self.read(c, sz) {
+                            Ok(v) => v,
+                            Err(_) => err!(14),
+                        }
+                    } else {
+                        vec![0u8; sz]
+                    };
+                    if let Some(res) = crate::modem_ice3::handle_ioctl(&file.name, b, &mut buf) {
+                        match res {
+                            Ok(wb) => {
+                                if wb > 0 && self.put(c, &buf[..wb]).is_err() {
+                                    err!(14)
+                                }
+                                self.bsd_return(0, false);
+                                return Ok(());
+                            }
+                            Err(e) => err!(e),
+                        }
+                    }
+                }
+                if modem == Some(crate::pack::ModemNode::Phoenix) {
+                    let dir = b >> 28;
+                    let sz = ((b >> 16) & 0x1fff) as usize;
+                    let mut buf = if matches!(dir, 8 | 0xc) && sz > 0 {
+                        match self.read(c, sz) {
+                            Ok(v) => v,
+                            Err(_) => err!(14),
+                        }
+                    } else {
+                        vec![0u8; sz]
+                    };
+                    if let Some(res) = crate::modem_phoenix::handle_ioctl(&file.name, b, &mut buf) {
+                        match res {
+                            Ok(wb) => {
+                                if wb > 0 && self.put(c, &buf[..wb]).is_err() {
+                                    err!(14)
+                                }
+                                self.bsd_return(0, false);
+                                return Ok(());
+                            }
+                            Err(e) => err!(e),
+                        }
+                    }
+                }
                 if file.socket_family==32 {
+                    if file.socket_type == 2 {
+                        match b {
+                            // CTLIOCGINFO: struct ctl_info { u32 ctl_id; char ctl_name[96]; }.
+                            0xc0644e03 => {
+                                let raw = match self.read(c + 4, 96) {
+                                    Ok(v) => v,
+                                    Err(_) => err!(14),
+                                };
+                                let name = raw.split(|&byte| byte == 0).next().unwrap_or_default();
+                                if name == b"com.apple.network.statistics" {
+                                    if self.put(c, &1u32.to_le_bytes()).is_err() {
+                                        err!(14)
+                                    }
+                                } else {
+                                    err!(2)
+                                }
+                            }
+                            _ => err!(25),
+                        }
+                        self.bsd_return(0, false);
+                        return Ok(());
+                    }
                     const FILTER:(u32,u32)=(32,1);
                     match b {
                         0x800c6502 => {file.options.borrow_mut().insert(FILTER,self.read(c,12)?);},
@@ -2347,6 +2537,12 @@ impl Machine {
                     self.bsd_return(0,false);return Ok(());
                 }
                 if !matches!(file.socket_family, 2 | 30) {
+                    if self.pack.device.is_ice3_baseband()
+                        && self.program.ends_with("/CommCenterClassic")
+                        && std::env::var_os("ARMV7_TRACE_DEVICES").is_some()
+                    {
+                        eprintln!("ice3-ioctl-enotty fd={a} path={:?} req={b:#010x}", file.name);
+                    }
                     err!(25)
                 }
                 #[cfg(target_os = "macos")]
@@ -2545,6 +2741,25 @@ fn file_mappings_share_writes_through_rename_and_respect_the_end_of_file() -> Re
 
 #[cfg(test)]
 #[test]
+fn writes_from_unmapped_buffers_return_guest_errors() -> Result<()> {
+    let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+    let mut m = Machine::empty(crate::pack::Pack::empty(), &resources, "/probe", false)?;
+    let node = m.pack.create("/out", "f", 0o600).unwrap();
+    let fd = m.files.insert(Rc::new(OpenFile { node:Some(node.clone()), ..OpenFile::new("/out",2) }),0).unwrap();
+    let base = m.allocate(4096, 3)?;
+    m.put(base, b"good")?;
+    for (id, buffer, length, expected) in [(4, 0x10, 4, 14), (4, base, 0x2000_0000, 14), (4, base, u32::MAX, 22),
+        (154, 0x10, 4, 14), (154, base, u32::MAX, 22), (4, base, 4, 4)] {
+        for (i,v) in [fd,buffer,length,0,0].into_iter().enumerate() { set(&mut m.vm.cpu,i,v); }
+        m.syscall(id)?;
+        assert_eq!(reg(&m.vm.cpu,0),expected,"syscall {id} buffer {buffer:#x} length {length:#x}");
+    }
+    assert_eq!(m.pack.read_node(&node,0,10)?,b"good");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
 fn statfs_bad_pointers_return_guest_errors_and_the_next_call_succeeds() -> Result<()> {
     let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
     let mut m = Machine::empty(crate::pack::Pack::empty(), &resources, "/probe", false)?;
@@ -2720,5 +2935,123 @@ fn stat_devices_symlinks_sockets_getpath_and_trailing_slash_rmdir() -> Result<()
     assert_eq!(m.pack.unlink("/var/root//Library/Lockdown/tmp/", false), Err(1));
     assert_eq!(m.pack.unlink("/var/root//Library/Lockdown/tmp/", true), Ok(()));
     assert!(m.pack.stat("/private/var/root/Library/Lockdown/tmp").is_none());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn sys_control_socket_supports_network_statistics_without_event_delivery() -> Result<()> {
+    let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+    let mut m = Machine::empty(crate::pack::Pack::empty(), &resources, "/probe", false)?;
+    let buf = m.allocate(4096, 3)?;
+
+    // 1. socket(PF_SYSTEM=32, SOCK_DGRAM=2, SYSPROTO_CONTROL=2) succeeds and is NOT registered in event_sockets.
+    for (i, v) in [32u32, 2, 2].into_iter().enumerate() { set(&mut m.vm.cpu, i, v); }
+    m.syscall(97)?;
+    let fd = reg(&m.vm.cpu, 0);
+    assert!(fd >= 3);
+    assert!(m.world.event_sockets.borrow().is_empty(), "SYSPROTO_CONTROL must not join event_sockets");
+
+    // 2. CTLIOCGINFO resolves "com.apple.network.statistics" -> ctl_id = 1 and rejects unknown names with ENOENT.
+    let mut ctl_info = [0u8; 100];
+    let nstat = b"com.apple.network.statistics";
+    ctl_info[4..4 + nstat.len()].copy_from_slice(nstat);
+    m.put(buf, &ctl_info)?;
+    for (i, v) in [fd, 0xc0644e03, buf].into_iter().enumerate() { set(&mut m.vm.cpu, i, v); }
+    m.syscall(54)?;
+    assert_eq!(reg(&m.vm.cpu, 0), 0);
+    let ctl_id = m.u32(buf)?;
+    assert_eq!(ctl_id, 1);
+
+    let mut unknown = [0u8; 100];
+    let bad = b"com.apple.unknown.ctl";
+    unknown[4..4 + bad.len()].copy_from_slice(bad);
+    m.put(buf + 128, &unknown)?;
+    for (i, v) in [fd, 0xc0644e03, buf + 128].into_iter().enumerate() { set(&mut m.vm.cpu, i, v); }
+    m.syscall(54)?;
+    assert_eq!(reg(&m.vm.cpu, 0), 2); // ENOENT
+
+    // 3. connect(sockaddr_ctl): bad sc_id -> ENOENT, valid sc_id -> 0, second connect -> EISCONN.
+    let mut sc = [0u8; 32];
+    sc[0] = 32; // sc_len
+    sc[1] = 32; // AF_SYSTEM
+    sc[2..4].copy_from_slice(&2u16.to_le_bytes()); // AF_SYS_CONTROL
+    sc[4..8].copy_from_slice(&99u32.to_le_bytes());
+    m.put(buf + 256, &sc)?;
+    assert_eq!(m.socket_call(98, [fd, buf + 256, 32, 0, 0, 0])?, Some((2, true)));
+
+    sc[4..8].copy_from_slice(&ctl_id.to_le_bytes());
+    m.put(buf + 256, &sc)?;
+    assert_eq!(m.socket_call(98, [fd, buf + 256, 32, 0, 0, 0])?, Some((0, false)));
+    assert_eq!(m.socket_call(98, [fd, buf + 256, 32, 0, 0, 0])?, Some((56, true))); // EISCONN
+
+    // 4. send consumes NStat request bytes and returns length; non-blocking recv returns EAGAIN (35) and not EOF.
+    let mut req = [0u8; 20];
+    req[8..12].copy_from_slice(&0x3eau32.to_le_bytes()); // NSTAT_MSG_TYPE_ADD_ALL_SRCS
+    req[16..20].copy_from_slice(&1u32.to_le_bytes()); // NSTAT_PROVIDER_ROUTE
+    m.put(buf + 320, &req)?;
+    assert_eq!(m.socket_call(133, [fd, buf + 320, 20, 0, 0, 0])?, Some((20, false)));
+
+    let sock = m.files.open.get(&fd).unwrap().clone();
+    sock.flags.set(sock.flags.get() | 4); // O_NONBLOCK
+    assert!(!sock.endpoint.get().unwrap().closed(), "connected control socket must stay open");
+    assert_eq!(m.socket_call(29, [fd, buf + 512, 64, 0, 0, 0])?, Some((35, true))); // EAGAIN
+
+    // 5. Contrast with SYSPROTO_EVENT (32, 3, 1): only event socket joins event_sockets; control socket stays isolated.
+    for (i, v) in [32u32, 3, 1].into_iter().enumerate() { set(&mut m.vm.cpu, i, v); }
+    m.syscall(97)?;
+    let ev_fd = reg(&m.vm.cpu, 0);
+    assert_eq!(m.world.event_sockets.borrow().len(), 1);
+    let ev_sock = m.files.open.get(&ev_fd).unwrap();
+    assert!(ev_sock.event_kernel.is_some());
+    assert!(sock.event_kernel.is_none());
+    Ok(())
+}
+
+/// open(2), stat64(2) and access(2) each look a modem node up on their own.
+#[cfg(test)]
+#[test]
+fn the_iphone5_uart_opens_and_stats_only_while_its_modem_is_enabled() -> Result<()> {
+    use crate::machine::{reg, set};
+    use crate::pack::Device;
+    let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+    let buf = 0x2000;
+    for (device, enabled) in [(Device::IPhone5_1, false), (Device::IPhone5_2, false), (Device::IPhone4_1, true), (Device::IPhone5_1, true)] {
+        let _switch = crate::modem_usb::test_switch(enabled);
+        let mut pack = crate::pack::Pack::empty();
+        pack.device = device;
+        pack.build = "10B329";
+        let mut m = Machine::empty(pack, &resources, "/probe", false)?;
+        crate::macho::map(&mut m.vm.cpu, buf.into(), 4096, 3)?;
+        m.put(buf, b"/dev/cu.debug\0")?;
+        let mut call = |m: &mut Machine, id: i32, arguments: [u32; 3]| -> Result<(u32, bool)> {
+            for (i, value) in arguments.into_iter().enumerate() { set(&mut m.vm.cpu, i, value); }
+            m.syscall(id)?;
+            Ok((reg(&m.vm.cpu, 0), m.vm.cpu.read_var::<u8>(m.vm.cpu.arch.sleigh.get_varnode("CY").unwrap()) != 0))
+        };
+        let present = enabled && device == Device::IPhone5_1;
+        for id in [338, 340] {
+            let (value, failed) = call(&mut m, id, [buf, buf + 256, 0])?;
+            assert_eq!((value, failed), if present { (0, false) } else { (2, true) }, "{device:?} {enabled} stat {id}");
+        }
+        assert_eq!(call(&mut m, 33, [buf, 0, 0])?.1, !present, "{device:?} {enabled} access");
+        let (fd, failed) = call(&mut m, 5, [buf, 0x802, 0])?;
+        assert_eq!(failed, !present, "{device:?} {enabled} open");
+        if !present { assert_eq!(fd, 2); continue; }
+        assert_eq!(call(&mut m, 339, [fd, buf + 256, 0])?, (0, false));
+        let stat = m.read(buf + 256, 108)?;
+        assert_eq!(u16::from_le_bytes([stat[4], stat[5]]) & 0o170000, 0o020000);
+        // The transport libH5 builds: termios out and in, then a ping.
+        assert_eq!(call(&mut m, 54, [fd, 0x402c_7413, buf + 512])?, (0, false));
+        assert_eq!(call(&mut m, 54, [fd, 0x802c_7414, buf + 512])?, (0, false));
+        let ping = [0x7e, 0x7b, 0x2c, 0x3d, 0x7e];
+        m.put(buf + 64, &ping)?;
+        assert_eq!(call(&mut m, 4, [fd, buf + 64, 5])?, (5, false));
+        assert_eq!(m.files.open[&fd].endpoint.get().unwrap().available(), 0, "the modem is not booted yet");
+        m.world.modem_sah_complete.set(true);
+        assert_eq!(call(&mut m, 4, [fd, buf + 64, 5])?, (5, false));
+        assert_eq!(call(&mut m, 3, [fd, buf + 128, 64])?, (5, false));
+        assert_eq!(m.read(buf + 128, 5)?, ping);
+    }
     Ok(())
 }

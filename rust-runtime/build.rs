@@ -14,7 +14,10 @@ fn digest_tree(path: &Path, digest: &mut Sha256, only_rust: bool) {
         for child in children {
             digest_tree(&child, digest, only_rust);
         }
-    } else if !only_rust || path.extension().is_some_and(|ext| ext == "rs") {
+    } else if !only_rust
+        || (path.extension().is_some_and(|ext| ext == "rs")
+            && path.file_name().is_some_and(|name| name != "tests.rs"))
+    {
         println!("cargo:rerun-if-changed={}", path.display());
         let bytes = fs::read(path).unwrap();
         digest.update((bytes.len() as u64).to_le_bytes());
@@ -43,11 +46,12 @@ fn main() {
         for framework in ["AppKit", "Foundation", "CoreWLAN", "CoreLocation"] {println!("cargo:rustc-link-lib=framework={framework}");}
     }
     let mut sha = Sha256::new();
+    // NOTE: build.rs itself is deliberately not hashed; the enumerated inputs
+    // below plus the JIT entry ABI tag define the compiler build identity.
     for path in [
         "Cargo.lock",
-        "build.rs",
         "src/neon.rs",
-        "src/machine.rs",
+        "src/cpu_config.rs",
         "resources/ARM",
     ] {
         digest_tree(Path::new(path), &mut sha, false);
@@ -63,14 +67,24 @@ fn main() {
         empty
     };
     println!("cargo:rustc-env=ARMV7_BUILT_ARCHIVE={}", archive_input.display());
+    // Only inputs that determine guest code generation belong in this hash:
+    // the Cranelift translator, its host runtime helpers, the SLEIGH lifter
+    // and builder, and guest memory layout. Cache management, persistence
+    // formats, fallback pooling, and statistics (shared_lifts, archive
+    // export, NativeImage I/O, VM plumbing) are deliberately excluded so
+    // fixing them cannot invalidate every saved cache; NativeImage::identity
+    // additionally binds Cpu/TLB layout offsets and translator flags.
+    // Bump the ABI tag when the JIT entry/block encoding changes.
     for path in [
-        "vendor/icicle-jit/src",
-        "vendor/icicle-vm/src",
+        "vendor/icicle-jit/src/translate",
+        "vendor/icicle-jit/src/runtime.rs",
+        "vendor/icicle-vm/src/builder.rs",
         "vendor/icicle-mem/src",
         "vendor/sleigh-runtime/src",
     ] {
         digest_tree(Path::new(path), &mut sha, true);
     }
+    sha.update(b"icicle-jit-entry-abi-v1");
     let mut frontend = Sha256::new();
     for path in [
         "Cargo.lock",

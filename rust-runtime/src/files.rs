@@ -125,6 +125,11 @@ pub struct OpenFile {
     pub endpoint: OnceCell<Endpoint>,
     pub event_kernel: Option<Endpoint>,
     pub route_kernel: Option<Endpoint>,
+    pub control_kernel: OnceCell<Endpoint>,
+    pub ice3_channel: Option<crate::modem_ice3::Ice3Channel>,
+    pub phoenix_channel: Option<crate::modem_phoenix::PhoenixChannel>,
+    /// The modem's end of an open `/dev/cu.debug`.
+    pub modem_uart: Option<Rc<Endpoint>>,
 }
 impl OpenFile {
     pub fn guarded(&self, flag: u32) -> bool { self.guard.is_some_and(|(_, flags)| flags & flag != 0) }
@@ -150,6 +155,10 @@ impl OpenFile {
             endpoint: Default::default(),
             event_kernel: None,
             route_kernel: None,
+            control_kernel: Default::default(),
+            ice3_channel: None,
+            phoenix_channel: None,
+            modem_uart: None,
         }
     }
 }

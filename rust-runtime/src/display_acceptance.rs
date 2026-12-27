@@ -5,8 +5,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The reference frames and the scripted scenes were recorded on this panel.
+const RECORDED: display::ScreenSize = display::ScreenSize::RETINA_3_5;
+
 fn bookmark_coverage(pixels:&[u8], reference:&[u8]) -> Result<f64> {
-    ensure!(pixels.len()==640*960*4 && reference.len()==pixels.len(), "expected Safari reference at 640 × 960");
+    ensure!(pixels.len()==RECORDED.frame_bytes() && reference.len()==pixels.len(), "expected Safari reference at 640 × 960");
     let points = (145..735).step_by(2).flat_map(|y| (105..515).step_by(2).map(move |x| 4*(y*640+x)));
     let mut total=0; let mut matches=0;
     for i in points.filter(|&i|reference[i..i+3].iter().all(|&c|c<80)) {
@@ -106,7 +109,7 @@ fn drag_between(input:&input::Input, (x,y):(f32,f32), (end_x,end_y):(f32,f32), s
 }
 
 fn wait_for_launcher_view(screen:&display::Monitor, reference:&[u8], rows:std::ops::Range<usize>) -> Result<Arc<[u8]>> {
-    ensure!(reference.len()==640*960*4,"invalid launcher reference");
+    ensure!(reference.len()==RECORDED.frame_bytes(),"invalid launcher reference");
     let started=Instant::now();let mut settled=None;
     let samples:Vec<_>=rows.step_by(6).flat_map(|y|(16..624).step_by(6).map(move |x|(y*640+x)*4)).collect();
     loop {
@@ -135,7 +138,7 @@ pub(crate) fn measure_window_motion(screen: display::Monitor, input: input::Inpu
                 if frame.sequence!=last_seq && let Some(pixels)=frame.pixels {
                     last_seq=frame.sequence;
                     let mut thumb=Vec::with_capacity(120*80*3);
-                    for y in (0..960).step_by(8) {for x in (0..640).step_by(8) {
+                    for y in (0..RECORDED.height).step_by(8) {for x in (0..640).step_by(8) {
                         let offset=(y*640+x)*4;thumb.extend_from_slice(&pixels[offset..offset+3]);
                     }}
                     if thumb!=last {
@@ -256,8 +259,16 @@ fn interact(screen: &display::Monitor, input: &input::Input, task: &std::thread:
 
 pub fn check(paths: Paths, refs: PathBuf, evidence: PathBuf) -> Result<()> {
     fs::create_dir_all(&evidence)?;
-    let lock = fs::read(refs.join("qa6-lockscreen.rgba"))?;
-    let home = fs::read(refs.join("qa6-first-home.rgba"))?;
+    let setup_session = std::env::var("ARMV7_QA_SCENE").as_deref() == Ok("setup");
+    // An interactive session is driven from outside and compares nothing, so it runs on any panel.
+    let (lock, home) = if cfg!(target_os="macos") && setup_session { Default::default() } else {
+        #[cfg(target_os="macos")]
+        ensure!(paths.release.device.screen_size() == RECORDED,
+            "the recorded scenes cover {} × {} only; use ARMV7_QA_SCENE=setup for {}", RECORDED.width, RECORDED.height, paths.release.device.display_name());
+        let (lock, home) = (fs::read(refs.join("qa6-lockscreen.rgba"))?, fs::read(refs.join("qa6-first-home.rgba"))?);
+        ensure!(lock.len() == RECORDED.frame_bytes() && home.len() == lock.len(), "expected two {} × {} RGBA reference frames", RECORDED.width, RECORDED.height);
+        (lock, home)
+    };
     let samples: Vec<_> = (100..925)
         .step_by(23)
         .flat_map(|y| (17..630).step_by(21).map(move |x| 4 * (640 * y + x)))
@@ -274,16 +285,11 @@ pub fn check(paths: Paths, refs: PathBuf, evidence: PathBuf) -> Result<()> {
             .count() as f64
             / samples.len() as f64
     };
-    ensure!(
-        lock.len() == 640 * 960 * 4 && home.len() == lock.len(),
-        "expected two 640 × 960 RGBA reference frames"
-    );
     let screen = display::Monitor::default();
     let input = input::Input::default();
     let stop = Arc::new(AtomicBool::new(false));
     let start = Instant::now();
     let (monitor, control, keys) = (screen.clone(), stop.clone(), input.clone());
-    let setup_session = std::env::var("ARMV7_QA_SCENE").as_deref() == Ok("setup");
     let task = std::thread::spawn(move || {
         run(
             &paths,

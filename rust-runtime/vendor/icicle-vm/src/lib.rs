@@ -1,5 +1,34 @@
 mod builder;
 mod shared_lifts;
+pub mod boot_profile {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    pub static LIFT_NS: AtomicU64 = AtomicU64::new(0);
+    pub static RESTORE_NS: AtomicU64 = AtomicU64::new(0);
+    pub static JIT_COMPILE_NS: AtomicU64 = AtomicU64::new(0);
+    pub static JIT_LINK_NS: AtomicU64 = AtomicU64::new(0);
+    /// Host time spent translating (lift + synchronous JIT compile), always
+    /// counted: a real-time guest clock excludes it, since real hardware has
+    /// no such pause.
+    pub static STALL_NS: AtomicU64 = AtomicU64::new(0);
+
+    #[inline]
+    pub fn enabled() -> bool {
+        *ENABLED.get_or_init(|| std::env::var_os("ALUMINA_BOOT_PROFILE").is_some())
+    }
+
+    pub fn snapshot() -> (u64, u64, u64, u64) {
+        (
+            LIFT_NS.load(Ordering::Relaxed),
+            RESTORE_NS.load(Ordering::Relaxed),
+            JIT_COMPILE_NS.load(Ordering::Relaxed),
+            JIT_LINK_NS.load(Ordering::Relaxed),
+        )
+    }
+}
+
 pub use shared_lifts::{CompiledCacheEntry,LiftArchive,PreparedLift,SharedLifts};
 pub mod debug;
 pub mod elf_dump;
@@ -56,6 +85,8 @@ pub struct Vm {
     /// Ranges of text that other VMs map at the same addresses, and the cache they share. Use
     /// [Vm::share_text] to add a range.
     pub shared_text: Option<(Vec<std::ops::Range<u64>>, SharedLifts)>,
+    /// See [Self::disable_shared_lifts].
+    shared_lifts_disabled: bool,
     /// The cached group behind each block group (keyed by first block id) that was restored
     /// from, or saved to, the shared cache. Lets the JIT reuse native code across VMs.
     shared_groups: std::collections::HashMap<usize, Rc<shared_lifts::CachedGroup>>,
@@ -106,6 +137,7 @@ impl Vm {
             jit_warmup: 0,
             block_visits: Vec::new(),
             shared_text: None,
+            shared_lifts_disabled: false,
             shared_groups: Default::default(),
             shared_lift_reuses: 0,
             shared_jit_reuses: 0,
@@ -120,6 +152,12 @@ impl Vm {
     /// Marks `range` as text that other VMs using `lifts` map at the same addresses, so lifted
     /// blocks and native code for it can be reused between them. Reuse is always validated
     /// against the bytes currently in guest memory, so this is a performance hint only.
+    /// Lifts this VM's text privately: shared lifts restore blocks with native
+    /// code that the JIT enters through its fast lookup, past the breakpoint
+    /// check of the compile path, so traced programs must not use them.
+    pub fn disable_shared_lifts(&mut self) {
+        self.shared_lifts_disabled = true;
+    }
     pub fn share_text(&mut self, range: std::ops::Range<u64>, lifts: &SharedLifts) {
         match &mut self.shared_text {
             Some((ranges, _)) => {
@@ -701,23 +739,35 @@ impl Vm {
         let shared = self
             .shared_text
             .as_ref()
+            .filter(|_| !self.shared_lifts_disabled)
             .and_then(|(ranges, cache)| {
                 ranges.iter().find(|range| range.contains(&addr)).map(|range| (range.end, cache))
             })
             .zip(context);
+        let prof = boot_profile::enabled();
+        let t_restore = prof.then(std::time::Instant::now);
         let restored = shared
             .and_then(|((_, cache), ctx)| cache.restore(&mut self.cpu, &mut self.code, addr, ctx));
+        if let Some(t) = t_restore {
+            boot_profile::RESTORE_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         let (group, shared_group) = match restored {
             Some((group, cached)) => {
                 self.shared_lift_reuses += 1;
                 (group, Some(cached))
             }
             None => {
+                let t_lift = Some(std::time::Instant::now());
                 let mut ctx = lifter::Context::new(&mut *self.cpu, &mut self.code, key);
                 let group = self.lifter.lift_block(&mut ctx)?;
                 let saved = shared.and_then(|((region_end, cache), context)| {
                     cache.save(&mut self.cpu, &self.code, key, context, group, region_end)
                 });
+                if let Some(t) = t_lift {
+                    let ns = t.elapsed().as_nanos() as u64;
+                    boot_profile::STALL_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+                    if prof { boot_profile::LIFT_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed); }
+                }
                 (group, saved)
             }
         };
@@ -871,7 +921,9 @@ impl Vm {
             let hits=&mut self.block_visits[id];
             if *hits < self.jit_warmup {
                 *hits += 1;
-                if *hits == 6 {
+                // Enqueue early so hot blocks spend less time in the interpreter;
+                // retry periodically in case the bounded pool queue was full.
+                if *hits == 3 || *hits % 16 == 0 {
                     self.enqueue_shared_async(key, group);
                 }
                 return stub(icicle_jit::runtime::switch_to_interpreter);
@@ -881,11 +933,29 @@ impl Vm {
         self.compiled_blocks += 1;
         tracing::trace!("compile_block: key={key:x?} ({} new)", self.compiled_blocks);
 
+        let prof = boot_profile::enabled();
         // Compile shared text once for every VM that maps it.
         if let Some((_, lifts)) = &self.shared_text {
             lifts.collect_async_compiled();
         }
+        let prev_sync = self.shared_text.as_ref().map_or(0, |(_, l)| l.stats().3);
+        let t_jit = Some(std::time::Instant::now());
         if let Some(found) = self.shared_native(key, group, true) {
+            if let Some(t) = t_jit {
+                let now_sync = self.shared_text.as_ref().map_or(0, |(_, l)| l.stats().3);
+                if now_sync > prev_sync {
+                    boot_profile::STALL_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            if let Some(t) = t_jit.filter(|_| prof) {
+                let elapsed = t.elapsed().as_nanos() as u64;
+                let now_sync = self.shared_text.as_ref().map_or(0, |(_, l)| l.stats().3);
+                if now_sync > prev_sync {
+                    boot_profile::JIT_COMPILE_NS.fetch_add(elapsed, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    boot_profile::JIT_LINK_NS.fetch_add(elapsed, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             return found;
         }
 
@@ -894,6 +964,12 @@ impl Vm {
         if let Err(e) = self.jit.compile(&target) {
             tracing::error!("JIT compilation failed: {:?}", e);
             return stub(icicle_jit::runtime::jit_compilation_error);
+        }
+        if let Some(t) = t_jit {
+            boot_profile::STALL_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(t) = t_jit.filter(|_| prof) {
+            boot_profile::JIT_COMPILE_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
 
         let fn_ptr = self.jit.entry_points[&key];
@@ -917,7 +993,7 @@ impl Vm {
         let base = u32::try_from(first).ok()?;
         let cached = self.shared_groups.get(&first)?;
         let blocks = self.code.blocks.get(group.range())?;
-        let func = cached.native(&self.cpu, blocks, first, compile)?;
+        let func = cached.native(&self.cpu, blocks, first, compile, self.injectors.is_empty())?;
         if !compile {
             self.shared_jit_reuses += 1;
         }

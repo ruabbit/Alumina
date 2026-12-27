@@ -141,6 +141,141 @@ pub unsafe extern "C" fn native_strlen(cpu_ptr: *mut Cpu, addr: u64, block_base:
     return_to_lr(cpu, lr, cost)
 }
 
+pub unsafe extern "C" fn native_strnlen(cpu_ptr: *mut Cpu, addr: u64, block_base: u64) -> u64 {
+    let cpu = unsafe { &mut *cpu_ptr };
+    if !has_fuel(cpu, addr, block_base) {
+        return addr;
+    }
+    let r = regs(cpu);
+    let s: u32 = cpu.read_var(r.r0);
+    let maxlen: u32 = cpu.read_var(r.r1);
+    let lr: u32 = cpu.read_var(r.lr);
+    let Some(len) = cpu.mem.fast_strnlen(u64::from(s), maxlen as usize) else {
+        return fallback(cpu, addr, block_base);
+    };
+    cpu.write_var(r.r0, len as u32);
+    let cost = (len as u64 / 8).clamp(1, 4096);
+    return_to_lr(cpu, lr, cost)
+}
+
+pub unsafe extern "C" fn native_strcmp(cpu_ptr: *mut Cpu, addr: u64, block_base: u64) -> u64 {
+    let cpu = unsafe { &mut *cpu_ptr };
+    if !has_fuel(cpu, addr, block_base) {
+        return addr;
+    }
+    let r = regs(cpu);
+    let a: u32 = cpu.read_var(r.r0);
+    let b: u32 = cpu.read_var(r.r1);
+    let lr: u32 = cpu.read_var(r.lr);
+    let Some(diff) = cpu.mem.fast_strcmp(u64::from(a), u64::from(b)) else {
+        return fallback(cpu, addr, block_base);
+    };
+    cpu.write_var(r.r0, diff as u32);
+    return_to_lr(cpu, lr, 4)
+}
+
+pub unsafe extern "C" fn native_strncmp(cpu_ptr: *mut Cpu, addr: u64, block_base: u64) -> u64 {
+    let cpu = unsafe { &mut *cpu_ptr };
+    if !has_fuel(cpu, addr, block_base) {
+        return addr;
+    }
+    let r = regs(cpu);
+    let a: u32 = cpu.read_var(r.r0);
+    let b: u32 = cpu.read_var(r.r1);
+    let len: u32 = cpu.read_var(r.r2);
+    let lr: u32 = cpu.read_var(r.lr);
+    let Some(diff) = cpu.mem.fast_strncmp(u64::from(a), u64::from(b), len as usize) else {
+        return fallback(cpu, addr, block_base);
+    };
+    cpu.write_var(r.r0, diff as u32);
+    let cost = (u64::from(len) / 16).clamp(1, 4096);
+    return_to_lr(cpu, lr, cost)
+}
+
+pub unsafe extern "C" fn native_strchr(cpu_ptr: *mut Cpu, addr: u64, block_base: u64) -> u64 {
+    let cpu = unsafe { &mut *cpu_ptr };
+    if !has_fuel(cpu, addr, block_base) {
+        return addr;
+    }
+    let r = regs(cpu);
+    let s: u32 = cpu.read_var(r.r0);
+    let c: u32 = cpu.read_var(r.r1);
+    let lr: u32 = cpu.read_var(r.lr);
+    let Some(found) = cpu.mem.fast_strchr(u64::from(s), (c & 0xff) as u8) else {
+        return fallback(cpu, addr, block_base);
+    };
+    cpu.write_var(r.r0, found as u32);
+    return_to_lr(cpu, lr, 4)
+}
+
+pub unsafe extern "C" fn native_memchr(cpu_ptr: *mut Cpu, addr: u64, block_base: u64) -> u64 {
+    let cpu = unsafe { &mut *cpu_ptr };
+    if !has_fuel(cpu, addr, block_base) {
+        return addr;
+    }
+    let r = regs(cpu);
+    let s: u32 = cpu.read_var(r.r0);
+    let c: u32 = cpu.read_var(r.r1);
+    let len: u32 = cpu.read_var(r.r2);
+    let lr: u32 = cpu.read_var(r.lr);
+    let Some(found) = cpu.mem.fast_memchr(u64::from(s), (c & 0xff) as u8, len as usize) else {
+        return fallback(cpu, addr, block_base);
+    };
+    cpu.write_var(r.r0, found as u32);
+    let cost = (u64::from(len) / 16).clamp(1, 4096);
+    return_to_lr(cpu, lr, cost)
+}
+
+pub unsafe extern "C" fn native_strcpy(cpu_ptr: *mut Cpu, addr: u64, block_base: u64) -> u64 {
+    let cpu = unsafe { &mut *cpu_ptr };
+    if !has_fuel(cpu, addr, block_base) {
+        return addr;
+    }
+    let r = regs(cpu);
+    let dst: u32 = cpu.read_var(r.r0);
+    let src: u32 = cpu.read_var(r.r1);
+    let lr: u32 = cpu.read_var(r.lr);
+    let Some(len) = cpu.mem.fast_strlen(u64::from(src)) else {
+        return fallback(cpu, addr, block_base);
+    };
+    if !cpu.mem.fast_memmove(u64::from(dst), u64::from(src), len + 1) {
+        return fallback(cpu, addr, block_base);
+    }
+    let cost = ((len as u64 + 1) / 8).clamp(1, 4096);
+    return_to_lr(cpu, lr, cost)
+}
+
+pub unsafe extern "C" fn native_strncpy(cpu_ptr: *mut Cpu, addr: u64, block_base: u64) -> u64 {
+    let cpu = unsafe { &mut *cpu_ptr };
+    if !has_fuel(cpu, addr, block_base) {
+        return addr;
+    }
+    let r = regs(cpu);
+    let dst: u32 = cpu.read_var(r.r0);
+    let src: u32 = cpu.read_var(r.r1);
+    let len: u32 = cpu.read_var(r.r2);
+    let lr: u32 = cpu.read_var(r.lr);
+    let n = len as usize;
+    if n == 0 {
+        return return_to_lr(cpu, lr, 1);
+    }
+    let Some(slen) = cpu.mem.fast_strnlen(u64::from(src), n) else {
+        return fallback(cpu, addr, block_base);
+    };
+    if slen > 0 && !cpu.mem.fast_memmove(u64::from(dst), u64::from(src), slen) {
+        return fallback(cpu, addr, block_base);
+    }
+    if slen < n
+        && !cpu
+            .mem
+            .fast_memset(u64::from(dst).wrapping_add(slen as u64), 0, n - slen)
+    {
+        return fallback(cpu, addr, block_base);
+    }
+    let cost = (u64::from(len) / 8).clamp(1, 4096);
+    return_to_lr(cpu, lr, cost)
+}
+
 pub unsafe extern "C" fn native_adler32(cpu_ptr: *mut Cpu, addr: u64, block_base: u64) -> u64 {
     let cpu = unsafe { &mut *cpu_ptr };
     if !has_fuel(cpu, addr, block_base) {
@@ -282,6 +417,13 @@ fn match_export_symbol(is_libc: bool, sym: &str) -> Option<JitFunction> {
             "_bzero" | "___bzero" => Some(native_bzero),
             "_memcmp" => Some(native_memcmp),
             "_strlen" => Some(native_strlen),
+            "_strnlen" => Some(native_strnlen),
+            "_strcmp" => Some(native_strcmp),
+            "_strncmp" => Some(native_strncmp),
+            "_strchr" | "_index" => Some(native_strchr),
+            "_memchr" => Some(native_memchr),
+            "_strcpy" => Some(native_strcpy),
+            "_strncpy" => Some(native_strncpy),
             _ => None,
         }
     } else {
@@ -299,6 +441,15 @@ fn match_variant_symbol(sym: &str) -> Option<JitFunction> {
         "_memcpy" | "_memmove" => Some(native_memmove),
         "_memset" => Some(native_memset),
         "_bzero" | "___bzero" => Some(native_bzero),
+        "_memcmp" => Some(native_memcmp),
+        "_strlen" => Some(native_strlen),
+        "_strnlen" => Some(native_strnlen),
+        "_strcmp" => Some(native_strcmp),
+        "_strncmp" => Some(native_strncmp),
+        "_strchr" => Some(native_strchr),
+        "_memchr" => Some(native_memchr),
+        "_strcpy" => Some(native_strcpy),
+        "_strncpy" => Some(native_strncpy),
         _ => None,
     }
 }
@@ -324,6 +475,14 @@ fn walk_export_trie(
         "___bzero",
         "_memcmp",
         "_strlen",
+        "_strnlen",
+        "_strcmp",
+        "_strncmp",
+        "_strchr",
+        "_index",
+        "_memchr",
+        "_strcpy",
+        "_strncpy",
         "_adler32",
         "_crc32",
     ];
@@ -623,5 +782,106 @@ mod tests {
         assert_eq!(m.vm.cpu.mem.fast_memcmp(0x20ff8, 0x20100, 10), Some(0));
         assert_eq!(m.vm.cpu.mem.fast_memcmp(0x20ff8, 0x20100, 11), Some(-1));
         assert_eq!(m.vm.cpu.mem.fast_memcmp(0x20100, 0x20ff8, 11), Some(1));
+    }
+
+    #[test]
+    fn fast_string_and_memchr_semantics() {
+        let mut m = test_machine();
+        m.vm.cpu.fuel.remaining = 10_000;
+        let r = regs(&m.vm.cpu);
+        m.vm.cpu.mem.write_bytes(0x20000, b"hello\0", perm::NONE).unwrap();
+        m.vm.cpu.mem.write_bytes(0x20100, b"hellp\0", perm::NONE).unwrap();
+        m.vm.cpu.mem.write_bytes(0x20200, b"hello\0", perm::NONE).unwrap();
+        m.vm.cpu.mem.write_bytes(0x20300, &[0xff, 0], perm::NONE).unwrap();
+
+        // strcmp: equal, less, unsigned high byte
+        m.vm.cpu.write_var(r.r0, 0x20000u32);
+        m.vm.cpu.write_var(r.r1, 0x20200u32);
+        m.vm.cpu.write_var(r.lr, 0x10101u32);
+        let next = unsafe { native_strcmp(&mut *m.vm.cpu, 0x10000, 0) };
+        assert_eq!(next, 0x10100);
+        assert_eq!(m.vm.cpu.read_var::<u32>(r.r0) as i32, 0);
+
+        m.vm.cpu.write_var(r.r0, 0x20000u32);
+        m.vm.cpu.write_var(r.r1, 0x20100u32);
+        m.vm.cpu.write_var(r.lr, 0x10101u32);
+        unsafe { native_strcmp(&mut *m.vm.cpu, 0x10000, 0) };
+        assert_eq!(m.vm.cpu.read_var::<u32>(r.r0) as i32, -1);
+
+        m.vm.cpu.write_var(r.r0, 0x20300u32);
+        m.vm.cpu.write_var(r.r1, 0x20000u32);
+        m.vm.cpu.write_var(r.lr, 0x10101u32);
+        unsafe { native_strcmp(&mut *m.vm.cpu, 0x10000, 0) };
+        assert!((m.vm.cpu.read_var::<u32>(r.r0) as i32) > 0);
+
+        // strncmp: prefix equal
+        m.vm.cpu.write_var(r.r0, 0x20000u32);
+        m.vm.cpu.write_var(r.r1, 0x20100u32);
+        m.vm.cpu.write_var(r.r2, 4u32);
+        m.vm.cpu.write_var(r.lr, 0x10101u32);
+        unsafe { native_strncmp(&mut *m.vm.cpu, 0x10000, 0) };
+        assert_eq!(m.vm.cpu.read_var::<u32>(r.r0) as i32, 0);
+
+        // strchr: hit, NUL hit, miss
+        m.vm.cpu.write_var(r.r0, 0x20000u32);
+        m.vm.cpu.write_var(r.r1, b'l' as u32);
+        m.vm.cpu.write_var(r.lr, 0x10101u32);
+        unsafe { native_strchr(&mut *m.vm.cpu, 0x10000, 0) };
+        assert_eq!(m.vm.cpu.read_var::<u32>(r.r0), 0x20002);
+
+        m.vm.cpu.write_var(r.r0, 0x20000u32);
+        m.vm.cpu.write_var(r.r1, 0u32);
+        m.vm.cpu.write_var(r.lr, 0x10101u32);
+        unsafe { native_strchr(&mut *m.vm.cpu, 0x10000, 0) };
+        assert_eq!(m.vm.cpu.read_var::<u32>(r.r0), 0x20005);
+
+        m.vm.cpu.write_var(r.r0, 0x20000u32);
+        m.vm.cpu.write_var(r.r1, b'z' as u32);
+        m.vm.cpu.write_var(r.lr, 0x10101u32);
+        unsafe { native_strchr(&mut *m.vm.cpu, 0x10000, 0) };
+        assert_eq!(m.vm.cpu.read_var::<u32>(r.r0), 0);
+
+        // memchr
+        m.vm.cpu.write_var(r.r0, 0x20000u32);
+        m.vm.cpu.write_var(r.r1, b'o' as u32);
+        m.vm.cpu.write_var(r.r2, 5u32);
+        m.vm.cpu.write_var(r.lr, 0x10101u32);
+        unsafe { native_memchr(&mut *m.vm.cpu, 0x10000, 0) };
+        assert_eq!(m.vm.cpu.read_var::<u32>(r.r0), 0x20004);
+
+        // strnlen
+        m.vm.cpu.write_var(r.r0, 0x20000u32);
+        m.vm.cpu.write_var(r.r1, 3u32);
+        m.vm.cpu.write_var(r.lr, 0x10101u32);
+        unsafe { native_strnlen(&mut *m.vm.cpu, 0x10000, 0) };
+        assert_eq!(m.vm.cpu.read_var::<u32>(r.r0), 3);
+
+        // strcpy & strncpy
+        m.vm.cpu.write_var(r.r0, 0x21000u32);
+        m.vm.cpu.write_var(r.r1, 0x20000u32);
+        m.vm.cpu.write_var(r.lr, 0x10101u32);
+        unsafe { native_strcpy(&mut *m.vm.cpu, 0x10000, 0) };
+        assert_eq!(m.vm.cpu.read_var::<u32>(r.r0), 0x21000);
+        let mut out = [0u8; 6];
+        m.vm.cpu.mem.read_bytes(0x21000, &mut out, perm::NONE).unwrap();
+        assert_eq!(&out, b"hello\0");
+
+        m.vm.cpu.mem.write_bytes(0x21100, b"XXXXXXXX", perm::NONE).unwrap();
+        m.vm.cpu.write_var(r.r0, 0x21100u32);
+        m.vm.cpu.write_var(r.r1, 0x20000u32);
+        m.vm.cpu.write_var(r.r2, 8u32);
+        m.vm.cpu.write_var(r.lr, 0x10101u32);
+        unsafe { native_strncpy(&mut *m.vm.cpu, 0x10000, 0) };
+        assert_eq!(m.vm.cpu.read_var::<u32>(r.r0), 0x21100);
+        let mut out8 = [0u8; 8];
+        m.vm.cpu.mem.read_bytes(0x21100, &mut out8, perm::NONE).unwrap();
+        assert_eq!(&out8, b"hello\0\0\0");
+
+        // Unmapped address falls back cleanly
+        m.vm.cpu.write_var(r.r0, 0x9000_0000u32);
+        m.vm.cpu.write_var(r.r1, 0x20000u32);
+        m.vm.cpu.write_var(r.lr, 0x10101u32);
+        unsafe { native_strcmp(&mut *m.vm.cpu, 0x10000, 0) };
+        assert_eq!(m.vm.cpu.exception, Exception::SWITCH_TO_INTERPRETER);
     }
 }

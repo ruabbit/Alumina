@@ -46,6 +46,8 @@ pub struct Machine {
     pub base_priority: Option<u32>,
     pub threads: crate::threads::Threads,
     pub events: crate::events::Events,
+    // Pending (return address, method, entry) triples for the Setup.app path trace.
+    pub setup_returns: Vec<(u32, &'static str, u32)>,
 }
 const REGS: [&str; 16] = [
     "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "sp", "lr",
@@ -248,6 +250,8 @@ fn locationd_pc_table(build: &str) -> &'static [(u32, &'static str)] {
             (0x381F5ED0, "atcs_handle_received_block"),
             (0x381E7200, "atcs_state4_path"),
             // QMux receive chain (GLM handoff §5764 B1–B4).
+
+
             (0x381ECA68, "qmux_reader"),
             (0x381ED0A4, "qmux_handle_read_data"),
             (0x381ED25A, "qmux_msg_type"),
@@ -282,6 +286,19 @@ fn locationd_pc_table(build: &str) -> &'static [(u32, &'static str)] {
             (0x170270, "loc_client_deregistered_trampoline"),
             (0x3497C, "loc_reset_invoker"),
         ],
+        "9B206" => &[
+            (0x1443a4, "loc9_mux_ctor"),
+            (0x145a9c, "loc9_mux_alloc"),
+            (0x145b6c, "loc9_mux_shared"),
+            (0x13d988, "loc9_qmi_register"),
+            (0x13c5e0, "loc9_qmi_start"),
+            (0x15b3d0, "loc9_clientmgr_ctor"),
+            (0x15aa24, "loc9_entry_a"),
+            (0x13d6bc, "loc9_entry_b"),
+            (0x1468ac, "loc9_reset_baseband"),
+            (0x13d310, "loc9_reg_timer"),
+            (0x144d24, "loc9_is_ready"),
+        ],
         _ => &[],
     }
 }
@@ -289,6 +306,33 @@ fn locationd_pc_table(build: &str) -> &'static [(u32, &'static str)] {
 // locationd. The if11 IOServiceFirstMatch callback lives here, not in
 // locationd, and the two silent-return paths after its drain loop are the
 // remaining candidates for the intermittent "Mux Error" reset.
+// SpringBoard's SIM lock manager and alert item (10B329), traced with
+// ALUMINA_TRACE_SB_PC while investigating the "No SIM Card Installed"
+// alert that ignores its OK button on a real-identity launch without a card.
+fn springboard_pc_table(build: &str) -> &'static [(u32, &'static str)] {
+    match build {
+        "10B329" => &[
+            (0x912CC, "simlock_lock_entry_alert_dismissed"),
+            (0x91300, "simlock_alert_item_dismissed"),
+            (0x91318, "simlock_should_suppress_alert"),
+            (0x913B4, "simlock_setup_app_activation_state_changed"),
+            (0x91454, "simlock_repop_alert"),
+            (0x91590, "simlock_update_to_status"),
+            (0x919A4, "simlock_try_to_update_status"),
+            (0x91AEC, "simlock_update_sim_status"),
+            (0x91C04, "simlock_external_sim_status_changed"),
+            (0x91C4C, "simlock_initial_update"),
+            (0x91C90, "simlock_activation_did_change"),
+            (0x91D28, "simlock_telephony_did_restart"),
+            (0x91D3C, "simlock_postponement_did_change"),
+            (0x91DD4, "simlock_register_for_alerts"),
+            (0x9281C, "simlock_alert_item_clicked_button"),
+            (0x92BA0, "simlock_alert_item_reappears_after_unlock"),
+            (0x92C14, "simlock_alert_item_reappears_after_lock"),
+        ],
+        _ => &[],
+    }
+}
 fn usbcontrol_pc_table(build: &str) -> &'static [(u32, &'static str)] {
     match build {
         "10A403" => &[
@@ -340,6 +384,47 @@ fn usbcontrol_pc_table(build: &str) -> &'static [(u32, &'static str)] {
         _ => &[],
     }
 }
+// Setup.app on iOS 5 dies with an uncaught C++ exception under a real-device
+// profile. Both addresses are shared-cache exports (libc++abi __cxa_throw and
+// libstdc++ std::terminate); the guest has no slide, so they are absolute.
+fn setup_throw_table(build: &str) -> &'static [(u32, &'static str)] {
+    match build {
+        "9A334" => &[(0x36B35724, "cxa_throw"), (0x332ABE48, "terminate")],
+        "9B206" => &[(0x3574A724, "cxa_throw"), (0x342A8E48, "terminate")],
+        _ => &[],
+    }
+}
+// iOS 5 launchd (/sbin/launchd, vmaddr 0x1000): job_keepalive decision points.
+fn launchd_keepalive_table() -> &'static [(u32, &'static str)] {
+    &[
+        (0xF262, "keepalive.enter"),
+        (0xF2A2, "keepalive.run_at_load"),
+        (0xF2C2, "keepalive.on_demand"),
+    ]
+}
+// Setup.app's own methods (mapped at vmaddr 0x1000, no slide) on the path to
+// the MobileBackup request: the three decisions that pick the branch.
+fn setup_path_table(build: &str) -> &'static [(u32, &'static str)] {
+    match build {
+        "9B206" => &[
+            (0x2C25, "isBackInBuddyForActivationOnly"),
+            (0x12461, "isBricked"),
+            (0x8110, "createNavInAirplaneMode"),
+            (0x838A, "createNav.branch"),
+            (0x83E2, "createNav.r6"),
+            (0x83F8, "createNav.callRestore"),
+            (0x5948, "restoreFromBackupJustFinished"),
+            (0x5998, "restoreInfo.call"),
+            (0x35276F21, "liblaunch.bootstrap_look_up3"),
+            (0x352790A5, "liblaunch.launchd_msg_send"),
+            (0x31F9D6F5, "libxpc.xpc_connection_create_mach_service"),
+            (0x31F9DB61, "libxpc.bootstrap_look_up_slow"),
+            (0x353413E1, "foundation.NSXPCConnection.sendMessage"),
+            (0x781D, "setupControllerRun"),
+        ],
+        _ => &[],
+    }
+}
 // CommCenter links the same libATCommandStudioDynamic.dylib as locationd
 // (imports __ZNK13QMIServiceMsg6getTlvEh, __ZN9QMIClient16syncSendInternal...,
 // measured from the 10B329 import table). The QMux receive chain and the
@@ -349,6 +434,131 @@ fn usbcontrol_pc_table(build: &str) -> &'static [(u32, &'static str)] {
 fn commcenter_atcs_table(build: &str) -> &'static [(u32, &'static str)] {
     match build {
         "10B329" => &[
+            // CommCenter's own text (mapped at its vmaddr, no slide): the NAS
+            // response handlers that are known to run, the indication
+            // handlers and the registration model (10B329).
+            (0x1C3518, "nas_resp_home_network"),     // handleNASGetHomeNetworkResp
+            (0x1C21A0, "nas_resp_sysinfo"),         // handleNASGetSysInfoResp
+            (0x1C2388, "nas_resp_serving_system"),  // handleNASGetServingSystemResp
+            (0x1C1D4C, "nas_resp_sys_sel_pref"),    // handleNASGetSystemSelectionPrefResp
+            (0x1C2740, "nas_resp_plmn_mode_bit"),   // handleNASGetPlmnModeBitResp
+            (0x414F4C, "nas_resp_signal_strength"), // handleNASGetSignalStrengthResp
+            (0x1C17A0, "nas_resp_ind_register"),    // handleNASIndRegisterResp
+            (0x1C1818, "nas_resp_set_event"),       // handleNASSetEventResp
+            (0x413FC0, "nas_send_signal_strength"), // sender, runs every second
+            (0x1BDFB0, "nas_send_register"),        // IndicationRegister sender
+            (0x1BE214, "nas_send_set_event"),       // SetEventReport sender
+            (0x1BE130, "nas_send_sys_sel_pref"),    // GetSystemSelectionPreference sender
+            (0x1BE3B0, "nas_send_plmn_mode_bit"),   // GetPlmnModeBit sender
+            (0x1BC5F0, "nas_send_serving_system"), // GetServingSystem sender
+            (0x1C3414, "nas_send_home_network"),    // GetHomeNetwork sender
+            (0x1BCDA0, "nas_ind_serving_system"),
+
+            (0x1BCDA0, "nas_ind_serving_system"),   // "Serving System update received"
+            (0x1BCBC8, "nas_ind_plmn_name"),        // "Current PLMN Name indication received"
+            (0x1BCCF0, "nas_ind_sysinfo"),          // indication 0x4E handler
+            (0x1BC9A0, "nas_ind_sysinfo_update"),   // "Serving System Info update received"
+            (0x1BFB6C, "nas_ind_event_report"),     // handleNASEventReportInd_sync
+            (0x1C5584, "nas_reg_state_update"),     // sub_1C5584 (QMI_NAS_REGISTERED path)
+            (0x1C5CA0, "nas_serving_plmn_update"),  // "SERVING PLMN: MCC=%d, MNC=%d"
+            (0x1C3B74, "nas_registered_changed"),   // "registered %s, was registered %s"
+            (0x1BCDE0, "nas_ind_serving_logged"),  // after "Serving System update received"
+            (0x1BC642, "nas_gate_baseband_online"), // tst fBasebandOnline before GetServingSystem
+            (0x1BF4E8, "nas_opmode_evaluate"),     // operating mode evaluation (r1 -> reason bits)
+            (0x1BF5C8, "nas_opmode_set_online"),   // branch that sends SetOperatingMode
+            (0x1C7976, "nas_resp_opmode_result"),  // handleDMSSetOperatingModeResp result check
+            (0x1C56FE, "nas_reg_not_registered"),  // "QMI_NAS_NOT_REGISTERED" path
+            (0x1C5752, "nas_reg_registered"),      // "QMI_NAS_REGISTERED" path
+            (0x1C5758, "nas_reg_registered_sim"),  // r0 = sim readable check result
+            (0x1C57AA, "nas_reg_sim_unreadable"),  // "SIM is not readable" path
+            (0x1C580C, "nas_reg_searching"),       // "QMI_NAS_NOT_REGISTERED_SEARCHING"
+            (0x1C583E, "nas_reg_denied"),          // "QMI_NAS_REGISTRATION_DENIED"
+            (0x1C587E, "nas_reg_unknown"),          // "QMI_NAS_REGISTRATION_UNKNOWN"
+            (0x1B2510, "nas_set_reg_status"),       // "Changing registration status": r1 = status
+            (0x1C3BD4, "nas_reg_changed_logged"),  // "registered %s, was registered %s"
+            (0x1C575E, "nas_reg_registered_flag"), // r0 = [sp+0x18] compare operand
+
+            (0x1C5624, "nas_sim_state_slot1"),   // after vcall11(1): r0 = state
+            (0x1C5632, "nas_sim_state_slot0"),   // after vcall11(0): r0 = state
+            (0x1C5774, "nas_reg_sim_gate"),      // [sp+0x10] must be 1 for the registered path
+            (0x1C55F8, "nas_reg_before_simcheck"), // before sim readable check
+
+            (0x1C0410, "nas_ss_block"),             // serving system dispatched block
+            (0x1C0524, "nas_ss_process"),           // block body: -> 0x1c2a50, 0x1c3cf4, 0x1c3b74
+            (0x1C2A50, "nas_ss_2a50"),
+            (0x1C3CF4, "nas_ss_rat_translate"),     // "Translation from Current RAT" fn
+            (0x1C3AF8, "nas_ss_early_exit"),        // "Early exit initiated!"
+            (0x1C3B18, "nas_ss_rat_failed"),        // "Translation ... has failed"
+            (0x1C392E, "nas_ss_cdma_mcc"),          // "Baseband is sending CDMA derived MCC"
+            (0x1C3828, "nas_ss_3828"),               // -> 0x1c5ca0 serving PLMN update
+            (0x1C5CA0, "nas_serving_plmn_update"),
+            (0x1C0718, "nas_ss_send_rat_state"),    // "Sending out RAT and data mode states"
+            (0x4A4FE, "nas_new_serving_network"),    // "kNewServingNetwork sent"
+            (0x1C5E48, "nas_plmn_status_6"),         // bl set_status(6) in PLMN update
+            (0x1BA998, "nas_ss_ba998"),
+            (0x1B221C, "nas_ss_b221c"),
+
+            (0x1BC654, "nas_gate_client_valid"),  // after QMIClient::isValid: r0 = 1 when valid
+
+            (0x202AF4, "act_model_update"),        // activation/postponement model update
+            (0x202DCE, "act_bb_activated"),        // "Baseband has moved to activated state, notifying card provisioned state"
+            (0x202E2C, "act_no_sim_go_online"),    // "BB activated, but there is no SIM, making the BB go online"
+            (0x202F10, "act_not_activated_go_online"), // "BB is not activated, ticket is not available, making the BB go online"
+            (0x202FC4, "act_ticket_present"),      // "Ticket is present, notifying lockdown now"
+            (0x203036, "act_no_ticket_unreadable"), // "Ticket is not present, but we have an unreadable SIM"
+            (0x20308E, "act_default_carrier_info"), // "Ticket is not present, sending kDefaultCarrierActivationInfoAvailable"
+            (0x203218, "act_sim_state_event"),     // "Got sim state event (%s) for card type (%s)..."
+            (0x20353E, "act_unreadable_go_online"), // "Making the BB go online due to unreadable SIM"
+            (0x1BB838, "reg_set_baseband_online"), // registration model setter
+            (0xF3630, "dms_event_report_ind"),     // handleDMSEventReportInd
+            (0xFAD14, "dms_opmode_model"),         // sub_FAD14(mode)
+            (0x1F4B98, "sig_emit_bool"),           // signal<void(bool)> emit (bring-up online)
+            (0x381F5B14, "qmiclient_register_unsolicited"), // QMIClient::State::registerUnsolicitedHandler_sync(this, msg, cb)
+            (0x8D604, "reg_get_signal_strength"),   // kRegistrationGetProperty(kRegistrationSignalStrength) handler: r0=out, r1=graded, r2=raw
+            (0x8D634, "reg_ss_model_getter"),       // r0 = model object (0 if the dictionary has no entry), vtable[0x14] = RSSI
+            (0x8D674, "reg_ss_raw_written"),        // r0 = raw RSSI after clamp, [sp+4] graded
+            (0x415B44, "nas_ss_parse_tlv"),        // handleNASGetSignalStrengthResp TLV parser: r1=msg, r2=type, r3=dest
+            (0x415BA4, "nas_find_tlv"),           // qmi findTlvValue wrapper: r0=msg, r1=type, r2=out
+            (0x41634C, "nas_ss_rssilist"),        // handleNASGetSignalStrengthResp TLV 0x11 RssiList: r0=msg, r1=type, r2=dest
+            (0x41647C, "nas_ss_vec_decode"),      // r0=data ptr, r1=len, r2=vector out
+            (0x416514, "nas_ss_item_decode"),     // r0=in ptr, r1=out item, r2=in ptr ptr, r3=remaining
+            (0x4152D0, "nas_ss_inputs_ready"),    // r0 = Inputs; [r0+0x14] != 0 required for the signal emit at 0x4152f8
+            (0x415114, "nas_ss_after_rssilist"),  // sp+0xb0 = Request<0x11> after the TLV parse; sp+0xc8 = shared_ptr copied into Inputs+4
+            (0x4163FC, "nas_ss_vec_returned"),   // r0 = vector decode result; sp+0x18 -> in ptr; sp+0x14 = err; sp+0x48 = Request
+            (0x416404, "nas_ss_before_free"),    // 0x416394 success path: [sp+0x18] -> ptr that gets operator delete; [sp+4] = Request
+            (0x4152F8, "nas_ss_emit"),           // signal<void(shared_ptr<Inputs>) emit: r0 = &sp[0x1c] (the Inputs shared_ptr)
+            (0x4152D4, "nas_ss_gate_passed"),    // after cbz [Inputs+0x14]: the emit path is taken
+            (0x3B9CFA, "ss_signal_slots"),         // signal::emit: r4 = slot list head (0 = no subscriber), r0 = signal object
+            (0x3AAB0C, "ss_gw_ctor"),                 // 10B329 EURTrekGW constructor: lr = caller (the model factory)
+            (0x1B4CD0, "ss_ctrl_handle_input"),    // Controller::handleInput(this, shared_ptr<Inputs>)
+            (0x1B4DCC, "ss_ctrl_accept_result"),  // r0 = 0x14de00 result (Inputs accepted?)
+            (0x1B4E02, "ss_ctrl_accepted"),        // branch taken when accepted
+            (0x1B4E5C, "ss_ctrl_rejected"),        // 'Inputs not accepted' log
+            (0x1B4EC8, "ss_ctrl_block"),              // __handleInput_block_invoke(block, type, double value): r0 = block, r1 = type, r2/r3 = value
+            (0x415302, "nas_ss_gate_skipped"),   // the emit was skipped
+            (0x415BEC, "nas_ss_read_byte"),        // reads one RSSI byte: r1=data ptr, r2=len, r3=dest
+
+            (0x2A030C, "act_bsp_status_resp"),    // 0xB003 response handler (functor target)
+            (0x2A0B74, "act_bsp_postp_resp"),    // 0xB001 response handler in the activation flow
+            (0x2A0E84, "act_bsp_dispatch"),       // handler -> model event
+            (0x202C1E, "act_upd_set_state"),      // setState(Activated) before the gates
+            (0x202C58, "act_upd_ota"),            // r0 = OTA assertions active
+            (0x202CF4, "act_upd_info_gate"),      // r0/r1 = sub+0x21/+0x22 (TLV 0x04 present)
+            (0x202D06, "act_upd_imsi_gate"),      // r0 = sub+0x98 (TLV 0x11 present)
+            (0x202D18, "act_upd_sim_state"),      // r0 = SIM state
+            (0x202D24, "act_upd_prov_detect"),    // r0 = provisioned detection started
+            (0x202D42, "act_upd_provisioned"),    // r0 = SIM provisioned
+            (0x202DA6, "act_upd_2a5e38"),         // r0 = 4119b8 flag, r4 = 2a5e38
+            (0x2F4154, "act_notify_provisioned"), // notify card provisioned state
+            (0x202E64, "act_upd_exit"),
+            (0x203130, "act_upd_return"),
+            (0x203F08, "act_upd_setup_default"),
+            (0x202938, "act_bsp_resp_handler"),   // "Ticket rejected" / "Missing activation status" handler
+            (0x2029C2, "act_ticket_rejected"),     // "Ticket rejected"
+            (0x202A2E, "act_missing_status"),      // "Missing activation/provisioning status"
+            (0x2A0A9C, "act_ask_postponement"),   // "Asking baseband for postponement state"
+            (0xF2E92, "dms_bind_event_report"),   // bind handleDMSEventReportInd
+
             (0x381ECA68, "qmux_reader"),
             (0x381ED0A4, "qmux_handle_read_data"),
             (0x381ED25A, "qmux_msg_type"),
@@ -356,6 +566,27 @@ fn commcenter_atcs_table(build: &str) -> &'static [(u32, &'static str)] {
             (0x381E73DC, "atcs_txq_handle_response"),
             (0x381E63B0, "atcs_handle_response_sync"),
             (0x381E5410, "atcs_qcallback_operator"),
+        ],
+        // 10A403 (iOS 6.0): the signal strength path matches 10B329's
+        // (handleNASGetSignalStrengthResp reads Apple TLV 0x11 RssiList;
+        // the Controller block gates on the model's +8 field). Addresses
+        // from /tmp/cc603 (iPhone4,1-10A403 CommCenter).
+        "10A403" => &[
+            (0x40D8F8, "nas_resp_signal_strength"),  // handleNASGetSignalStrengthResp
+            (0x40ECF8, "nas_ss_rssilist"),           // TLV 0x11 RssiList parser
+            (0x1B24A4, "ss_ctrl_block"),             // __handleInput_block_invoke
+            // The four "New link quality is: %d" handlers, one per signal
+            // model (10A403). Whichever fires is the model the Controller
+            // activated; the GW one is 0x3A4ECC (10B329: 0x3AB608).
+            (0x39447C, "ss_model_lq_a"),
+            (0x3A4ECC, "ss_model_lq_gw"),
+            (0x3B3144, "ss_model_lq_c"),
+            (0x41EBBC, "ss_model_lq_d"),
+            (0x3A535C, "ss_model_dispatch"),         // link-quality fan-out: r6 = manager, [r6+0xd3] read above, [r6+0x38] = model list
+            (0x3A43D4, "ss_gw_ctor"),                 // EURTrekGW constructor (10A403): r0 = this, r1 = Controller
+            (0x8C694, "reg_get_signal_strength_603"),  // kRegistrationGetProperty(kRegistrationSignalStrength): r0 = model from the dictionary (0 = empty)
+            (0x8C6A4, "reg_ss_model_getter_603"),     // r0 = model object, vtable[0x14] = RSSI getter
+            (0x8C6B0, "reg_ss_raw_written_603"),      // r0 = raw RSSI after the getter
         ],
         _ => &[],
     }
@@ -372,6 +603,80 @@ thread_local! {
 pub fn set(cpu: &mut Cpu, i: usize, value: u32) {
     cpu.write_var(cpu.arch.sleigh.get_varnode(REGS[i]).unwrap(), value)
 }
+#[derive(Default)]
+struct BootProfile {
+    enabled: bool,
+    step_ns: u64,
+    mach_ns: u64,
+    exec_fork_ns: u64,
+    bsd_ns: u64,
+    idle_ns: u64,
+    gl_ns: u64,
+    gl_slots: std::collections::HashMap<u32,u64>,
+    first_frame_logged: bool,
+    last_phase_wall: Option<Instant>,
+    last_phase_icount: u64,
+    last_phase_calls: u64,
+    last_phase_step: u64,
+    last_phase_mach: u64,
+    last_phase_exec: u64,
+    last_phase_bsd: u64,
+    last_phase_idle: u64,
+    last_phase_vm: (u64, u64, u64, u64),
+}
+impl BootProfile {
+    fn new() -> Self {
+        let enabled = icicle_vm::boot_profile::enabled();
+        Self {
+            enabled,
+            last_phase_wall: Some(Instant::now()),
+            last_phase_vm: icicle_vm::boot_profile::snapshot(),
+            ..Default::default()
+        }
+    }
+    fn emit(&mut self, phase: &str, total: u64, calls: u64, procs: usize, lifts: &icicle_vm::SharedLifts) {
+        if !self.enabled { return; }
+        let now = Instant::now();
+        let wall_ms = self.last_phase_wall.map_or(0.0, |t| now.duration_since(t).as_secs_f64() * 1000.0);
+        let vm_now = icicle_vm::boot_profile::snapshot();
+        let d_lift = (vm_now.0 - self.last_phase_vm.0) as f64 / 1e6;
+        let d_restore = (vm_now.1 - self.last_phase_vm.1) as f64 / 1e6;
+        let d_jit_compile = (vm_now.2 - self.last_phase_vm.2) as f64 / 1e6;
+        let d_jit_link = (vm_now.3 - self.last_phase_vm.3) as f64 / 1e6;
+        let d_step = (self.step_ns - self.last_phase_step) as f64 / 1e6;
+        let d_guest_exec = (d_step - d_lift - d_restore - d_jit_compile - d_jit_link).max(0.0);
+        let d_mach = (self.mach_ns - self.last_phase_mach) as f64 / 1e6;
+        let d_exec = (self.exec_fork_ns - self.last_phase_exec) as f64 / 1e6;
+        let d_bsd = (self.bsd_ns - self.last_phase_bsd) as f64 / 1e6;
+        let d_idle = (self.idle_ns - self.last_phase_idle) as f64 / 1e6;
+        let d_other = (wall_ms - d_step - d_mach - d_exec - d_bsd - d_idle).max(0.0);
+        let d_icount = total - self.last_phase_icount;
+        let d_calls = calls - self.last_phase_calls;
+        let mips = if wall_ms > 0.0 { d_icount as f64 / (wall_ms * 1000.0) } else { 0.0 };
+        let (resident, _ih, _ah, _sc) = lifts.stats();
+        let (lift_hits, lift_misses, image_hits, async_hits, sync_compiles) = lifts.cache_hit_stats();
+        let (fb_sources, fb_hits, fb_lookups, fb_native) = lifts.fallback_stats();
+        let lift_total = lift_hits + lift_misses;
+        let lift_hit_pct = if lift_total > 0 { lift_hits as f64 * 100.0 / lift_total as f64 } else { 0.0 };
+        let jit_cached = image_hits + async_hits;
+        let jit_total = jit_cached + sync_compiles;
+        let jit_hit_pct = if jit_total > 0 { jit_cached as f64 * 100.0 / jit_total as f64 } else { 0.0 };
+        let fb_hit_pct = if fb_lookups > 0 { fb_hits as f64 * 100.0 / fb_lookups as f64 } else { 0.0 };
+        eprintln!(
+            "boot-profile phase={phase} wall_ms={wall_ms:.1} mips={mips:.1} icount={d_icount} calls={d_calls} procs={procs} lift_ms={d_lift:.1} restore_ms={d_restore:.1} jit_compile_ms={d_jit_compile:.1} jit_link_ms={d_jit_link:.1} guest_exec_ms={d_guest_exec:.1} mach_ms={d_mach:.1} exec_fork_ms={d_exec:.1} bsd_ms={d_bsd:.1} idle_ms={d_idle:.1} other_ms={d_other:.1} resident={resident} image_hits={image_hits} async_hits={async_hits} sync_compiles={sync_compiles} lift_hits={lift_hits} lift_misses={lift_misses} lift_hit_pct={lift_hit_pct:.1} jit_hit_pct={jit_hit_pct:.1} fb_sources={fb_sources} fb_hits={fb_hits} fb_lookups={fb_lookups} fb_hit_pct={fb_hit_pct:.1} fb_native={fb_native}"
+        );
+        self.last_phase_wall = Some(now);
+        self.last_phase_icount = total;
+        self.last_phase_calls = calls;
+        self.last_phase_step = self.step_ns;
+        self.last_phase_mach = self.mach_ns;
+        self.last_phase_exec = self.exec_fork_ns;
+        self.last_phase_bsd = self.bsd_ns;
+        self.last_phase_idle = self.idle_ns;
+        self.last_phase_vm = vm_now;
+    }
+}
+
 impl Machine {
     pub fn new(pack: Pack, spec: &Path, program: &str, jit: bool) -> Result<Self> {
         let mut m = Self::empty(pack, spec, program, jit)?;
@@ -417,6 +722,10 @@ impl Machine {
             );
             let data: &[u8] = match (m.pack.device, m.pack.build) {
                 (crate::pack::Device::IPhone4_1, _) => include_bytes!("../resources/n94-graphics-capabilities.bin"),
+                (crate::pack::Device::IPhone3_1 | crate::pack::Device::IPhone3_2 | crate::pack::Device::IPhone3_3, "10A403") => include_bytes!("../resources/iPod4,1/10A403/graphics-capabilities.bin"),
+                (crate::pack::Device::IPhone3_1 | crate::pack::Device::IPhone3_2 | crate::pack::Device::IPhone3_3, "9B206") => include_bytes!("../resources/iPod4,1/9B206/graphics-capabilities.bin"),
+                (crate::pack::Device::IPhone3_1 | crate::pack::Device::IPhone3_2 | crate::pack::Device::IPhone3_3, "9A334") => include_bytes!("../resources/iPod4,1/9A334/graphics-capabilities.bin"),
+                (crate::pack::Device::IPhone3_1 | crate::pack::Device::IPhone3_2 | crate::pack::Device::IPhone3_3, _) => include_bytes!("../resources/iPod4,1/10B329/graphics-capabilities.bin"),
                 (crate::pack::Device::IPod4_1, "10B329") => include_bytes!("../resources/iPod4,1/10B329/graphics-capabilities.bin"),
                 (crate::pack::Device::IPod4_1, "10A403") => include_bytes!("../resources/iPod4,1/10A403/graphics-capabilities.bin"),
                 (crate::pack::Device::IPod4_1, "9B206") => include_bytes!("../resources/iPod4,1/9B206/graphics-capabilities.bin"),
@@ -424,6 +733,13 @@ impl Machine {
                 (crate::pack::Device::IPod4_1, "8L1") => include_bytes!("../resources/iPod4,1/8L1/graphics-capabilities.bin"),
                 (crate::pack::Device::IPod4_1, "8B118") => include_bytes!("../resources/iPod4,1/8B118/graphics-capabilities.bin"),
                 (crate::pack::Device::IPod4_1, _) => include_bytes!("../resources/iPod4,1/10B329/graphics-capabilities.bin"),
+                (crate::pack::Device::IPhone5_1, "10A405") => include_bytes!("../resources/iPhone5,1/10A405/graphics-capabilities.bin"),
+                (crate::pack::Device::IPhone5_1, "10B329") => include_bytes!("../resources/iPhone5,1/10B329/graphics-capabilities.bin"),
+                (crate::pack::Device::IPhone5_2, "10A405") => include_bytes!("../resources/iPhone5,2/10A405/graphics-capabilities.bin"),
+                (crate::pack::Device::IPhone5_2, "10B329") => include_bytes!("../resources/iPhone5,2/10B329/graphics-capabilities.bin"),
+                (crate::pack::Device::IPod5_1, "10B329") => include_bytes!("../resources/iPod5,1/10B329/graphics-capabilities.bin"),
+                (crate::pack::Device::IPod5_1, "10A406") => include_bytes!("../resources/iPod5,1/10A406/graphics-capabilities.bin"),
+                (device, build) => anyhow::bail!("missing graphics capabilities for {} {build}", device.product_type()),
             };
             world.shms.borrow_mut().insert(
                 "GSCapabilities".into(),
@@ -439,12 +755,7 @@ impl Machine {
         Self::from_template(pack, spec, program, jit, template)
     }
     pub(crate) fn cpu_config(jit: bool) -> Config {
-        Config {
-            enable_jit: jit,
-            optimize_block: false,
-            shadow_stack: ShadowStackState::Disabled,
-            ..Config::from_target_triple("armv7-none")
-        }
+        crate::cpu_config::cpu_config(jit)
     }
     pub fn from_template(
         pack: Pack,
@@ -455,6 +766,7 @@ impl Machine {
     ) -> Result<Self> {
         let mut vm = template.instantiate(&Self::cpu_config(jit))?;
         crate::neon::install(&mut vm);
+        crate::armv7s::install(&mut vm);
         vm.cpu.mem.allow_code_updates = true;
         vm.jit_warmup = 24;
         vm.enable_recompilation = false;
@@ -480,6 +792,7 @@ impl Machine {
             staged_cache: None,
             tls: 0,
             program: program.to_owned(),
+            setup_returns: Vec::new(),
             held: None,
             purgeable: Default::default(),
             rights: Default::default(),
@@ -489,9 +802,11 @@ impl Machine {
             events: Default::default(),
             process: crate::process::Process::new(program == "/sbin/launchd"),
         };
+        m.rights.owner_pid.set(m.process.pid);
         std::rc::Rc::get_mut(&mut m.world).unwrap().clock = m.pack.clock.clone();
         *m.world.hostname.borrow_mut() = m.pack.device.hostname().into();
         m.threads.tid = 1000;
+        m.rights.set_owner_tid(m.threads.tid);
         for fd in 0..3 {
             m.files.open.insert(
                 fd,
@@ -508,19 +823,66 @@ impl Machine {
         let file = m.pack.file(program)?;
         let image = macho::load(&mut m.vm.cpu, &file)?;
         let is_iphone4s = m.pack.device == crate::pack::Device::IPhone4_1;
-        if is_iphone4s && program.ends_with("/lockdownd") && m.pack.build == "10A403" && crate::sysctl::dev_board() {
-            crate::hactivate::install(m, &file, &image)?;
+        if program.ends_with("/lockdownd") {
+            if crate::hactivate::enabled() {
+                crate::hactivate::install(m, &file, &image, crate::hactivate::Mode::Always)?;
+            } else if matches!(m.pack.build, "10A403" | "10A406") && crate::sysctl::dev_board() {
+                crate::hactivate::install(m, &file, &image, crate::hactivate::Mode::DevBoardOnly)?;
+            }
         }
         if is_iphone4s && program.ends_with("/DataMigrator") && std::env::var_os("ALUMINA_TRACE_MIGRATION_THROW").is_some() {
             if let Some(pc) = match m.pack.build { "10A403" => Some(0x31647498), "10B329" => Some(0x388d9498), _ => None } {
                 m.vm.add_breakpoint(pc);
             }
         }
+        // iOS 5 launchd's job_keepalive decision points (9B206/9A334, same
+        // binary): global on-demand flag, forced_peers count, RunAtLoad bit,
+        // OnDemand bit. Logged only with ALUMINA_TRACE_LAUNCHD.
+        if program == "/sbin/launchd" && (m.pack.build == "9B206" || m.pack.build == "9A334") && std::env::var_os("ALUMINA_TRACE_LAUNCHD").is_some() {
+            for (addr, _) in launchd_keepalive_table() {
+                m.vm.add_breakpoint(u64::from(*addr));
+            }
+            eprintln!("launchd-bp armed build={}", m.pack.build);
+        }
+        // iOS 5 CommCenter's IOGeneralInterest handler (0xa3f84 on 9B206,
+        // 0xe3be4 on 10B329): logs whether the reset edge reached the guest.
+        if is_iphone4s && program.ends_with("/CommCenter") && std::env::var_os("ALUMINA_TRACE_CC_HANDLER").is_some() {
+            if let Some(pc) = if m.pack.build == "9B206" { Some(0xa3f84u32) } else if m.pack.build == "10B329" { Some(0xe3be4) } else { None } {
+                m.vm.add_breakpoint(u64::from(pc));
+                eprintln!("cc-handler-bp armed build={} pc={pc:#x}", m.pack.build);
+            }
+            // the handler's tail call: blx r2 with r2=[ [r0] + 0x30 ], r1 = the new state
+            if m.pack.build == "9B206" {
+                m.vm.add_breakpoint(0xa3faa);
+                for pc in [0xa352cu32, 0xa3540, 0xa3554] { m.vm.add_breakpoint(u64::from(pc)); }
+                eprintln!("cc-handler-bp armed build=9B206 pc=0xa3faa (tail call) + 0xa352c/0xa3540/0xa3554");
+            }
+            if is_iphone4s && program.ends_with("/CommCenter") && std::env::var_os("ALUMINA_TRACE_CC_STATE").is_some() && m.pack.build == "9B206" {
+                // setState (0xe7148) entry and the 7->8 transition (0xea46e); the event handler (0xea2b0);
+                // the worker loop's callback dispatch (0xea1f2).
+                for pc in [0xe7148u32, 0xea46e, 0xea2b0, 0xea1f2, 0xe95d4, 0xe9414, 0xe8e9c, 0xe9404, 0xe8e94, 0x34220c56, 0xe8ae0, 0xe8b22, 0xe8ac6, 0xe8a96, 0x4deb1c, 0x4deb5c, 0x4decac, 0xe770c, 0xe749a, 0x119f9c, 0x11a10c, 0x119f0e, 0x119f5e, 0x119f14, 0x119f4c, 0x119c8e, 0x119c90, 0x118ea6, 0x118eb2, 0x118f1e, 0x118bd0, 0x118bde, 0x117d76, 0x117db8, 0x71402, 0x6f568, 0x6fb44, 0x7145e, 0x7155c, 0x6fb8a, 0x495110, 0x49513c, 0x4db6dc, 0x4db5cc, 0x4db60c, 0x4db61c, 0x11a0c6, 0x11a0d6, 0x11a10c, 0x1bce8c, 0x1bcc00, 0x4d9d64, 0x4d9cc8, 0x1bcc60, 0x1bcd1c, 0x1bccb6, 0x1bccba, 0x1bccd2, 0x1bb744, 0x1bb83c, 0x1bb878, 0x1bb768, 0x1bb76c, 0x1bb4b8, 0x1bd33c, 0x1bd1b0, 0x1bb83c, 0x1bd264, 0x1bcfe0, 0x1bd2ae, 0x1bd2b2, 0x1bd2f0, 0x1bd426, 0x1bb7f2, 0x1bb7f6, 0x1bb7d4, 0x1bb7e0, 0x1bcc62, 0x1bcc94, 0x1bcc98, 0x4da8f8, 0x4da924, 0x4da92e, 0x4da948, 0x4da954, 0x4d90b6, 0x4d90b8, 0x4d910e, 0x4d9126, 0x4d8ed6, 0x4d8f12, 0x4d8f2e, 0x4d8f3c, 0x4d8f4a, 0x4d8f8c, 0x4d900c, 0x357f1944, 0x357f1812, 0x357f1712, 0x357f1872, 0x357f174a, 0x357f176a, 0x4daa7c, 0x4daa84, 0x66260, 0x66296, 0xea49c, 0xea440, 0x11a0ae, 0x49514c, 0x38a348, 0x38a612, 0x11a31c, 0x119cf0, 0x119cf4, 0x119cfa, 0x119f0e, 0x119f14, 0x4d8e74, 0x4d9194, 0x11a398, 0x4bd6ec, 0x4bd954, 0x4b9e00, 0x4b9ee2, 0x4b9efc, 0x4b8ee2, 0x4b7540, 0x4ba1dc, 0x4ba1ec, 0x4ba22c, 0x4a5a34, 0x49b61c, 0x4d65f8, 0x119940, 0x119b68, 0x4954e0, 0x495d10, 0x4bd998, 0x4bdb06, 0x4bc59c, 0x4bc664, 0x4bbfb4, 0x4b8674, 0x4bc6a0, 0x4bd958, 0x4b1d74, 0x4c6c9c, 0x4b1be0, 0x4b1bf8, 0x4b70e2, 0x4bc778, 0x4bc79e, 0x4bc80c, 0x4c923c, 0x4c90ae, 0x4c9646, 0x4c7a88, 0x4bcd60, 0x4b9214, 0x49dda0, 0x4bae26, 0x4bae46, 0x4bae52, 0x4bae64, 0x4baea4, 0x4bb390, 0x4bb440, 0x4bf7f0, 0x49c8b0, 0x4d76fc, 0x4d94a8, 0x4d9502, 0x4d9530, 0x4d9566, 0x4d95c8, 0x4d95d4, 0x4d9660, 0x4bf828, 0x4bf918, 0x4bfa9e, 0x4baece, 0x4baed0, 0x4b8e22] { m.vm.add_breakpoint(u64::from(pc)); }
+                eprintln!("cc-state-bp armed 9B206: setState=0xe7148 to7=0xe95d4 to8=0xea46e event=0xea2b0 dispatch=0xea1f2");
+            }
+        }
+        if is_iphone4s && program == "/Applications/Setup.app/Setup" && std::env::var_os("ALUMINA_TRACE_SETUP_THROW").is_some() {
+            for (addr, _) in setup_throw_table(&m.pack.build) {
+                m.vm.add_breakpoint(u64::from(*addr));
+            }
+            for (addr, _) in setup_path_table(&m.pack.build) {
+                m.vm.add_breakpoint(u64::from(*addr));
+            }
+            eprintln!("setup-throw armed build={} {:?}", m.pack.build, m.vm.breakpoints());
+        }
         if is_iphone4s && program.ends_with("/CommCenter") && std::env::var_os("ALUMINA_TRACE_BB_PC").is_some() {
             for (addr, _) in bb_pc_table(&m.pack.build) {
                 m.vm.add_breakpoint(u64::from(*addr));
             }
             for (addr, _) in bb_pc_reset_table(&m.pack.build) {
+                m.vm.add_breakpoint(u64::from(*addr));
+            }
+        }
+        if is_iphone4s && program.ends_with("/SpringBoard") && std::env::var_os("ALUMINA_TRACE_SB_PC").is_some() {
+            for (addr, _) in springboard_pc_table(&m.pack.build) {
                 m.vm.add_breakpoint(u64::from(*addr));
             }
         }
@@ -532,10 +894,25 @@ impl Machine {
                 m.vm.add_breakpoint(u64::from(*addr));
             }
         }
-        if is_iphone4s && program.ends_with("/CommCenter") && std::env::var_os("ALUMINA_TRACE_CC_ATCS").is_some() {
-            for (addr, _) in commcenter_atcs_table(&m.pack.build) {
+        // Read-only probe (unset by default): ALUMINA_BP=<program suffix>@<hex>[,<hex>...][;...]
+        // breaks on those guest addresses only while running the named program
+        // and prints pc, r0..r3 and lr at each hit (see the Breakpoint arm below).
+        for (suffix, addrs) in Self::ad_hoc_breakpoints() {
+            if program.ends_with(suffix.as_str()) {
+                for addr in addrs {
+                    m.vm.add_breakpoint(u64::from(*addr));
+                }
+            }
+        }
+        if is_iphone4s && program.ends_with("/CommCenter") && (std::env::var_os("ALUMINA_TRACE_CC_ATCS").is_some() || std::env::var_os("ALUMINA_TRACE_CC_NAS").is_some()) {
+            let nas_only = std::env::var_os("ALUMINA_TRACE_CC_NAS").is_some() && std::env::var_os("ALUMINA_TRACE_CC_ATCS").is_none();
+            for (addr, name) in commcenter_atcs_table(&m.pack.build) {
+                if nas_only && (name.starts_with("qmux_") || name.starts_with("atcs_")) {
+                    continue;
+                }
                 m.vm.add_breakpoint(u64::from(*addr));
             }
+            eprintln!("cc-bp build={} armed={:?}", m.pack.build, m.vm.breakpoints());
         }
         if program.ends_with("/configd") && m.pack.build == "10B329" && crate::netinfo_trace::enabled() {
             for (addr, _) in crate::netinfo_trace::table() {
@@ -547,6 +924,13 @@ impl Machine {
         m.process.signing_id = m.process.firmware_entitlements.as_ref().and_then(|_| crate::signature::signing_id(&file));
         m.process.entitlement_blob = m.process.firmware_entitlements.as_ref().filter(|xml| !xml.is_empty())
             .and_then(|_| crate::signature::entitlement_blob(&file));
+        // Blocks restored from the shared lifts come with native code that
+        // run_block_jit enters through the fast lookup, past the breakpoint
+        // check in the compile path. A traced program therefore lifts its
+        // own text privately so its breakpoints fire.
+        if !m.vm.breakpoints().is_empty() && program != "/sbin/launchd" {
+            m.vm.disable_shared_lifts();
+        }
         if let Some((addr, size)) = image.text {
             m.vm.share_text(u64::from(addr)..u64::from(addr) + size, &m.world.lifts);
         }
@@ -718,6 +1102,47 @@ impl Machine {
         self.next_map = u32::try_from(a as u64 + n)?;
         Ok(a)
     }
+    // Debug: walk the static USBQMIInterface registry (libUSBControl fMap, GCC _Rb_tree at
+    // 0x3f41da10: [0xc]=leftmost node, header at +4; node value at +0x14) and print each
+    // interface's name/state so the engage predicate can be read off the guest memory.
+    pub(crate) fn dump_fmap(&mut self, tag: &str) {
+        let base = 0x3f41da10u32;
+        let mut node = self.u32(base + 0xc).unwrap_or(0);
+        let header = base + 4;
+        let mut out = Vec::new();
+        for _ in 0..16 {
+            if node == 0 || node == header { break; }
+            let iface = self.u32(node + 0x14).unwrap_or(0);
+            let name = self.read(iface + 4, 32).ok().and_then(|b| b.iter().position(|&x| x == 0).map(|n| String::from_utf8_lossy(&b[..n]).into_owned())).unwrap_or_default();
+            let f8 = self.u32(iface + 8).unwrap_or(0xffffffff);
+            let f1c = self.u32(iface + 0x1c).unwrap_or(0xffffffff);
+            let cnt = self.u32(iface + 0x14).unwrap_or(0xffffffff);
+            let f64 = self.u32(iface + 0x64).unwrap_or(0xffffffff);
+            let f6c = self.read(iface + 0x6c, 1).map(|b| b[0]).unwrap_or(0xff);
+            out.push(format!("@{iface:#x} {}:+8={f8:#x}/+0x1c={f1c:#x}/+0x64={f64:#x}/+0x6c={f6c:#x}/n={cnt:#x}", name));
+            node = self.u32(node + 0x8).unwrap_or(0); // _M_right
+        }
+        eprintln!("cc-fmap {tag} n={} [{}]", out.len(), out.join(" | "));
+    }
+
+    fn ad_hoc_breakpoints() -> &'static [(String, Vec<u32>)] {
+        static SPECS: std::sync::OnceLock<Vec<(String, Vec<u32>)>> = std::sync::OnceLock::new();
+        SPECS.get_or_init(|| {
+            let Some(spec) = std::env::var_os("ALUMINA_BP") else { return Vec::new() };
+            let spec = spec.to_string_lossy();
+            spec.split(';').filter_map(|part| {
+                let (suffix, list) = part.split_once('@')?;
+                let addrs = list.split(',').filter_map(|a| u32::from_str_radix(a.trim_start_matches("0x"), 16).ok()).collect();
+                Some((suffix.to_owned(), addrs))
+            }).collect()
+        })
+    }
+    /// Read-only probe: `ALUMINA_STDOUT_STACK=<substring>` makes the write that
+    /// emits that substring in a program's stdout print the guest call stack.
+    fn stdout_stack_needle() -> Option<&'static [u8]> {
+        static NEEDLE: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+        NEEDLE.get_or_init(|| std::env::var_os("ALUMINA_STDOUT_STACK").map(|v| v.as_encoded_bytes().to_vec())).as_deref()
+    }
     pub(crate) fn trace_stack(&mut self) {
         let mut fp = reg(&self.vm.cpu, 7);
         let mut callers = vec![reg(&self.vm.cpu, 14)];
@@ -734,6 +1159,7 @@ impl Machine {
         }
         eprintln!("pid={} guest stack={callers:x?}", self.process.pid);
     }
+
     pub fn run(
         self: &mut Box<Self>,
         limit: u64,
@@ -748,6 +1174,24 @@ impl Machine {
         let mut calls = 0;
         let trace = std::env::var_os("ARMV7_TRACE_STATE").is_some();
         let mut next_dump = Instant::now() + std::time::Duration::from_secs(30);
+        let boot_at = Instant::now();
+        let mut last_perf_at = boot_at;
+        let mut last_perf_total = 0u64;
+        let mut last_perf_calls = 0u64;
+        let mut last_perf_frames = 0u64;
+        let mut bprof = BootProfile::new();
+        // Per-second per-process wall/instruction split for interactive spike attribution.
+        let mut win: std::collections::HashMap<u32,(u64,u64,u64,u64,u64)> = Default::default();
+        let mut win_names: std::collections::HashMap<u32,String> = Default::default();
+        let mut win_at = Instant::now();
+        let mut win_vm = icicle_vm::boot_profile::snapshot();
+        let mut win_total = 0u64;
+        let mut win_frames = 0u64;
+        let mut win_guest = self.world.clock.elapsed();
+        let mut win_slices = 0u64;
+        let mut pc_hist: std::collections::HashMap<u32,u32> = Default::default();
+        let pc_target = std::env::var("ALUMINA_PC_HIST").ok();
+        let mut win_iters = 0u64; let mut win_empty = 0u64; let mut win_empty_ns = 0u64; let mut loop_marks = [0u64; 4]; let mut loop_t = Instant::now();
         while total < limit {
             if trace && Instant::now() >= next_dump {
                 self.report_threads();
@@ -758,6 +1202,7 @@ impl Machine {
             }
 
             if cancel.load(Ordering::Relaxed) {
+                bprof.emit("stop", total, calls, ready.len() + 1, &self.world.lifts);
                 bail!("stopped")
             }
             self.world.records.borrow_mut().insert(
@@ -767,10 +1212,13 @@ impl Machine {
             let count = self.vm.cpu.icount;
             let quantum = if self.rights.defer_for_pointer_event() { 4096 } else { 32768 };
             let quota = (limit - total).min(quantum);
+            let t_pre = Instant::now();
             if let Some(pool) = self.world.compiler.get() { pool.collect(&self.world.lifts); }
             self.world.lifts.collect_async_compiled();
             let slice_start = Instant::now();
-            self.slice(count + quota, &mut calls, &mut event)
+            if bprof.enabled { loop_marks[0] += (t_pre - loop_t).as_nanos() as u64; loop_marks[1] += (slice_start - t_pre).as_nanos() as u64; }
+            let step_before = bprof.step_ns; let sys_before = bprof.mach_ns + bprof.bsd_ns + bprof.exec_fork_ns; let gl_before = bprof.gl_ns;
+            self.slice(count + quota, &mut calls, &mut event, &mut bprof)
                 .with_context(|| format!("PID {} {}", self.process.pid, self.program))?;
             let used = self.vm.cpu.icount - count;
             if used == 0 && (self.threads.idle || self.process.suspended()) && self.exit_code.is_none() && self.siblings.is_empty() {
@@ -780,10 +1228,117 @@ impl Machine {
             }
             if !self.world.clock.interactive.get() && self.world.display.borrow().monitor.lock().unwrap().sequence != 0 {
                 self.world.clock.interactive.set(true);
+                if !bprof.first_frame_logged {
+                    bprof.first_frame_logged = true;
+                    bprof.emit("first_frame", total, calls, ready.len() + 1, &self.world.lifts);
+                }
             }
-            let elapsed = self.world.clock.ran(used, slice_start.elapsed());
+            let slice_wall = slice_start.elapsed();
+            let t_tail = Instant::now();
+            let elapsed = self.world.clock.ran(used, slice_wall);
+            let stall = std::time::Duration::from_nanos(icicle_vm::boot_profile::STALL_NS.load(Ordering::Relaxed));
+            let synced = self.world.clock.sync(Instant::now(), stall, std::time::Duration::from_millis(250));
+            let elapsed = if elapsed.is_zero() { synced } else { elapsed };
+            if bprof.enabled {
+                let pid = self.process.pid;
+                if used > 0 && pc_target.as_deref().is_some_and(|t| self.program.ends_with(t)) {
+                    // LR approximates the calling function better than PC in leaf loops.
+                    *pc_hist.entry(self.vm.cpu.read_pc() as u32 & !0xff).or_default() += 1;
+                    *pc_hist.entry(0x8000_0000 | (reg(&self.vm.cpu, 14) & !0xff)).or_default() += 1;
+                }
+                if win_names.get(&pid).is_none_or(|n| !self.program.ends_with(n.as_str())) { win_names.insert(pid, self.program.rsplit('/').next().unwrap_or("").to_string()); }
+                let e = win.entry(pid).or_default();
+                e.0 += slice_wall.as_nanos() as u64; e.1 += used; e.2 += bprof.step_ns - step_before; e.3 += bprof.mach_ns + bprof.bsd_ns + bprof.exec_fork_ns - sys_before; e.4 += bprof.gl_ns - gl_before; win_slices += slice_wall.as_nanos() as u64; win_iters += 1; if used == 0 { win_empty += 1; win_empty_ns += slice_wall.as_nanos() as u64; }
+                if win_at.elapsed() >= std::time::Duration::from_secs(1) {
+                    let vm_now = icicle_vm::boot_profile::snapshot();
+                    let frames = self.world.display.borrow().monitor.lock().unwrap().sequence;
+                    let mut top: Vec<_> = win.drain().collect();
+                    top.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+                    let list = top.iter().take(6).map(|(pid,(ns,ic,st,sy,gl))| format!("{}:{:.0}ms(vm{:.0},sys{:.0},gl{:.0})/{:.1}M", win_names.get(pid).map_or("?", |n| n.as_str()), *ns as f64/1e6, *st as f64/1e6, *sy as f64/1e6, *gl as f64/1e6, *ic as f64/1e6)).collect::<Vec<_>>().join(" ");
+                    let guest_now = self.world.clock.elapsed();
+                    eprintln!("perf-clock slices_ms={:.0} guest_ms={:.0} iters={win_iters} empty={win_empty} empty_ms={:.0} top_ms={:.0} collect_ms={:.0} tail_ms={:.0} sleep_ms={:.0}", win_slices as f64/1e6, (guest_now - win_guest).as_secs_f64()*1e3, win_empty_ns as f64/1e6, loop_marks[0] as f64/1e6, loop_marks[1] as f64/1e6, loop_marks[2] as f64/1e6, loop_marks[3] as f64/1e6);
+                    win_iters = 0; win_empty = 0; win_empty_ns = 0; loop_marks = [0; 4];
+                    win_guest = guest_now; win_slices = 0;
+                    eprintln!("perf-window t={:.1} wall_ms={:.0} frames={} mips={:.1} lift_ms={:.0} jit_ms={:.0} top={list}",
+                        boot_at.elapsed().as_secs_f64(), win_at.elapsed().as_secs_f64()*1e3, frames.saturating_sub(win_frames),
+                        (total + used - win_total) as f64 / (win_at.elapsed().as_secs_f64()*1e6),
+                        (vm_now.0 - win_vm.0) as f64/1e6, (vm_now.2 + vm_now.3 - win_vm.2 - win_vm.3) as f64/1e6);
+                    if !pc_hist.is_empty() {
+                        let mut h: Vec<_> = pc_hist.drain().collect();
+                        h.sort_by(|a, b| b.1.cmp(&a.1));
+                        eprintln!("perf-pc {}", h.iter().take(16).map(|(pc,n)| format!("{}{:08x}:{n}", if pc & 0x8000_0000 != 0 {"lr="} else {""}, pc & 0x7fff_ffff)).collect::<Vec<_>>().join(" "));
+                    }
+                    let mut slots: Vec<_> = bprof.gl_slots.drain().collect();
+                    slots.sort_by(|a, b| b.1.cmp(&a.1));
+                    eprintln!("perf-gl {}", slots.iter().take(8).map(|(s,ns)| format!("{}:{:.1}", s, *ns as f64/1e6)).collect::<Vec<_>>().join(" "));
+                    win_at = Instant::now(); win_vm = vm_now; win_total = total + used; win_frames = frames;
+                }
+            }
             self.usage.finish(used, elapsed);
             total += used;
+            let now = Instant::now();
+            let perf_dt = now.duration_since(last_perf_at);
+            if perf_dt >= std::time::Duration::from_millis(500) {
+                let dt = perf_dt.as_secs_f32();
+                let (lift_hits, lift_misses, image_hits, async_hits, sync_compiles) = self.world.lifts.cache_hit_stats();
+                let (fallback_sources, fallback_hits, fallback_lookups, fallback_native_hits) = self.world.lifts.fallback_stats();
+                let lift_total = lift_hits + lift_misses;
+                let lift_hit_rate = if lift_total > 0 { (lift_hits as f64 * 100.0 / lift_total as f64) as f32 } else { 0.0 };
+                let jit_cached = image_hits + async_hits;
+                let jit_total = jit_cached + sync_compiles;
+                let jit_hit_rate = if jit_total > 0 { (jit_cached as f64 * 100.0 / jit_total as f64) as f32 } else { 0.0 };
+                let fallback_hit_rate = if fallback_lookups > 0 { (fallback_hits as f64 * 100.0 / fallback_lookups as f64) as f32 } else { 0.0 };
+                {
+                    let display = self.world.display.borrow();
+                    let mut frame = display.monitor.lock().unwrap();
+                    let cur_frames = frame.sequence;
+                    frame.perf.active = true;
+                    frame.perf.fps = cur_frames.saturating_sub(last_perf_frames) as f32 / dt;
+                    frame.perf.mips = total.saturating_sub(last_perf_total) as f32 / (dt * 1_000_000.0);
+                    frame.perf.syscalls_per_sec = calls.saturating_sub(last_perf_calls) as f32 / dt;
+                    frame.perf.native_blocks = jit_total;
+                    frame.perf.sync_compiles = sync_compiles;
+                    frame.perf.lift_hits = lift_hits;
+                    frame.perf.lift_misses = lift_misses;
+                    frame.perf.lift_hit_rate = lift_hit_rate;
+                    frame.perf.jit_hit_rate = jit_hit_rate;
+                    frame.perf.fallback_sources = fallback_sources;
+                    frame.perf.fallback_hits = fallback_hits;
+                    frame.perf.fallback_lookups = fallback_lookups;
+                    frame.perf.fallback_hit_rate = fallback_hit_rate;
+                    frame.perf.fallback_native_hits = fallback_native_hits;
+                    frame.perf.processes = ready.len() + 1;
+                    frame.perf.frames = cur_frames;
+                    frame.perf.elapsed_secs = boot_at.elapsed().as_secs_f32();
+                    last_perf_frames = cur_frames;
+                }
+                last_perf_at = now;
+                last_perf_total = total;
+                last_perf_calls = calls;
+                #[cfg(not(windows))]
+                crate::ui::request_redraw();
+            }
+            // iOS 5.1.1 (loader switch): the programmed baseband finishes its reboot.
+            if self.world.modem_apps_reboot_at.get().is_some() {
+                self.pump_modem_reboot();
+            }
+            if !self.world.phoenix_pending_writes.borrow().is_empty() {
+                let now = self.world.clock.elapsed();
+                let mut due = Vec::new();
+                self.world.phoenix_pending_writes.borrow_mut().retain(|item| {
+                    if item.0 <= now {
+                        due.push((item.1.clone(), item.2.clone()));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for (peer, frame) in due {
+                    if let Some(ep) = peer.upgrade() {
+                        let _ = ep.write(&frame);
+                    }
+                }
+            }
             // Periodic locationd thread sample: shows whether its run loop
             // or a dispatch worker is running, blocked, or starving while a
             // QMI reply sits in the ATCS queues.
@@ -838,9 +1393,51 @@ impl Machine {
                 // its previous turn. Poll a full round before sleeping.
                 if quiet_tasks > ready.len() {
                     quiet_tasks = 0;
-                    let idle = Instant::now();
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                    self.world.clock.advance(idle.elapsed());
+                    let stall_before = std::time::Duration::from_nanos(
+                        icicle_vm::boot_profile::STALL_NS.load(Ordering::Relaxed),
+                    );
+                    self.world
+                        .clock
+                        .reconcile_interactive_frame(Instant::now(), stall_before);
+                    let display_on = !self.world.display.borrow().monitor.lock().unwrap().asleep;
+                    let guest_now = self.world.clock.elapsed().as_nanos() as u64;
+                    let until_vblank = self
+                        .rights
+                        .devices
+                        .next_vblank_ns(guest_now, display_on)
+                        .into_iter()
+                        .chain(
+                            ready
+                                .iter()
+                                .filter_map(|m| m.rights.devices.next_vblank_ns(guest_now, display_on)),
+                        )
+                        .min();
+                    let sleep_dur = match until_vblank {
+                        Some(0) => std::time::Duration::ZERO,
+                        Some(ns) => std::time::Duration::from_nanos(ns)
+                            .min(std::time::Duration::from_millis(1)),
+                        None => std::time::Duration::from_millis(1),
+                    };
+                    if !sleep_dur.is_zero() {
+                        let idle = Instant::now();
+                        std::thread::sleep(sleep_dur);
+                        let slept = idle.elapsed();
+                        if bprof.enabled {
+                            bprof.idle_ns += slept.as_nanos() as u64;
+                            loop_marks[3] += slept.as_nanos() as u64;
+                        }
+                        // Advance guest time by the idle sleep (clamped to 250 ms) in
+                        // boot and segmented interactive modes; legacy wall mode uses sync().
+                        self.world
+                            .clock
+                            .idle(slept, std::time::Duration::from_millis(250));
+                        let stall_after = std::time::Duration::from_nanos(
+                            icicle_vm::boot_profile::STALL_NS.load(Ordering::Relaxed),
+                        );
+                        self.world
+                            .clock
+                            .mark_frame_anchor(Instant::now(), stall_after);
+                    }
                 }
                 if let Some(mut next) = ready.pop_front() {
                     self.clear_reservation();
@@ -848,6 +1445,7 @@ impl Machine {
                     ready.push_back(next)
                 }
             }
+            if bprof.enabled { loop_t = Instant::now(); loop_marks[2] += (loop_t - t_tail).as_nanos() as u64; }
         }
         if trace {
             self.report_threads();
@@ -860,7 +1458,7 @@ impl Machine {
             self.vm.cpu.read_pc()
         )
     }
-    fn slice(&mut self, limit: u64, calls: &mut u64, event: &mut impl FnMut(String)) -> Result<()> {
+    fn slice(&mut self, limit: u64, calls: &mut u64, event: &mut impl FnMut(String), bprof: &mut BootProfile) -> Result<()> {
         if self.process.suspended() {
             if self.world.signals.borrow().get(&self.process.pid).is_some_and(|queue| queue.iter().any(|&(_, sig)| sig == 9)) {
                 self.terminate_by_signal(9);
@@ -879,7 +1477,9 @@ impl Machine {
                 return Ok(());
             }
             let start = self.vm.cpu.icount;
+            let t_step = bprof.enabled.then(Instant::now);
             let exit = self.vm.step((limit - start).min(100000));
+            if let Some(t) = t_step { bprof.step_ns += t.elapsed().as_nanos() as u64; }
             self.usage.record(self.threads.tid, self.vm.cpu.icount - start);
             match exit {
                 VmExit::Breakpoint if self.program.ends_with("/DataMigrator") && std::env::var_os("ALUMINA_TRACE_MIGRATION_THROW").is_some() => {
@@ -888,6 +1488,631 @@ impl Machine {
                     let object = reg(&self.vm.cpu, 0);
                     eprintln!("migration throw pc={pc:#x} object={object:#x}");
                     self.trace_stack();
+                    continue;
+                }
+                VmExit::Breakpoint if self.program.ends_with("/CommCenter") && (0x51df1000..0x51df9000).contains(&self.vm.cpu.read_pc()) => {
+                    let pc = self.vm.cpu.read_pc();
+                    let r0 = reg(&self.vm.cpu, 0); let r1 = reg(&self.vm.cpu, 1); let r2 = reg(&self.vm.cpu, 2); let r3 = reg(&self.vm.cpu, 3); let lr = reg(&self.vm.cpu, 14);
+                    let f1c = self.u32(r0 + 0x1c).unwrap_or(0);
+                    let f28 = self.u32(r0 + 0x28).unwrap_or(0);
+                    let b60 = self.read(r0 + 0x60, 1).map(|b| b[0]).unwrap_or(0xff);
+                    let b2c = self.read(r0 + 0x2c, 1).map(|b| b[0]).unwrap_or(0xff);
+                    let b31 = self.read(r0 + 0x31, 1).map(|b| b[0]).unwrap_or(0xff);
+                    let vt = self.u32(r0).unwrap_or(0); let s34 = self.u32(vt + 0x34).unwrap_or(0); let s38 = self.u32(vt + 0x38).unwrap_or(0); let f24 = self.u32(r0 + 0x24).unwrap_or(0); let f18 = self.u32(r0 + 0x18).unwrap_or(0); eprintln!("bb-usblib pc={pc:#x} r0={r0:#x} r1={r1:#x} r2={r2:#x} r3={r3:#x} lr={lr:#x} vt={vt:#x} vt[34]={s34:#x} vt[38]={s38:#x} [+18]={f18:#x} [+1c]={f1c:#x} [+24]={f24:#x} [+28]={f28:#x} [+2c]={b2c:#x} [+31]={b31:#x} [+60]={b60:#x}");
+                    let _ = self.vm.remove_breakpoint(pc); self.vm.step(1); self.vm.add_breakpoint(pc); continue;
+                }
+                VmExit::Breakpoint if self.program.ends_with("/CommCenter") && std::env::var_os("ALUMINA_TRACE_CC_HANDLER").is_some()
+                    && (self.pack.build == "9B206" || self.pack.build == "10B329")
+                    && [0xa3f84u32, 0xe3be4].contains(&(self.vm.cpu.read_pc() as u32)) =>
+                {
+                    let pc = self.vm.cpu.read_pc();
+                    eprintln!("cc-handler-bp HIT pc={pc:#x} r0={:#x} r1={:#x} r2={:#x} (msgType)", reg(&self.vm.cpu, 0), reg(&self.vm.cpu, 1), reg(&self.vm.cpu, 2));
+                    self.trace_stack();
+                    let _ = self.vm.remove_breakpoint(pc);
+                    self.vm.step(1);
+                    self.vm.add_breakpoint(pc);
+                    continue;
+                }
+                VmExit::Breakpoint if self.program.ends_with("/CommCenter") && std::env::var_os("ALUMINA_TRACE_CC_HANDLER").is_some()
+                    && self.pack.build == "9B206" && self.vm.cpu.read_pc() == 0xa3faa =>
+                {
+                    let r0 = reg(&self.vm.cpu, 0); let r2 = reg(&self.vm.cpu, 2); let r1 = reg(&self.vm.cpu, 1);
+                    let vt = self.u32(r0).unwrap_or(0);
+                    let slot = self.u32(vt + 0x30).unwrap_or(0);
+                    let inner = self.u32(r0 + 4).unwrap_or(0);
+                    let inner_vt = self.u32(inner).unwrap_or(0);
+                    // The state machine's self is inner-0x18 (adjustor subs r0,#0x18), so its
+                    // [self+0x80]/[self+0x8c]/[self+0x9c]/[self+b1] are inner+0x68/0x74/0x84/0x99.
+                    let machine = inner.wrapping_sub(0x18);
+                    let state = self.u32(machine + 0x8c).unwrap_or(0);
+                    let flag80 = self.u32(machine + 0x80).unwrap_or(0);
+                    let f9c = self.u32(machine + 0x9c).unwrap_or(0);
+                    let fb1 = self.read(machine + 0xb1, 1).map(|b| b[0]).unwrap_or(0);
+                    let raw = (0..8).map(|i| self.u32(machine + 0x68 + 4 * i).unwrap_or(0)).collect::<Vec<_>>();
+                    eprintln!("cc-handler-state machine={machine:#x} [0x68..0x84]=[{}]", raw.iter().map(|w| format!("{w:#x}")).collect::<Vec<_>>().join(" "));
+                    eprintln!("cc-handler-tail pc=0xa3faa self={r0:#x} state={r1} vtable={vt:#x} [vt+0x30]={slot:#x} r2={r2:#x} inner=[self+4]={inner:#x} vt={inner_vt:#x} machine=[0x80]={flag80:#x} [0x8c]={state:#x} [0x9c]={f9c:#x} [0xb1]={fb1:#x}");
+                    let _ = self.vm.remove_breakpoint(0xa3faa);
+                    self.vm.step(1);
+                    self.vm.add_breakpoint(0xa3faa);
+                    continue;
+                }
+                VmExit::Breakpoint if self.program.ends_with("/CommCenter") && std::env::var_os("ALUMINA_TRACE_CC_HANDLER").is_some()
+                    && self.pack.build == "9B206" && [0xa352cu32, 0xa3540, 0xa3554].contains(&(self.vm.cpu.read_pc() as u32)) =>
+                {
+                    let pc = self.vm.cpu.read_pc() as u32; let r0 = reg(&self.vm.cpu, 0); let r1 = reg(&self.vm.cpu, 1); let r2 = reg(&self.vm.cpu, 2);
+                    let vt = self.u32(r0).unwrap_or(0);
+                    eprintln!("cc-handler-fwd pc={pc:#x} obj={r0:#x} arg={r1} vtable={vt:#x} target={r2:#x}");
+                    let _ = self.vm.remove_breakpoint(u64::from(pc));
+                    self.vm.step(1);
+                    self.vm.add_breakpoint(u64::from(pc));
+                    continue;
+                }
+                VmExit::Breakpoint if self.program.ends_with("/CommCenter") && std::env::var_os("ALUMINA_TRACE_CC_STATE").is_some()
+                    && self.pack.build == "9B206" && [0xe7148u32, 0xea46e, 0xea2b0, 0xea1f2, 0xe95d4, 0xe9414, 0xe8e9c, 0xe9404, 0xe8e94, 0x34220c56, 0xe8ae0, 0xe8b22, 0xe8ac6, 0xe8a96, 0x4deb1c, 0x4deb5c, 0x4decac, 0xe770c, 0xe749a, 0x119f9c, 0x11a10c, 0x119f0e, 0x119f5e, 0x119f14, 0x119f4c, 0x119c8e, 0x119c90, 0x118ea6, 0x118eb2, 0x118f1e, 0x118bd0, 0x118bde, 0x117d76, 0x117db8, 0x71402, 0x6f568, 0x6fb44, 0x7145e, 0x7155c, 0x6fb8a, 0x495110, 0x49513c, 0x4db6dc, 0x4db5cc, 0x4db60c, 0x4db61c, 0x11a0c6, 0x11a0d6, 0x11a10c, 0x1bce8c, 0x1bcc00, 0x4d9d64, 0x4d9cc8, 0x1bcc60, 0x1bcd1c, 0x1bccb6, 0x1bccba, 0x1bccd2, 0x1bb744, 0x1bb83c, 0x1bb878, 0x1bb768, 0x1bb76c, 0x1bb4b8, 0x1bd33c, 0x1bd1b0, 0x1bb83c, 0x1bd264, 0x1bcfe0, 0x1bd2ae, 0x1bd2b2, 0x1bd2f0, 0x1bd426, 0x1bb7f2, 0x1bb7f6, 0x1bb7d4, 0x1bb7e0, 0x1bcc62, 0x1bcc94, 0x1bcc98, 0x4da8f8, 0x4da924, 0x4da92e, 0x4da948, 0x4da954, 0x4d90b6, 0x4d90b8, 0x4d910e, 0x4d9126, 0x4d8ed6, 0x4d8f12, 0x4d8f2e, 0x4d8f3c, 0x4d8f4a, 0x4d8f8c, 0x4d900c, 0x357f1944, 0x357f1812, 0x357f1712, 0x357f1872, 0x357f174a, 0x357f176a, 0x4daa7c, 0x4daa84, 0x66260, 0x66296, 0xea49c, 0xea440, 0x11a0ae, 0x49514c, 0x38a348, 0x38a612, 0x11a31c, 0x119cf0, 0x119cf4, 0x119cfa, 0x119f0e, 0x119f14, 0x4d8e74, 0x4d9194, 0x11a398, 0x4bd6ec, 0x4bd954, 0x4b9e00, 0x4b9ee2, 0x4b9efc, 0x4b8ee2, 0x4b7540, 0x4ba1dc, 0x4ba1ec, 0x4ba22c, 0x4a5a34, 0x49b61c, 0x4d65f8, 0x119940, 0x119b68, 0x4954e0, 0x495d10, 0x4bd998, 0x4bdb06, 0x4bc59c, 0x4bc664, 0x4bbfb4, 0x4b8674, 0x4bc6a0, 0x4bd958, 0x4b1d74, 0x4c6c9c, 0x4b1be0, 0x4b1bf8, 0x4b70e2, 0x4bc778, 0x4bc79e, 0x4bc80c, 0x4c923c, 0x4c90ae, 0x4c9646, 0x4c7a88, 0x4bcd60, 0x4b9214, 0x49dda0, 0x4bae26, 0x4bae46, 0x4bae52, 0x4bae64, 0x4baea4, 0x4bb390, 0x4bb440, 0x4bf7f0, 0x49c8b0, 0x4d76fc, 0x4d94a8, 0x4d9502, 0x4d9530, 0x4d9566, 0x4d95c8, 0x4d95d4, 0x4d9660, 0x4bf828, 0x4bf918, 0x4bfa9e, 0x4baece, 0x4baed0, 0x4b8e22].contains(&(self.vm.cpu.read_pc() as u32)) =>
+                {
+                    let pc = self.vm.cpu.read_pc() as u32; let r0 = reg(&self.vm.cpu, 0); let r1 = reg(&self.vm.cpu, 1);
+                    let obj = match pc { 0xea46e | 0xe95d4 => r0, 0xea1f2 => self.u32(r0).unwrap_or(0), _ => r0 };
+                    let st = self.u32(obj + 0x8c).unwrap_or(0); let b0 = self.read(obj + 0xb0, 1).map(|b| b[0]).unwrap_or(0);
+                    let f80 = self.u32(obj + 0x80).unwrap_or(0); let f7c = self.u32(obj + 0x7c).unwrap_or(0);
+                    let reason = if pc == 0xe9414 { self.string(r1).unwrap_or_default() } else { String::new() };
+                    let count = self.u32(obj + 0xac).unwrap_or(0);
+                    if pc == 0xe9414 || pc == 0xe8e9c { eprintln!("cc-state-bp-caller pc={pc:#x} lr={:#x}", crate::machine::reg(&self.vm.cpu, 14)); self.trace_stack(); }
+                    if pc == 0x71402 || pc == 0x6fb44 {
+                        let r0v = reg(&self.vm.cpu, 0); let r1v = reg(&self.vm.cpu, 1);
+                        let c = |s: &mut Self, v: u32| -> String { s.read(v, 128).map(|b| String::from_utf8_lossy(&b[..b.iter().position(|&x| x==0).unwrap_or(b.len())]).into_owned()).unwrap_or_default() };
+                        if pc == 0x6fb44 {
+                            // r0=map, r1=&key(std::string) : print key data and the map's node count via [map+4].. header
+                            // GCC COW std::string: obj = {char* p}; p-12 = length, p-4 = capacity/refcount
+                            let key_obj = r1v; let data = self.u32(key_obj).unwrap_or(0);
+                            let len = if data > 0x1000 { self.u32(data - 12).unwrap_or(0) } else { 0 };
+                            let key = if len < 256 && data > 0x1000 { self.read(data, len as usize).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default() } else { format!("<data {data:#x} len {len}>") };
+                            eprintln!("cc-mapfind pc=0x6fb44 map={r0v:#x} key={key:?} len={len}");
+                        }
+                        if pc == 0x6fb8a { eprintln!("cc-mapfind-ret pc=0x6fb8a r0={:#x}", reg(&self.vm.cpu, 0)); }
+                        if pc == 0x7145e { eprintln!("cc-cfgopen pc=0x7145e failbit(r4)={:#x}", reg(&self.vm.cpu, 4) & 1); }
+                        else if pc == 0x7155c { let k = reg(&self.vm.cpu, 0); let v = reg(&self.vm.cpu, 1); eprintln!("cc-cfginsert key_obj={k:#x} val_obj={v:#x}"); }
+                        else if pc == 0x71402 { eprintln!("cc-cfgfile pc=0x71402 map={r0v:#x} filename={:?} lr={:#x}", c(self, r1v), reg(&self.vm.cpu, 14)); }
+                        else { eprintln!("cc-mapfind pc=0x6fb44 map={r0v:#x} key={:?}", c(self, r1v)); }
+                        let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue;
+                    }
+                    if pc == 0x117d76 || pc == 0x117db8 {
+                        // libstdc++ std::string: {char* data, size_t len, union{char buf[24]; size_t cap}} — SSO inline at +11 when data==this+11
+                        let hexdump = |s: &mut Self, v: u32, n: usize| -> String {
+                            s.read(v, n).map(|b| b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")).unwrap_or_default()
+                        };
+                        let asc = |s: &mut Self, v: u32, n: usize| -> String {
+                            s.read(v, n).map(|b| String::from_utf8_lossy(&b.iter().map(|&x| if (0x20u8..0x7fu8).contains(&x) { x } else { b'.' }).collect::<Vec<u8>>()).into_owned()).unwrap_or_default()
+                        };
+                        let cstr = |s: &mut Self, v: u32| -> String {
+                            // raw 32 bytes then, if the first word looks like a pointer into guest RAM, the C string there
+                            let head = s.u32(v).unwrap_or(0);
+                            let deref = if head > 0x1000 { format!(" deref={:?}", asc(s, head, 64)) } else { String::new() };
+                            format!("raw=[{}] asc={:?}{}", hexdump(s, v, 32), asc(s, v, 32), deref)
+                        };
+                        let r0v = reg(&self.vm.cpu, 0); let r1v = reg(&self.vm.cpu, 1); let r2v = reg(&self.vm.cpu, 2);
+                        if pc == 0x117d76 {
+                            let fmt = cstr(self, r1v); let tmpl = cstr(self, r2v);
+                            eprintln!("cc-fmt pc=0x117d76 singleton={r0v:#x} fmt={fmt:?} template={tmpl:?}");
+                        } else {
+                            let dict = r0v; let vt = self.u32(dict).unwrap_or(0);
+                            eprintln!("cc-dict pc=0x117db8 dict={dict:#x} vt={vt:#x} fmt={:?} tmpl={:?}", cstr(self, r1v), cstr(self, r2v));
+                        }
+                        let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue;
+                    }
+                    if pc == 0x118bd0 || pc == 0x118bde {
+                        // GCC COW std::string: {char* p}; p-12 = length
+                        let cow = |s: &mut Self, obj: u32| -> String {
+                            let p = s.u32(obj).unwrap_or(0);
+                            if p < 0x1000 { return format!("<p={p:#x}>"); }
+                            let l = s.u32(p - 12).unwrap_or(0);
+                            if l > 512 { return format!("<p={p:#x} len={l}>"); }
+                            s.read(p, l as usize).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
+                        };
+                        let r6 = reg(&self.vm.cpu, 6); let r4 = reg(&self.vm.cpu, 4);
+                        let path = cow(self, r6); let tmpl = cow(self, r4);
+                        let raw = Vec::<u8>::new(); let len = 0usize; let txt = String::new();
+                        let r0v = reg(&self.vm.cpu, 0);
+                        eprintln!("cc-devpath pc={pc:#x} path(r6)={path:?} template(r4)={tmpl:?} r0={r0v:#x}");
+                        let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue;
+                    }
+                    if pc == 0x118ea6 || pc == 0x118eb2 || pc == 0x118f1e {
+                        let sp = reg(&self.vm.cpu, 13); let r0v = reg(&self.vm.cpu, 0);
+                        let path = self.read(sp + 0x14, 128).ok().and_then(|b| b.iter().position(|&x| x == 0).map(|n| String::from_utf8_lossy(&b[..n]).into_owned())).unwrap_or_default();
+                        eprintln!("cc-devopen pc={pc:#x} path={path:?} fd(r0)={r0v:#x}");
+                        let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue;
+                    }
+                    if pc == 0x119c8e || pc == 0x119c90 {
+                        let this = reg(&self.vm.cpu, 0); let vt = self.u32(this).unwrap_or(0); let m = self.u32(vt + 0x20).unwrap_or(0);
+                        let r0v = reg(&self.vm.cpu, 0);
+                        eprintln!("cc-vt20 pc={pc:#x} this={this:#x} vt={vt:#x} method={m:#x} ret(r0)={r0v:#x}");
+                        let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue;
+                    }
+                    if pc == 0x1bb744 || pc == 0x1bb83c || pc == 0x1bb878 || pc == 0x1bb768 || pc == 0x1bb76c {
+                        let r0v = reg(&self.vm.cpu, 0); let r1v = reg(&self.vm.cpu, 1);
+                        let c = |s: &mut Self, v: u32| -> String { s.read(v, 64).map(|b| String::from_utf8_lossy(&b[..b.iter().position(|&x| x==0).unwrap_or(b.len())]).into_owned()).unwrap_or_default() };
+                        let f4c = self.u32(r0v + 0x4c).unwrap_or(0);
+                        let r2v = reg(&self.vm.cpu, 2); let r3v = reg(&self.vm.cpu, 3);
+                        let mut input = String::new();
+                        if pc == 0x1bb768 { for i in 0..4 { if let Ok(w) = self.u32(r1v + 4*i) { input.push_str(&format!("{w:#x} ")); } } }
+                        let slot = self.u32(0x5c559c).unwrap_or(0);
+                        let slot2 = self.u32(0x5c558c).unwrap_or(0);
+                        eprintln!("cc-usbqmi pc={pc:#x} this={r0v:#x} r1={r1v:#x} r2={r2v:#x} r3={r3v:#x} name={:?} [this+0x4c]={f4c:#x} [r1..]={input}createUSBController={slot:#x} exitLowPower={slot2:#x} lr={:#x}", c(self, r1v), reg(&self.vm.cpu, 14));
+                        if pc == 0x1bb76c { let obj = self.u32(r0v + 0x4c).unwrap_or(0); eprintln!("cc-usbqmi-created [this+0x4c]={obj:#x} [+8]={:#x} [+0x1c]={:#x}", self.u32(obj + 8).unwrap_or(0), self.u32(obj + 0x1c).unwrap_or(0)); self.dump_fmap("after-create"); }
+                        let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue;
+                    }
+                    if pc == 0x1bd33c || pc == 0x1bd1b0 || pc == 0x1bb83c || pc == 0x1bd264 || pc == 0x1bcfe0 || pc == 0x1bd2ae || pc == 0x1bd2b2 || pc == 0x1bd2f0 || pc == 0x1bd426 || pc == 0x1bb7f2 || pc == 0x1bb7f6 || pc == 0x1bb7d4 || pc == 0x1bb7e0 || pc == 0x1bcc62 || pc == 0x1bcc94 || pc == 0x1bcc98 {
+                        let r0v = reg(&self.vm.cpu, 0); let r1v = reg(&self.vm.cpu, 1); let lr = reg(&self.vm.cpu, 14);
+                        let ev = if pc == 0x1bd33c { self.u32(r1v).unwrap_or(0xffffffff) } else { 0xffffffff };
+                        let st = self.u32(r0v + 0x108).unwrap_or(0xffffffff); let d4 = self.u32(r0v + 0xd4).unwrap_or(0xffffffff);
+                        let fe = self.u32(r0v + 0x74 + 0x0c).ok().and_then(|p| self.u32(p + 0x2c).ok()).unwrap_or(0xffffffff);
+                        eprintln!("cc-disp pc={pc:#x} this(r0)={r0v:#x} r1={r1v:#x} event={ev:#x} [this+0x108]={st:#x} [+0xd4]={d4:#x} fatal?={fe:#x} lr={lr:#x}");
+                        let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue;
+                    }
+                    if pc == 0x1bb4b8 {
+                        let r0v = reg(&self.vm.cpu, 0);
+                        let words: Vec<String> = (0..16).map(|i| self.u32(r0v + 4*i).map(|w| format!("{w:#x}")).unwrap_or_else(|_| "?".into())).collect();
+                        eprintln!("cc-usbstruct this(r0)={r0v:#x} [0..0x40]=[{}]", words.join(" "));
+                        let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue;
+                    }
+                    if matches!(pc, 0x11a31c | 0x119cf0 | 0x119cf4 | 0x119cfa | 0x119f0e | 0x119f14 | 0x11a0ae | 0x4d8e74 | 0x4d9194 | 0x11a398) {
+                        // 0x11a31c: vt[+0x10] "next stage" (first stage's starter is whoever calls it);
+                        // 0x119cf0: stage calls vt[+0x28](this, &desc); 0x119cf4: ctx = 0x4954a4(&desc) return;
+                        // 0x11a398: vt[+0x18] installs a block into [this+0x18].
+                        let r0v = reg(&self.vm.cpu, 0); let r1v = reg(&self.vm.cpu, 1); let r2v = reg(&self.vm.cpu, 2); let r3v = reg(&self.vm.cpu, 3); let lrv = reg(&self.vm.cpu, 14);
+                        let vt = if r0v > 0x1000 { self.u32(r0v).unwrap_or(0) } else { 0 };
+                        let mut w = |b: u32, o: u32| self.u32(b.wrapping_add(o)).map(|v| format!("{o:#x}:{v:#x}")).unwrap_or_else(|_| format!("{o:#x}:?"));
+                        let vtf: Vec<String> = if vt > 0x1000 { [0x8u32, 0xc, 0x10, 0x18, 0x20, 0x24, 0x28].iter().map(|o| w(vt, *o)).collect() } else { Vec::new() };
+                        let desc: Vec<String> = if pc == 0x119cf0 && r1v > 0x1000 { [0x0u32, 0x4, 0x8, 0xc].iter().map(|o| w(r1v, *o)).collect() } else { Vec::new() };
+                        let ctxf: Vec<String> = if pc == 0x119cf4 && r0v > 0x1000 { [0x0u32, 0x4, 0x8, 0xc].iter().map(|o| w(r0v, *o)).collect() } else { Vec::new() };
+                        let obj: Vec<String> = if pc == 0x11a398 && r0v > 0x1000 { [0x0u32, 0x4, 0x8, 0xc, 0x10, 0x14, 0x18, 0x1c].iter().map(|o| w(r0v, *o)).collect() } else { Vec::new() };
+                        let now = self.world.clock.elapsed().as_millis();
+                        eprintln!("cc-stage ms={now} pc={pc:#x} r0={r0v:#x} r1={r1v:#x} r2={r2v:#x} r3={r3v:#x} vt={vt:#x} vt=[{}] desc=[{}] ctx=[{}] obj=[{}] lr={lrv:#x}", vtf.join(" "), desc.join(" "), ctxf.join(" "), obj.join(" "));
+                        if pc == 0x11a31c || pc == 0x11a398 { self.trace_stack(); }
+                        let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue;
+                    }
+                    if matches!(pc, 0x4bd6ec | 0x4bd954 | 0x4b9e00 | 0x4b9ee2 | 0x4b9efc | 0x4b8ee2 | 0x4b7540 | 0x4ba1dc | 0x4ba1ec | 0x4ba22c | 0x4a5a34 | 0x49b61c | 0x4d65f8 | 0x119940 | 0x119b68 | 0x4954e0 | 0x495d10 | 0x4bd998 | 0x4bdb06 | 0x4bc59c | 0x4bc664 | 0x4bbfb4 | 0x4b8674 | 0x4bc6a0 | 0x4bd958 | 0x4b1d74 | 0x4c6c9c | 0x4b1be0 | 0x4b1bf8 | 0x4b70e2 | 0x4bc778 | 0x4bc79e | 0x4bc80c | 0x4c923c | 0x4c90ae | 0x4c9646 | 0x4c7a88 | 0x4bcd60 | 0x4b9214 | 0x49dda0 | 0x4bae26 | 0x4bae46 | 0x4bae52 | 0x4bae64 | 0x4baea4 | 0x4bb390 | 0x4bb440 | 0x4bf7f0 | 0x49c8b0 | 0x4d76fc | 0x4d94a8 | 0x4d9502 | 0x4d9530 | 0x4d9566 | 0x4d95c8 | 0x4d95d4 | 0x4d9660 | 0x4bf828 | 0x4bf918 | 0x4bfa9e | 0x4baece | 0x4baed0 | 0x4b8e22) {
+                        // Firmware-stage "first stage" path (read-only dumps): 0x4bd6ec "Querying info at
+                        // stage", 0x4b9e00 "Preparing first stage" (+0xc/+0x10/+0x14 member tables),
+                        // 0x4b9ee2 power-on result, 0x4b9efc wait argument, 0x4b8ee2 wait result,
+                        // 0x4a5a34 "Connecting to Loader" client, 0x49b61c ETLD send, 0x4d65f8 transport,
+                        // 0x4ba1dc/0x4ba1ec/0x4ba22c query results, 0x4bd954 getter return,
+                        // 0x119940/0x119b68 the stage's log helpers (codes and objects).
+                        let r0v = reg(&self.vm.cpu, 0); let r1v = reg(&self.vm.cpu, 1); let r2v = reg(&self.vm.cpu, 2); let r3v = reg(&self.vm.cpu, 3); let lrv = reg(&self.vm.cpu, 14);
+                        let now = self.world.clock.elapsed().as_millis();
+                        let members = if pc == 0x4b9e00 { [(0xcu32, 0x14u32), (0x10, 0x20), (0x14, 0x40)].iter().map(|&(off, _)| (off, self.u32(r0v + off).unwrap_or(0))).collect::<Vec<_>>() } else { Vec::new() };
+                        let members = members.iter().map(|&(off, m)| (off, m, self.u32(m).unwrap_or(0))).collect::<Vec<_>>();
+                        let fdp = if pc == 0x4d65f8 { self.u32(r0v + 0x18).unwrap_or(0) } else { 0 };
+                        let mut words = |b: u32, n: usize| -> String { (0..n).map(|i| self.u32(b.wrapping_add(4 * i as u32)).map(|v| format!("{v:#x}")).unwrap_or_else(|_| "?".into())).collect::<Vec<_>>().join(" ") };
+                        let this_words = if pc == 0x4bd6ec || pc == 0x4b9e00 { words(r0v, 24) } else { String::new() };
+                        let member_words = members.iter().map(|&(off, _, vt)| (off, if vt > 0x1000 { words(vt, 32) } else { String::new() })).collect::<Vec<_>>();
+                        let client_words = if pc == 0x4a5a34 { words(r0v, 6) } else { String::new() };
+                        let transport_words = if pc == 0x4d65f8 { words(r0v, 8) } else { String::new() };
+                        let fd_words = if fdp > 0x1000 { words(fdp, 4) } else { String::new() };
+                        let log_words = if (pc == 0x119940 || pc == 0x119b68) && r1v > 0x1000 { words(r1v, 8) } else { String::new() };
+                        let mut stdstr = |b: u32| -> String { match (self.u32(b), self.u32(b + 4)) { (Ok(p), Ok(l)) if l > 0 && l < 256 && p > 0x1000 => format!("{:?}", self.read(p, l as usize).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()), _ => String::new() } };
+                        let s28 = if pc == 0x4bd6ec || pc == 0x4b9e00 { stdstr(r0v + 0x28) } else { String::new() };
+                        let s2c = if pc == 0x4bd6ec || pc == 0x4b9e00 { stdstr(r0v + 0x2c) } else { String::new() };
+                        // The stage log helpers take (self, obj, level). Decode a CFString text, else a
+                        // CFError {isa, rc, domain CFString*, code, userInfo}. 0x4954e0 (CFError wrap)
+                        // gets r0 = BBU code and r1 = the C string of its name; 0x495d10 maps a code.
+                        let obj_text = if (pc == 0x119940 || pc == 0x119b68) && r1v > 0x1000 {
+                            let text = match (self.u32(r1v + 8), self.u32(r1v + 12)) { (Ok(q), Ok(l)) if l > 0 && l < 256 && q > 0x1000 => self.read(q, l as usize).map(|x| String::from_utf8_lossy(&x).into_owned()).unwrap_or_default(), _ => String::new() };
+                            if !text.is_empty() { text } else {
+                                let domain = self.u32(r1v + 8).unwrap_or(0);
+                                let dtext = match (self.u32(domain + 8), self.u32(domain + 12)) { (Ok(q), Ok(l)) if l > 0 && l < 256 && q > 0x1000 => self.read(q, l as usize).map(|x| String::from_utf8_lossy(&x).into_owned()).unwrap_or_default(), _ => String::new() };
+                                format!("CFError domain={dtext:?} code={:#x}", self.u32(r1v + 0xc).unwrap_or(0))
+                            }
+                        } else { String::new() };
+                        let name_cstr = if pc == 0x4954e0 && r1v > 0x1000 { self.read(r1v, 96).map(|b| String::from_utf8_lossy(&b[..b.iter().position(|&x| x == 0).unwrap_or(b.len())]).into_owned()).unwrap_or_default() } else { String::new() };
+                        if pc == 0x4954e0 || pc == 0x495d10 { eprintln!("cc-fs-bbucode pc={pc:#x} code={r0v:#x} name={name_cstr:?} lr={lrv:#x}"); }
+                        eprintln!("cc-fs ms={now} pc={pc:#x} r0={r0v:#x} r1={r1v:#x} r2={r2v:#x} r3={r3v:#x} lr={lrv:#x}");
+                        if !this_words.is_empty() { eprintln!("cc-fs-obj this=[{this_words}] +0x28={s28:?} +0x2c={s2c:?}"); }
+                        for (off, m, vt) in &members { let w = member_words.iter().find(|(o, _)| o == off).map(|(_, w)| w.clone()).unwrap_or_default(); eprintln!("cc-fs-member +{off:#x}={m:#x} vt={vt:#x} vt=[{w}]"); }
+                        // BBUFileDataSource("zip file: CFData"): 0x4b1be0 has r0 = CFDataGetLength, r3 = CFDataGetBytePtr;
+                        // 0x4b1bf8 has r0 = the data source opened for the "<len>+<ptr>" name (0 = open failed);
+                        // 0x4b70e2 has r0 = the handler's open result.
+                        if pc == 0x4b1be0 { eprintln!("cc-fs-fwdata len={r0v:#x} ptr={r3v:#x}"); }
+                        if pc == 0x4b1bf8 { eprintln!("cc-fs-fwdata source={r0v:#x}"); }
+                        if pc == 0x4b70e2 { eprintln!("cc-fs-fwdata handler-open r0={r0v:#x} name={:?}", self.read(r1v, 48).map(|b| String::from_utf8_lossy(&b[..b.iter().position(|&x| x == 0).unwrap_or(b.len())]).into_owned()).unwrap_or_default()); }
+                        if pc == 0x4a5a34 { eprintln!("cc-fs-client [{client_words}] arg(r1)={r1v:#x} cb(r2)={r2v:#x}"); }
+                        // 0x4c923c "Sending %u Images" (r2 = count), 0x4c90ae the per-image descriptor
+                        // (r8: +4 type, +8 name), 0x4c9646 the restore-mode Hello wait, 0x4c7a88 the
+                        // Maverick (personalization) protocol start.
+                        // 0x49dda0 throws a BBU error (r1 = code) for the ETL layer: lr names the site.
+                        if pc == 0x49dda0 { eprintln!("cc-fs-throw code={r1v:#x} arg(r0)={r0v:#x} lr={lrv:#x}"); self.trace_stack(); }
+                        // "Preparing Initial stage" after the second stage: transport results and the
+                        // provisioning-state checks that follow (0x4bae46 vt[0x74], 0x4b972c, vt[0x90]).
+                        // ETL transport binding: 0x4bf7f0 (BBUEURCommunication ready check, r1 = transport),
+                        // 0x4d94a8 (device added, r0 = transport): dump the device context the
+                        // transport carries (ctx = [transport+0x18]: +0x10 vendor, +0x30 requested
+                        // locationID, +0x7c/+0x7e bound PID/VID, +0xd0 selected device, +0x4c flags).
+                        if matches!(pc, 0x4bf7f0 | 0x4d94a8 | 0x4d76fc | 0x4d9660) {
+                            let transport = if pc == 0x4bf7f0 { r1v } else { r0v };
+                            let ctx = self.u32(transport + 0x18).unwrap_or(0);
+                            let ctxf: Vec<String> = [0x10u32, 0x30, 0x4c, 0x71, 0x7c, 0x7e, 0xd0].iter().map(|o| self.u32(ctx.wrapping_add(*o)).map(|v| format!("{v:#x}")).unwrap_or_else(|_| "?".into())).collect();
+                            eprintln!("cc-fs-tu pc={pc:#x} transport={transport:#x} ctx={ctx:#x} [vendor loc flags valid pid vid selected]=[{}]", ctxf.join(" "));
+                        }
+                        if matches!(pc, 0x4d9502 | 0x4d9530 | 0x4d9566 | 0x4d95c8 | 0x4d95d4 | 0x49c8b0 | 0x4bf828 | 0x4baed0 | 0x4b8e22) {
+                            let r8v = reg(&self.vm.cpu, 8);
+                            eprintln!("cc-fs-bind pc={pc:#x} r0={r0v:#x} r1={r1v:#x} r2={r2v:#x} r3={r3v:#x} r8={r8v:#x} lr={lrv:#x}");
+                        }
+                        if matches!(pc, 0x4bae46 | 0x4bae52 | 0x4bae64) {
+                            let obj = self.u32(r0v + 0x38).ok();
+                            let p98 = self.u32(r0v + 0x98).ok();
+                            eprintln!("cc-fs-initial pc={pc:#x} r0={r0v:#x} [r0+0x38]={obj:?} [r0+0x98]={p98:?}");
+                        }
+                        if pc == 0x4c90ae {
+                            let r8v = reg(&self.vm.cpu, 8);
+                            let kind = self.u32(r8v + 4).unwrap_or(0);
+                            let namep = self.u32(r8v + 8).unwrap_or(0);
+                            let name = self.read(namep, 64).map(|b| String::from_utf8_lossy(&b[..b.iter().position(|&x| x == 0).unwrap_or(b.len())]).into_owned()).unwrap_or_default();
+                            eprintln!("cc-fs-image desc(r8)={r8v:#x} type={kind:#x} name={name:?}");
+                        }
+                        if pc == 0x4d65f8 { eprintln!("cc-fs-transport [{transport_words}] [+0x18]={fdp:#x} [{fd_words}]"); }
+                        if pc == 0x119940 || pc == 0x119b68 { eprintln!("cc-fs-log self={r0v:#x} obj={r1v:#x} level={r2v:#x} [{log_words}] str={obj_text:?}"); }
+                        let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue;
+                    }
+                    if matches!(pc, 0x38a348 | 0x38a612) {
+                        // 0x38a348: message handler whose error-code table (0x38a5c0) schedules the
+                        // firmware job 0x119c68 for 0xe0114002; 0x38a612 is the table dispatch with r2 = code.
+                        let r0v = reg(&self.vm.cpu, 0); let r1v = reg(&self.vm.cpu, 1); let r2v = reg(&self.vm.cpu, 2); let r3v = reg(&self.vm.cpu, 3); let lrv = reg(&self.vm.cpu, 14);
+                        let mut f = |b: u32, offs: &[u32]| -> Vec<String> {
+                            offs.iter().map(|o| self.u32(b.wrapping_add(*o)).map(|v| format!("{o:#x}:{v:#x}")).unwrap_or_else(|_| format!("{o:#x}:?"))).collect()
+                        };
+                        let msg = if pc == 0x38a612 { r3v } else { r0v };
+                        let mf = if msg < 0x1000 { Vec::new() } else { f(msg, &[0x0, 0x4, 0x8, 0xc, 0x10, 0x14, 0x18, 0x1c, 0x20, 0x24, 0x28, 0x2c]) };
+                        eprintln!("cc-bberr pc={pc:#x} r0={r0v:#x} r1={r1v:#x} r2={r2v:#x} r3={r3v:#x} msg={msg:#x} [{}] lr={lrv:#x}", mf.join(" "));
+                        if pc == 0x38a348 { self.trace_stack(); }
+                        let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue;
+                    }
+                    if matches!(pc, 0x66260 | 0x66296 | 0xea49c | 0xea440 | 0x11a0ae | 0x49514c) {
+                        // 0x66260: ATCSTextConverter code parser; 0x66296: the 0x7F -> [obj+0xb0]=1 write.
+                        // 0xea440/0xea49c: the 7->8 and state-8 handlers. 0x11a0ae: the boot job's
+                        // CFRelease of its loader context; 0x49514c: that context's finalize.
+                        let sp = reg(&self.vm.cpu, 13);
+                        let ctx = if pc == 0x11a0ae { self.u32(sp.wrapping_add(0x28)).unwrap_or(0) } else { reg(&self.vm.cpu, 0) };
+                        let mut f = |b: u32, offs: &[u32]| -> Vec<String> {
+                            offs.iter().map(|o| self.u32(b.wrapping_add(*o)).map(|v| format!("{o:#x}:{v:#x}")).unwrap_or_else(|_| format!("{o:#x}:?"))).collect()
+                        };
+                        let cf = if ctx == 0 { Vec::new() } else { f(ctx, &[0x0, 0x4, 0x8, 0xc]) };
+                        let now = self.world.clock.elapsed().as_millis();
+                        eprintln!("cc-at-signal ms={now} pc={pc:#x} r0={:#x} r1={:#x} r2={:#x} r3={:#x} ctx={ctx:#x} [{}] lr={:#x}", reg(&self.vm.cpu, 0), reg(&self.vm.cpu, 1), reg(&self.vm.cpu, 2), reg(&self.vm.cpu, 3), cf.join(" "), reg(&self.vm.cpu, 14));
+                        let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue;
+                    }
+                    if matches!(pc, 0x357f1944 | 0x357f1812 | 0x357f1712 | 0x357f1872 | 0x357f174a | 0x357f176a) {
+                        // dsc USBQMIInterface::connectInterface (0x357f1944) and its iterator drains:
+                        // 0x357f1812 stores the extra-match count, 0x357f1712 is the terminate-callback
+                        // check, 0x357f1872 the processInterface result, 0x357f174a/0x357f176a the disconnect branch.
+                        let this = reg(&self.vm.cpu, 5);
+                        let mut f = |b: u32, offs: &[u32]| -> Vec<String> {
+                            offs.iter().map(|o| self.u32(b.wrapping_add(*o)).map(|v| format!("{o:#x}:{v:#x}")).unwrap_or_else(|_| format!("{o:#x}:?"))).collect()
+                        };
+                        let tf = f(this, &[0x8, 0x1c, 0x64]);
+                        eprintln!("cc-dsc-conn pc={pc:#x} r0={:#x} r1={:#x} r2={:#x} r3={:#x} this={this:#x} [{}] lr={:#x}", reg(&self.vm.cpu, 0), reg(&self.vm.cpu, 1), reg(&self.vm.cpu, 2), reg(&self.vm.cpu, 3), tf.join(" "), reg(&self.vm.cpu, 14));
+                        let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue;
+                    }
+                    if matches!(pc, 0x4d8ed6 | 0x4d8f12 | 0x4d8f2e | 0x4d8f3c | 0x4d8f4a | 0x4d8f8c | 0x4d900c) {
+                        // ATCS attach 0x4d8e74: table entry = [ctrl+0x20] + idx*0xe8 (idx = [[ctrl+0x24]+0x10]);
+                        // +0x2c expected bInterfaceNumber (-1 = any), +0x30 expected locationID (-1 = any); then 0x4d887c, then Open.
+                        let sp = reg(&self.vm.cpu, 13); let r0v = reg(&self.vm.cpu, 0); let r10 = reg(&self.vm.cpu, 10); let r11 = reg(&self.vm.cpu, 11); let r6v = reg(&self.vm.cpu, 6); let r4v = reg(&self.vm.cpu, 4);
+                        let entry = r10.wrapping_add(r11.wrapping_mul(0xe8));
+                        let mut f = |b: u32, offs: &[u32]| -> Vec<String> {
+                            offs.iter().map(|o| self.u32(b.wrapping_add(*o)).map(|v| format!("{o:#x}:{v:#x}")).unwrap_or_else(|_| format!("{o:#x}:?"))).collect()
+                        };
+                        let ef = f(entry, &[0x0, 0x4, 0x8, 0xc, 0x10, 0x14, 0x18, 0x1c, 0x20, 0x24, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x3c]);
+                        let spf = f(sp, &[0x8, 0xc, 0x10, 0x14]);
+                        eprintln!("cc-atcs-if3 pc={pc:#x} r0={r0v:#x} r4={r4v:#x} r6={r6v:#x} idx={r11:#x} table={r10:#x} entry={entry:#x} entry=[{}] sp=[{}] lr={:#x}", ef.join(" "), spf.join(" "), reg(&self.vm.cpu, 14));
+                        let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue;
+                    }
+                    if matches!(pc, 0x4da8f8 | 0x4da924 | 0x4da92e | 0x4da948 | 0x4da954 | 0x4d90b6 | 0x4d90b8 | 0x4d910e | 0x4d9126) {
+                        // ATCS 0x4da828: after QueryInterface for kIOUSBInterfaceInterfaceID. IODestroyPlugInInterface
+                        // runs at 0x4da8f8, then [out+0x38] (GetDeviceProduct) and [out+0x34] (GetDeviceVendor)
+                        // are read from IOUSBLib's cached fields, gated on the started byte at A+0x60.
+                        let sp = reg(&self.vm.cpu, 13); let obj = if pc >= 0x4d9000 { self.u32(sp.wrapping_add(8)).unwrap_or(0) } else { reg(&self.vm.cpu, 4) }; let r0v = reg(&self.vm.cpu, 0);
+                        let out = if pc >= 0x4d9000 { self.u32(obj.wrapping_add(0x14)).unwrap_or(0) } else { self.u32(obj + 0x14).unwrap_or(0) };
+                        let ppv = self.u32(sp + 0x44).unwrap_or(0);
+                        let base = if pc == 0x4da8f8 { ppv } else { out }; let r2v = reg(&self.vm.cpu, 2);
+                        let a = if pc == 0x4d90b6 { let o = self.u32(obj.wrapping_add(0x14)).unwrap_or(0); self.u32(o.wrapping_add(4)).unwrap_or(0) } else { self.u32(base.wrapping_add(4)).unwrap_or(0) };
+                        let mut f = |b: u32, offs: &[u32]| -> Vec<String> {
+                            offs.iter().map(|o| self.u32(b.wrapping_add(*o)).map(|v| format!("{o:#x}:{v:#x}")).unwrap_or_else(|_| format!("{o:#x}:?"))).collect()
+                        };
+                        let basef = f(base, &[0x0, 0x4, 0x8, 0xc]);
+                        let af = f(a, &[0x0, 0x4, 0xc, 0x10, 0x14, 0x18, 0x1c, 0x20, 0x24, 0x28, 0x2c, 0x31, 0x36, 0x38, 0x60]);
+                        let ob = f(obj, &[0x8, 0xc]);
+                        eprintln!("cc-atcs-if3 pc={pc:#x} r0={r0v:#x} r2={r2v:#x} obj={obj:#x} base={base:#x} A={a:#x} base=[{}] A=[{}] obj=[{}] lr={:#x} sp8={:#x}", basef.join(" "), af.join(" "), ob.join(" "), reg(&self.vm.cpu, 14), self.u32(sp.wrapping_add(8)).unwrap_or(0));
+                        let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue;
+                    }
+                    if pc == 0x1bce8c || pc == 0x1bcc00 || pc == 0x4d9d64 || pc == 0x4d9cc8 {
+                        let this = reg(&self.vm.cpu, 4);
+                        let sp = reg(&self.vm.cpu, 13);
+                        let sp = reg(&self.vm.cpu, 13);
+                        let (f_d4, f_ec, f_108, f_cc) = (self.u32(this + 0xd4).unwrap_or(0), self.u32(this + 0xec).unwrap_or(0), self.u32(this + 0x108).unwrap_or(0), self.u32(this + 0xcc).unwrap_or(0));
+                        let (s8, s_c) = (self.u32(sp + 8).unwrap_or(0), self.u32(sp + 0xc).unwrap_or(0));
+                        let (r0v, lr) = (reg(&self.vm.cpu, 0), reg(&self.vm.cpu, 14));
+                        eprintln!("cc-atcs pc={pc:#x} this(r0)={r0v:#x} r4={this:#x} lr={lr:#x} [+0xd4]={f_d4:#x} [+0xec]={f_ec:#x} [+0x108]={f_108:#x} [+0xcc]={f_cc:#x} [sp+8]={s8:#x} [sp+0xc]={s_c:#x}");
+                        if pc == 0x4d9cc8 { self.dump_fmap("at-open"); }
+                        self.trace_stack();
+                        let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue;
+                    }
+                    if pc == 0x11a0c6 || pc == 0x11a0d6 || pc == 0x11a10c {
+                        let r6 = reg(&self.vm.cpu, 6); let vt = self.u32(r6).unwrap_or(0); let vt24 = self.u32(vt + 0x24).unwrap_or(0);
+                        eprintln!("cc-exit pc={pc:#x} r6(this)={r6:#x} vt24={vt24:#x} r11={:#x} r4={:#x} r10={:#x} [sp+0x20]={:#x} r0={:#x}", reg(&self.vm.cpu, 11), reg(&self.vm.cpu, 4), reg(&self.vm.cpu, 10), self.u32(reg(&self.vm.cpu, 13) + 0x20).unwrap_or(0), reg(&self.vm.cpu, 0));
+                        let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue;
+                    }
+                    if pc == 0x4db60c || pc == 0x4db61c {
+                        // CFDictionaryCreate(alloc, keys=r1, values=r2, count=r3, cb) / CreateCopy(alloc, other=r1)
+                        let keys = reg(&self.vm.cpu, 1); let count = reg(&self.vm.cpu, 3) as usize;
+                        let mut names = Vec::new();
+                        if pc == 0x4db60c && count < 32 {
+                            for n in 0..count {
+                                let k = self.u32(keys + 4 * n as u32).unwrap_or(0);
+                                let kp = self.u32(k + 8).unwrap_or(0); let kl = self.u32(k + 12).unwrap_or(0);
+                                if kl > 0 && kl < 48 && kp > 0x1000 { if let Ok(kb) = self.read(kp, kl as usize) { names.push(String::from_utf8_lossy(&kb).into_owned()); } }
+                            }
+                        } else if pc == 0x4db61c {
+                            names.push(format!("<copy of dict {keys:#x} count={}>", self.u32(keys + 8).unwrap_or(0)));
+                        }
+                        if names.iter().any(|k| k == "firmwareData" || k == "DebugArgs" || k == "BootMode" || k == "queryInfo") {
+                            eprintln!("cc-dictcreate keys={names:?} lr={:#x}", reg(&self.vm.cpu, 14));
+                        }
+                        let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue;
+                    }
+                    if pc == 0x4db6dc || pc == 0x4db5cc {
+                        // CFDictionarySetValue(theDict=r0, key=r1, value=r2): only the startup-table keys
+                        let key = reg(&self.vm.cpu, 1); let val = reg(&self.vm.cpu, 2);
+                        let kp = self.u32(key + 8).unwrap_or(0); let kl = self.u32(key + 12).unwrap_or(0);
+                        if kl > 0 && kl < 48 && kp > 0x1000 {
+                            if let Ok(kb) = self.read(kp, kl as usize) {
+                                let ks = String::from_utf8_lossy(&kb).into_owned();
+                                if ["queryInfo", "firmwareData", "DebugArgs", "EraseEFS", "BootMode", "DisallowFusiing", "performNextStage"].iter().any(|k| ks == *k) {
+                                    let visa = self.u32(val).unwrap_or(0);
+                                    eprintln!("cc-dictset key={ks:?} value={val:#x} visa={visa:#x} lr={:#x} dict={:#x}", reg(&self.vm.cpu, 14), reg(&self.vm.cpu, 0));
+                                }
+                            }
+                        }
+                        let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue;
+                    }
+                    if pc == 0x495110 || pc == 0x49513c {
+                        // lookup(table=r0, key=r1): dump the table object, its inner object and the method it will call
+                        let tbl = reg(&self.vm.cpu, 0); let key = reg(&self.vm.cpu, 1);
+                        let vt = self.u32(tbl).unwrap_or(0); let inner = self.u32(tbl + 8).unwrap_or(0);
+                        let ivt = self.u32(inner).unwrap_or(0); let m10 = self.u32(ivt + 0x10).unwrap_or(0);
+                        let w = (0..8).map(|i| self.u32(tbl + 4 * i).unwrap_or(0)).collect::<Vec<_>>();
+                        let iw = (0..8).map(|i| self.u32(inner + 4 * i).unwrap_or(0)).collect::<Vec<_>>();
+                        let kptr = self.u32(key + 8).unwrap_or(0); let klen = self.u32(key + 12).unwrap_or(0);
+                        let ktxt = if klen < 64 { self.read(kptr, klen as usize).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default() } else { String::new() };
+                        eprintln!("cc-qtable pc={pc:#x} table={tbl:#x} words=[{}] vt={vt:#x} inner={inner:#x} iwords=[{}] ivt={ivt:#x} method10={m10:#x} key={key:?}", w.iter().map(|x| format!("{x:#x}")).collect::<Vec<_>>().join(" "), iw.iter().map(|x| format!("{x:#x}")).collect::<Vec<_>>().join(" "));
+                        if pc == 0x495110 {
+                            let vts = (0..16).map(|k| self.u32(vt + 4 * k).unwrap_or(0)).collect::<Vec<_>>();
+                            let ivts = (0..16).map(|k| self.u32(ivt + 4 * k).unwrap_or(0)).collect::<Vec<_>>();
+                            eprintln!("cc-qtable-vt table.vt=[{}] inner.vt=[{}]", vts.iter().map(|x| format!("{x:#x}")).collect::<Vec<_>>().join(" "), ivts.iter().map(|x| format!("{x:#x}")).collect::<Vec<_>>().join(" "));
+                            // dump inner object bytes 0..0x40 as words
+                            let iw2 = (0..16).map(|k| self.u32(inner + 4 * k).unwrap_or(0)).collect::<Vec<_>>();
+                            eprintln!("cc-qtable-inner inner=[{}]", iw2.iter().map(|x| format!("{x:#x}")).collect::<Vec<_>>().join(" "));
+                        }
+                        if pc == 0x495110 && inner > 0x1000 {
+                            let buckets = self.u32(inner + 0xc).unwrap_or(0);
+                            let bw = (0..40).map(|k| self.u32(buckets + 4 * k).unwrap_or(0)).collect::<Vec<_>>();
+                            eprintln!("cc-qtable-buckets inner={inner:#x} count={} buckets={buckets:#x} [{}]", self.u32(inner + 8).unwrap_or(0), bw.iter().map(|x| format!("{x:#x}")).collect::<Vec<_>>().join(" "));
+                            for (k, &w) in bw.iter().enumerate() {
+                                if w < 0x1000 { continue; }
+                                if let (Ok(ptr), Ok(len)) = (self.u32(w + 8), self.u32(w + 12)) {
+                                    if len > 0 && len < 64 && ptr > 0x1000 {
+                                        if let Ok(b) = self.read(ptr, len as usize) { if let Ok(t) = std::str::from_utf8(&b) { eprintln!("cc-qtable-key[{k}] {w:#x} = {t:?}"); } }
+                                    }
+                                }
+                            }
+                        }
+                            let buckets = self.u32(inner + 0xc).unwrap_or(0); if let Ok(keys_arr) = self.u32(buckets + 0x1c) { if let Ok(vals_arr) = self.u32(buckets + 0x20) {
+                                for n in 0..6 {
+                                    let k = self.u32(keys_arr + 4 * n).unwrap_or(0); let v = self.u32(vals_arr + 4 * n).unwrap_or(0);
+                                    let ks = if k > 0x1000 { self.u32(k + 8).ok().zip(self.u32(k + 12).ok()).and_then(|(p, l)| if l < 64 { self.read(p, l as usize).ok().map(|b| String::from_utf8_lossy(&b).into_owned()) } else { None }).unwrap_or_default() } else { String::new() };
+                                    let isa = self.u32(v).unwrap_or(0);
+                                    let vt = self.read(v + 8, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+                                    eprintln!("cc-qtable-entry[{n}] key={ks:?} value={v:#x} isa={isa:#x} [+8]={vt:#x}");
+                                }
+                            } }
+                        let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue;
+                    }
+                    if pc == 0x119f0e || pc == 0x119f5e || pc == 0x119f14 || pc == 0x119f4c {
+                        let r0v = reg(&self.vm.cpu, 0); let r1v = reg(&self.vm.cpu, 1); let sp = reg(&self.vm.cpu, 13);
+                        let tbl = self.u32(sp + 0x28).unwrap_or(0); let o5c = self.u32(sp + 0x5c).unwrap_or(0); let o60 = self.u32(sp + 0x60).unwrap_or(0);
+                        let now = self.world.clock.elapsed().as_millis();
+                        eprintln!("cc-lookup ms={now} pc={pc:#x} r0(table)={r0v:#x} r1(key)={r1v:#x} [sp+0x28]={tbl:#x} [sp+0x5c]={o5c:#x} [sp+0x60]={o60:#x}");
+                        if pc == 0x119f0e {
+                            let cf = |s: &mut Self, v: u32| -> String {
+                                let ptr = s.u32(v + 8).unwrap_or(0); let len = s.u32(v + 12).unwrap_or(0);
+                                if len > 0 && len < 64 && ptr > 0x1000 { s.read(ptr, len as usize).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default() } else { format!("<not CFString ptr={ptr:#x} len={len}>") }
+                            };
+                            eprintln!("cc-lookup-key r8key={:?} r5={:#x}", cf(self, r1v), reg(&self.vm.cpu, 5));
+                            if (pc == 0x119f14 || pc == 0x119f4c) && o5c > 0x1000 && o60 > 0x1000 {
+                                let cfstr_isa = self.u32(0x5dcb40).unwrap_or(0);
+                                let dict = self.u32(sp + 0x24).unwrap_or(0); let dict_isa = if dict > 0x1000 { self.u32(dict).unwrap_or(0) } else { 0 };
+                                for (name, o) in [("[sp+0x5c]", o5c), ("[sp+0x60]", o60)] {
+                                    let isa = self.u32(o).unwrap_or(0);
+                                    let kind = if isa == cfstr_isa { "CFString" } else if isa == dict_isa { "CFDictionary" } else { "other" };
+                                    let p = self.u32(o + 8).unwrap_or(0); let l = self.u32(o + 12).unwrap_or(0);
+                                    let cf = if l > 0 && l < 256 && p > 0x1000 { self.read(p, l as usize).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default() } else { String::new() };
+                                    let sp_ = self.u32(o).unwrap_or(0); let sl = self.u32(o + 4).unwrap_or(0);
+                                    let ss = if sl < 256 && sp_ > 0x1000 { self.read(sp_, sl as usize).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default() } else { String::new() };
+                                    eprintln!("cc-lookup-obj {name}={o:#x} kind={kind} isa={isa:#x} [{}] cfstr={cf:?} stdstr={ss:?}", (0..8).map(|i| self.u32(o + 4 * i).map(|v| format!("{v:#x}")).unwrap_or_else(|_| "?".into())).collect::<Vec<_>>().join(" "));
+                                }
+                            }
+                        }
+                        let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue;
+                    }
+                    if pc == 0x119f9c || pc == 0x11a10c {
+                        let r0v = reg(&self.vm.cpu, 0); let r1v = reg(&self.vm.cpu, 1); let r11v = reg(&self.vm.cpu, 11);
+                        let cf = |v: u32, s: &mut Self| -> String {
+                            // CFString {isa, flags, ptr, len}
+                            match (s.u32(v + 4), s.u32(v + 8), s.u32(v + 12)) {
+                                (Ok(fl), Ok(ptr), Ok(ln)) if ln < 256 && ptr > 0x1000 => {
+                                    if fl & 0x10 != 0 { s.read(ptr, ln as usize * 2).map(|b| String::from_utf8_lossy(&b.iter().flat_map(|&x| if x == 0 { Vec::new() } else { vec![x] }).collect::<Vec<u8>>()).into_owned()).unwrap_or_default() }
+                                    else { s.read(ptr, ln as usize).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default() }
+                                }
+                                _ => format!("<not a CFString: {v:#x}>"),
+                            }
+                        };
+                        if pc == 0x119f9c {
+                            let key = cf(r1v, self);
+                            eprintln!("cc-argdict pc=0x119f9c dict={r0v:#x} key={r1v:#x} key={key:?}");
+                        } else {
+                            let b44 = self.read(reg(&self.vm.cpu, 13) + 0x44, 1).map(|b| b[0]).unwrap_or(0xff);
+                            eprintln!("cc-argbyte pc=0x11a10c r11={r11v:#x} [sp+0x44]={b44:#x}");
+                        }
+                        let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue;
+                    }
+                    if pc == 0xe749a {
+                        // the custom block dispatch: r0=[obj+0x104] object, r1=queue, r2=&block(invoke=0xe770d), r3=1
+                        let r2v = reg(&self.vm.cpu, 2); let r3v = reg(&self.vm.cpu, 3); let r4v = reg(&self.vm.cpu, 0); let r5v = reg(&self.vm.cpu, 1);
+                        let vt = self.u32(r4v).unwrap_or(0); let m = self.u32(vt + 0x10).unwrap_or(0);
+                        let inv = self.u32(r2v + 0xc).unwrap_or(0); let cap = self.u32(r2v + 0x14).unwrap_or(0);
+                        eprintln!("cc-custom-dispatch pc=0xe749a obj104={r4v:#x} vt={vt:#x} method={m:#x} queue={r5v:#x} block={r2v:#x} invoke={inv:#x} capture={cap:#x} r3={r3v:#x}");
+                        let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue;
+                    }
+                    if pc == 0xe770c {
+                        eprintln!("cc-predicate pc=0xe770c this={r0:#x} arg(r1)={r1:#x} r2={:#x} r3={:#x} lr={:#x}", reg(&self.vm.cpu, 2), reg(&self.vm.cpu, 3), reg(&self.vm.cpu, 14));
+                        self.trace_stack();
+                        let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue;
+                    }
+                    if pc == 0x4deb1c || pc == 0x4deb5c || pc == 0x4decac {
+                        // dispatch_async/sync(queue=r0, block=r1); dispatch_group_async(group=r0, queue=r1, block=r2)
+                        let blk = if pc == 0x4deb5c { reg(&self.vm.cpu, 2) } else { r1 };
+                        let invoke = self.u32(blk + 0xc).unwrap_or(0);
+                        if invoke == 0xe9405 || invoke == 0xec6f5 || invoke == 0xe770d {
+                            eprintln!("cc-dispatch api={pc:#x} block={blk:#x} invoke={invoke:#x} flags={:#x} lr={:#x}", self.u32(blk + 4).unwrap_or(0), reg(&self.vm.cpu, 14));
+                            self.trace_stack();
+                        }
+                        let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue;
+                    }
+                    if pc == 0xe8ae0 || pc == 0xe8b22 || pc == 0xe8ac6 || pc == 0xe8a96 {
+                        eprintln!("cc-path pc={pc:#x} r0={r0:#x} r1={r1:#x} [0x8c]={st:#x} r0ret/pending={:#x}", reg(&self.vm.cpu, 0));
+                        let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue;
+                    }
+                    if pc == 0x34220c56 || pc == 0xe9404 || pc == 0xe8e94 {
+                        // dispatch_call_block_and_release: r4=block, r1=invoke (the thunks adjust r0 then b.w 0xe8e9c)
+                        let r4 = reg(&self.vm.cpu, 4);
+                        let desc = self.u32(r4 + 0x10).unwrap_or(0);
+                        let dsc = (0..4).map(|i| self.u32(desc + 4 * i).unwrap_or(0)).collect::<Vec<_>>();
+                        if r1 == 0xe9405 || r1 == 0xe8e95 || r1 == 0xe770d {
+                            self.trace_stack();
+                            let bw = (0..8).map(|i| self.u32(r4 + 4 * i).unwrap_or(0)).collect::<Vec<_>>();
+                            eprintln!("cc-block-flags invoke={r1:#x} flags={:#x} {}", self.u32(r4 + 4).unwrap_or(0), if self.u32(r4 + 4).unwrap_or(0) & 0x02000000 != 0 { "OUTER-wrapper(HAS_COPY_DISPOSE)" } else { "inner" });
+                            let dw = (0..8).map(|i| self.u32(desc + 4 * i).unwrap_or(0)).collect::<Vec<_>>();
+                            eprintln!("cc-block-raw block=[{}] desc=[{}]", bw.iter().map(|w| format!("{w:#x}")).collect::<Vec<_>>().join(" "), dw.iter().map(|w| format!("{w:#x}")).collect::<Vec<_>>().join(" "));
+                        }
+                        eprintln!("cc-block-dispatch pc={pc:#x} r0={r0:#x} r1={r1:#x} r4(block)={r4:#x} [block+0xc]={:#x} [block+0x14]={:#x} desc={desc:#x}:[{}]", self.u32(r4 + 0xc).unwrap_or(0), self.u32(r4 + 0x14).unwrap_or(0), dsc.iter().map(|w| format!("{w:#x}")).collect::<Vec<_>>().join(" "));
+                        if pc == 0x34220c56 { let _ = self.vm.remove_breakpoint(u64::from(pc)); self.vm.step(1); self.vm.add_breakpoint(u64::from(pc)); continue; }
+                    }
+                    if pc == 0xe8e9c {
+                        // iOS 5 Block_layout: isa(+0) flags(+4) reserved(+8) invoke(+0xc) descriptor(+0x10);
+                        // descriptor: reserved(+0) size(+4). Captured variables follow the header at +0x14.
+                        let blk = r0; let invoke = self.u32(blk + 0xc).unwrap_or(0); let desc = self.u32(blk + 0x10).unwrap_or(0); let size = self.u32(desc + 4).unwrap_or(0);
+                        let n = ((size.saturating_sub(0x14)) / 4).min(8) as usize;
+                        let caps = (0..n).map(|i| self.u32(blk + 0x14 + 4 * i as u32).unwrap_or(0)).collect::<Vec<_>>();
+                        eprintln!("cc-block pc=0xe8e9c block={blk:#x} flags={:#x} invoke={invoke:#x} size={size:#x} captures=[{}]", self.u32(blk + 4).unwrap_or(0), caps.iter().map(|w| format!("{w:#x}")).collect::<Vec<_>>().join(" "));
+                        let _ = caps.iter().take(4).filter(|&&w| w >= 0x1000).map(|&w| { let vt = self.u32(w).unwrap_or(0); eprintln!("cc-block   capture {w:#x}: [0]={vt:#x}"); vt });
+                    }
+                    let now = self.world.clock.elapsed().as_millis(); eprintln!("cc-state-bp ms={now} pc={pc:#x} obj={obj:#x} r1={r1:#x} [0x8c]={st:#x} [0xb0]={b0:#x} [0x80]={f80:#x} [0x7c]={f7c:#x} [0xac]={count}{reason}", reason = if reason.is_empty() { String::new() } else { format!(" reason={reason:?}") });
+                    let _ = self.vm.remove_breakpoint(u64::from(pc));
+                    self.vm.step(1);
+                    self.vm.add_breakpoint(u64::from(pc));
+                    continue;
+                }
+                VmExit::Breakpoint if self.program == "/sbin/launchd"
+                    && std::env::var_os("ALUMINA_TRACE_LAUNCHD").is_some()
+                    && launchd_keepalive_table().iter().any(|(addr, _)| u64::from(*addr) == self.vm.cpu.read_pc()) =>
+                {
+                    let pc = self.vm.cpu.read_pc();
+                    let which = launchd_keepalive_table().iter().find(|(addr, _)| u64::from(*addr) == pc).map(|(_, name)| *name);
+                    let job = reg(&self.vm.cpu, 4);
+                    let label = if job != 0 { self.string(job + 428).unwrap_or_default() } else { String::new() };
+                    let f184 = self.u32(job + 0x184).unwrap_or(0);
+                    let f188 = self.u32(job + 0x188).unwrap_or(0);
+                    let bootstrap = self.u32(job + 0xd8).unwrap_or(0);
+                    let g220 = self.read(bootstrap + 0x220, 1).map(|b| b[0]).unwrap_or(0);
+                    let c218 = self.u32(bootstrap + 0x218).unwrap_or(0);
+                    eprintln!("launchd-bp {which:?} job={label:?} f184={f184:#x}(RAL={} OD={}) f188={f188:#x} global_on_demand={} on_demand_count={c218}", (f184 >> 15) & 1, (f184 >> 1) & 1, g220 & 1);
+                    let _ = self.vm.remove_breakpoint(pc);
+                    self.vm.step(1);
+                    self.vm.add_breakpoint(pc);
+                    continue;
+                }
+                VmExit::Breakpoint if self.program == "/Applications/Setup.app/Setup"
+                    && std::env::var_os("ALUMINA_TRACE_SETUP_THROW").is_some()
+                    && setup_path_table(&self.pack.build).iter().any(|(addr, _)| u64::from(*addr) == self.vm.cpu.read_pc()) =>
+                {
+                    // Entry breakpoints: log the arguments, then let the
+                    // method run and stop at its return to log the result.
+                    let pc = self.vm.cpu.read_pc();
+                    let Some(which) = setup_path_table(&self.pack.build).iter().find(|(addr, _)| u64::from(*addr) == pc).map(|(_, name)| *name) else { continue };
+                    let lr = reg(&self.vm.cpu, 14);
+                    let args = [reg(&self.vm.cpu, 0), reg(&self.vm.cpu, 1), reg(&self.vm.cpu, 2), reg(&self.vm.cpu, 3)];
+                    if which.starts_with("liblaunch.") || which.starts_with("libxpc.") || which.starts_with("foundation.") {
+                        // Shared-cache probe: log registers (r0 = name pointer where relevant) and keep going.
+                        let name = if which.contains("look_up") || which.contains("create_mach_service") {
+                            let np = if which.contains("look_up3") { args[1] } else { args[1] };
+                            self.string(np).unwrap_or_default()
+                        } else { String::new() };
+                        eprintln!("setup-path at {which:?} pc={pc:#x} r0={:#x} r1={:#x} r2={:#x} name={name:?} lr={:#x}", args[0], args[1], args[2], lr);
+                        let _ = self.vm.remove_breakpoint(pc);
+                        self.vm.step(1);
+                        self.vm.add_breakpoint(pc);
+                        continue;
+                    }
+                    if which.starts_with("createNav.") || which == "restoreInfo.call" {
+                        // Mid-function probe: log registers and keep going.
+                        eprintln!("setup-path at {which:?} pc={pc:#x} r0={:#x} r1={:#x} r2={:#x} r4={:#x} r6={:#x}", args[0], args[1], args[2], reg(&self.vm.cpu, 4), reg(&self.vm.cpu, 6));
+                        let _ = self.vm.remove_breakpoint(pc);
+                        self.vm.step(1);
+                        self.vm.add_breakpoint(pc);
+                        continue;
+                    }
+                    eprintln!("setup-path enter {which:?} pc={pc:#x} lr={lr:#x} args={args:08x?}");
+                    let _ = self.vm.remove_breakpoint(pc);
+                    self.vm.add_breakpoint(u64::from(lr & !1));
+                    self.setup_returns.push((lr & !1, which, pc as u32));
+                    continue;
+                }
+                VmExit::Breakpoint if self.program == "/Applications/Setup.app/Setup"
+                    && std::env::var_os("ALUMINA_TRACE_SETUP_THROW").is_some()
+                    && self.setup_returns.iter().any(|(ret, _, _)| u64::from(*ret) == self.vm.cpu.read_pc()) =>
+                {
+                    let pc = self.vm.cpu.read_pc();
+                    let index = self.setup_returns.iter().position(|(ret, _, _)| u64::from(*ret) == pc).unwrap();
+                    let (ret, which, entry) = self.setup_returns.remove(index);
+                    let _ = self.vm.remove_breakpoint(u64::from(ret));
+                    self.vm.add_breakpoint(u64::from(entry));
+                    eprintln!("setup-path return {which:?} r0={:#x} r1={:#x}", reg(&self.vm.cpu, 0), reg(&self.vm.cpu, 1));
+                    continue;
+                }
+                VmExit::Breakpoint if self.program == "/Applications/Setup.app/Setup" && std::env::var_os("ALUMINA_TRACE_SETUP_THROW").is_some() => {
+                    let pc = self.vm.cpu.read_pc();
+                    let which = setup_throw_table(&self.pack.build)
+                        .iter()
+                        .find(|(addr, _)| u64::from(*addr) == pc)
+                        .map(|(_, name)| *name);
+                    let mut regs = [0u32; 16];
+                    for (i, slot) in regs.iter_mut().enumerate() {
+                        *slot = reg(&self.vm.cpu, i);
+                    }
+                    eprintln!("setup-throw hit {which:?} pc={pc:#x} regs={regs:08x?}");
+                    if which == Some("cxa_throw") {
+                        // Itanium ABI: r0 = exception object, r1 = std::type_info*,
+                        // r2 = destructor. The mangled name pointer is the
+                        // word after the type_info vtable pointer.
+                        let type_name = self
+                            .u32(regs[1].wrapping_add(4))
+                            .ok()
+                            .filter(|name| *name != 0)
+                            .and_then(|name| self.string(name).ok())
+                            .unwrap_or_default();
+                        eprintln!("setup-throw type={type_name:?} object={:#x}", regs[0]);
+                    }
+                    self.trace_stack();
+                    let _ = self.vm.remove_breakpoint(pc);
+                    self.vm.step(1);
+                    self.vm.add_breakpoint(pc);
                     continue;
                 }
                 VmExit::Breakpoint if crate::netinfo_trace::enabled()
@@ -925,7 +2150,7 @@ impl Machine {
                     self.vm.step(1);
                     continue;
                 }
-                VmExit::Breakpoint if self.program.ends_with("/CommCenter") && std::env::var_os("ALUMINA_TRACE_CC_ATCS").is_some() && commcenter_atcs_table(&self.pack.build).iter().any(|(addr, _)| u64::from(*addr) == self.vm.cpu.read_pc()) => {
+                VmExit::Breakpoint if self.program.ends_with("/CommCenter") && (std::env::var_os("ALUMINA_TRACE_CC_ATCS").is_some() || std::env::var_os("ALUMINA_TRACE_CC_NAS").is_some()) && commcenter_atcs_table(&self.pack.build).iter().any(|(addr, _)| u64::from(*addr) == self.vm.cpu.read_pc()) => {
                     let pc = self.vm.cpu.read_pc();
                     let name = commcenter_atcs_table(&self.pack.build)
                         .iter()
@@ -939,6 +2164,57 @@ impl Machine {
                     // at +0xc. Service 0xe2 (thermal) and 2 (DMS) frames are
                     // logged; the latter shows whether the EVENT_REPORT
                     // indication reaches QMux::handleReadData as type 2 (IND).
+                    if !name.starts_with("qmux_") && !name.starts_with("atcs_") {
+                        let lr = reg(&self.vm.cpu, 14);
+                        let a0 = self.read(r0, if name == "nas_ss_parse_tlv" || name == "nas_ss_inputs_ready" { 64 } else { 16 }).ok();
+                        let a1 = self.read(r1, if name == "nas_ss_parse_tlv" { 48 } else { 16 }).ok();
+                        let sp = reg(&self.vm.cpu, 13);
+                        let stack = self.read(sp, 0x20).ok();
+                        if name == "nas_ss_after_rssilist" {
+                            eprintln!("ss-req {:02x?}", self.read(sp + 0xb0, 0x30).ok());
+                            // sp+0xcc = shared_ptr<Inputs> {ptr, ctrl}; follow ptr and dump Inputs
+                            let ip = self.read(sp + 0xcc, 4).ok().and_then(|w| <[u8; 4]>::try_from(w).ok()).map(u32::from_le_bytes).unwrap_or(0);
+                            let ctrl = self.read(sp + 0xd0, 4).ok().and_then(|w| <[u8; 4]>::try_from(w).ok()).map(u32::from_le_bytes).unwrap_or(0);
+                            eprintln!("ss-inputs ptr={ip:#x} {:02x?} ctrl={ctrl:#x} {:02x?}", self.read(ip, 0x20).ok(), self.read(ctrl, 0x10).ok());
+                        }
+                        if name == "nas_ss_vec_returned" {
+                            let frame = self.read(sp, 0x20).ok();
+                            // sp+8 is the temporary vector {begin,end,cap} in 0x416394; dump its first item
+                            let begin = frame.as_ref().and_then(|f| f.get(8..12)).and_then(|w| <[u8; 4]>::try_from(w).ok()).map(u32::from_le_bytes).unwrap_or(0);
+                            let req = frame.as_ref().and_then(|f| f.get(4..8)).and_then(|w| <[u8; 4]>::try_from(w).ok()).map(u32::from_le_bytes).unwrap_or(0);
+                            eprintln!("ss-vec r0={r0:#x} begin={begin:#x} item={:02x?} req={req:#x} req+0..0x20={:02x?}", self.read(begin, 12).ok(), self.read(req, 0x20).ok());
+                        }
+                        if name == "nas_ss_gate_passed" || name == "nas_ss_gate_skipped" { eprintln!("ss-gate {name} r0={r0:#x} r1={r1:#x}"); }
+                        if name.ends_with("_603") && name.starts_with("reg_") { eprintln!("ss-reg603 {name} r0={r0:#x} vt={:#x}", self.read(r0, 4).ok().and_then(|w| <[u8; 4]>::try_from(w).ok()).map(u32::from_le_bytes).unwrap_or(0)); }
+                        if name == "ss_model_dispatch" { eprintln!("ss-dispatch mgr={:#x} d3={:#x} list={:02x?}", reg(&self.vm.cpu, 6), self.read(reg(&self.vm.cpu, 6) + 0xd3, 1).ok().map(|v| v[0]).unwrap_or(0), self.read(reg(&self.vm.cpu, 6) + 0x38, 8).ok()); }
+                        if name == "ss_ctrl_block" {
+                            let cap = self.read(r0 + 0x14, 4).ok().and_then(|w| <[u8; 4]>::try_from(w).ok()).map(u32::from_le_bytes).unwrap_or(0);
+                            let p4 = self.read(cap + 4, 4).ok().and_then(|w| <[u8; 4]>::try_from(w).ok()).map(u32::from_le_bytes).unwrap_or(0);
+                            let pc = self.read(cap + 0xc, 4).ok().and_then(|w| <[u8; 4]>::try_from(w).ok()).map(u32::from_le_bytes).unwrap_or(0);
+                            eprintln!("ss-block cap={cap:#x} [0..0x10]={:02x?} +4={p4:#x}->{:02x?} +0xc={pc:#x}->{:02x?} type={r1} value={:02x?}", self.read(cap, 0x10).ok(), self.read(p4, 0x24).ok(), self.read(pc, 0x18).ok(), self.read(reg(&self.vm.cpu, 13), 0x20).ok());
+                        }
+                        if name.starts_with("ss_ctrl_") && name != "ss_ctrl_block" { eprintln!("ss-ctrl {name} r0={r0:#x} r1={r1:#x} r2={r2:#x} r3={r3:#x}"); }
+                        if name == "ss_signal_slots" { eprintln!("ss-slots slots={:#x} signal={:#x} first={:02x?}", reg(&self.vm.cpu, 4), r0, self.read(reg(&self.vm.cpu, 4), 24).ok()); }
+                        if name == "nas_ss_emit" {
+                            let ip = self.read(sp + 0x1c, 4).ok().and_then(|w| <[u8; 4]>::try_from(w).ok()).map(u32::from_le_bytes).unwrap_or(0);
+                            eprintln!("ss-emit inputs={ip:#x} {:02x?}", self.read(ip, 0x20).ok());
+                        }
+                        if name == "nas_ss_before_free" {
+                            let frame = self.read(sp, 0x20).ok();
+                            let pp = frame.as_ref().and_then(|f| f.get(0x18..0x1c)).and_then(|w| <[u8; 4]>::try_from(w).ok()).map(u32::from_le_bytes).unwrap_or(0);
+                            let p = self.read(pp, 4).ok().and_then(|w| <[u8; 4]>::try_from(w).ok()).map(u32::from_le_bytes).unwrap_or(0);
+                            let req = frame.as_ref().and_then(|f| f.get(4..8)).and_then(|w| <[u8; 4]>::try_from(w).ok()).map(u32::from_le_bytes).unwrap_or(0);
+                            eprintln!("ss-free sp18={pp:#x} *sp18={p:#x} req={req:#x} req+0x18={:#x}", self.read(req + 0x18, 4).ok().and_then(|w| <[u8; 4]>::try_from(w).ok()).map(u32::from_le_bytes).unwrap_or(0));
+                        }
+                        eprintln!(
+                            "cc-nas guest_ms={} tid={} {name} r0={r0:#x} r1={r1:#x} r2={r2:#x} r3={r3:#x} lr={lr:#x} r4={:#x} r5={:#x} r6={:#x} r7={:#x} [r0]={a0:02x?} [r1]={a1:02x?} [sp]={stack:02x?}",
+                            self.world.clock.elapsed().as_millis(), self.threads.tid, reg(&self.vm.cpu, 4), reg(&self.vm.cpu, 5), reg(&self.vm.cpu, 6), reg(&self.vm.cpu, 7),
+                        );
+                        let _ = self.vm.remove_breakpoint(pc);
+                        self.vm.step(1);
+                        self.vm.add_breakpoint(pc);
+                        continue;
+                    }
                     let (wire, parsed) = match name {
                         "qmux_reader" => (Some(r1), None),
                         "qmux_handle_read_data" | "qmux_client_lookup" => (Some(r2), Some(r1)),
@@ -970,6 +2246,62 @@ impl Machine {
                     let _ = self.vm.remove_breakpoint(pc);
                     self.vm.step(1);
                     self.vm.add_breakpoint(pc);
+                }
+                VmExit::Breakpoint if self.program.ends_with("/SpringBoard") && std::env::var_os("ALUMINA_TRACE_SB_PC").is_some()
+                    && springboard_pc_table(&self.pack.build).iter().any(|(addr, _)| u64::from(*addr) == self.vm.cpu.read_pc()) =>
+                {
+                    let pc = self.vm.cpu.read_pc();
+                    let name = springboard_pc_table(&self.pack.build)
+                        .iter().find(|(addr, _)| u64::from(*addr) == pc).map(|(_, name)| *name).unwrap_or("?");
+                    let r0 = reg(&self.vm.cpu, 0);
+                    let ivars = self.read(r0, 0x30).ok();
+                    eprintln!(
+                        "sb-trace guest_ms={} tid={} {name} r0={r0:#x} lr={:#x} r1={:#x} r2={:#x} ivars={ivars:02x?}",
+                        self.world.clock.elapsed().as_millis(), self.threads.tid,
+                        reg(&self.vm.cpu, 14), reg(&self.vm.cpu, 1), reg(&self.vm.cpu, 2),
+                    );
+                    let _ = self.vm.remove_breakpoint(pc);
+                    self.vm.step(1);
+                    self.vm.add_breakpoint(pc);
+                    continue;
+                }
+                VmExit::Breakpoint if Machine::ad_hoc_breakpoints().iter().any(|(suffix, addrs)| self.program.ends_with(suffix.as_str()) && addrs.contains(&(self.vm.cpu.read_pc() as u32 & !1))) => {
+                    let pc = self.vm.cpu.read_pc() as u32;
+                    eprintln!(
+                        "bp program={} tid={} pc={pc:#x} r0={:#x} r1={:#x} r2={:#x} r3={:#x} lr={:#x} sp={:#x} guest_ms={}",
+                        self.program, self.threads.tid,
+                        reg(&self.vm.cpu, 0), reg(&self.vm.cpu, 1), reg(&self.vm.cpu, 2), reg(&self.vm.cpu, 3),
+                        reg(&self.vm.cpu, 14), reg(&self.vm.cpu, 13),
+                        self.world.clock.elapsed().as_millis(),
+                    );
+                    // ALUMINA_BP_STACK=1: also print the guest call stack at each hit.
+                    if std::env::var_os("ALUMINA_BP_STACK").is_some() {
+                        self.trace_stack();
+                    }
+                    // ALUMINA_BP_DUMP=<reg>[:<offset>]: also print 16 bytes read through that
+                    // register, starting <offset> bytes into it (default 0).
+                    if let Ok(reg_no) = std::env::var("ALUMINA_BP_DUMP")
+                        && reg_no.split(':').next().is_some_and(|r| r.parse::<usize>().is_ok())
+                    {
+                        let (register, skip) = match reg_no.split_once(':') {
+                            Some((register, off)) => (register, off.parse::<usize>().unwrap_or(0)),
+                            None => (reg_no.as_str(), 0),
+                        };
+                        let value = reg(&self.vm.cpu, register.parse::<usize>().unwrap_or(0)).wrapping_add(skip as u32);
+                        match self.read(u32::try_from(value).unwrap_or(0), 16) {
+                            Ok(bytes) => eprintln!(
+                                "bp-dump r{reg_no}={value:#x} -> {}",
+                                bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
+                            ),
+                            Err(e) => eprintln!("bp-dump r{reg_no}={value:#x} -> unreadable ({e})"),
+                        }
+                    }
+                    // The PC still sits on the breakpoint: step over the instruction
+                    // with it removed, then re-arm it for the next visit.
+                    self.vm.remove_breakpoint(u64::from(pc));
+                    self.vm.step(1);
+                    self.vm.add_breakpoint(u64::from(pc));
+                    continue;
                 }
                 VmExit::Breakpoint if (self.program.ends_with("/CommCenter") || self.program.ends_with("/locationd")) && std::env::var_os("ALUMINA_TRACE_BB_PC").is_some() => {
                     let pc = self.vm.cpu.read_pc();
@@ -1047,6 +2379,9 @@ impl Machine {
                             reg(&self.vm.cpu, 3),
                             reg(&self.vm.cpu, 14),
                         );
+                        if name.starts_with("loc9_") {
+                            self.trace_stack();
+                        }
                     }
                     match name {
                         "loc_send_reset" => {
@@ -1443,7 +2778,9 @@ impl Machine {
                         self.vm.cpu.exception = Default::default();
                         let logged = self.stdout.len();
                         let mut gli = std::mem::take(&mut self.gli);
+                        let t_gl = bprof.enabled.then(Instant::now);
                         let result = gli.call(self, slot);
+                        if let Some(t) = t_gl { bprof.gl_ns += t.elapsed().as_nanos() as u64; *bprof.gl_slots.entry(slot as u32).or_default() += t.elapsed().as_nanos() as u64; }
                         self.gli = gli;
                         if self.stdout.len() > logged {
                             event(String::from_utf8_lossy(&self.stdout[logged..]).into_owned());
@@ -1477,12 +2814,33 @@ impl Machine {
                     let pc = self.vm.cpu.read_pc();
                     let next: u64 = self.vm.cpu.read_var(self.vm.cpu.arch.reg_next_pc);
                     self.vm.cpu.write_pc(next);
+                    let t_sys = bprof.enabled.then(Instant::now);
                     self.syscall(id)
                         .with_context(|| format!("syscall {id} at {pc:#010x}"))?;
+                    if let Some(t) = t_sys {
+                        let ns = t.elapsed().as_nanos() as u64;
+                        if id < 0 {
+                            bprof.mach_ns += ns;
+                        } else if matches!(id, 2 | 59 | 244) {
+                            bprof.exec_fork_ns += ns;
+                        } else {
+                            bprof.bsd_ns += ns;
+                        }
+                    }
                     if self.stdout.len() > prev
                         && std::env::var_os("ARMV7_TRACE_STATE").is_some()
                         && self.stdout[prev..].windows(6).any(|s| s == b"malloc")
                     {
+                        self.trace_stack();
+                    }
+                    // Read-only probe (unset by default): print the guest call
+                    // stack of the write that emitted a given stdout substring,
+                    // to attribute a guest log line to its code path.
+                    if self.stdout.len() > prev
+                        && let Some(needle) = Self::stdout_stack_needle()
+                        && self.stdout[prev..].windows(needle.len()).any(|w| w == needle)
+                    {
+                        eprintln!("stdout-stack program={} tid={} needle={:?} pc={:#x}", self.program, self.threads.tid, String::from_utf8_lossy(needle), self.vm.cpu.read_pc());
                         self.trace_stack();
                     }
                     *calls += 1;
@@ -1506,6 +2864,15 @@ impl Machine {
                             reg(&self.vm.cpu, 14), reg(&self.vm.cpu, 0), reg(&self.vm.cpu, 1),
                         ));
                         if std::env::var_os("ARMV7_TRACE_STATE").is_some() { self.trace_stack(); }
+                        if self.pack.device.is_ice3_baseband()
+                            && std::env::var_os("ARMV7_TRACE_DEVICES").is_some()
+                        {
+                            let r4 = reg(&self.vm.cpu, 4);
+                            let r7 = reg(&self.vm.cpu, 7);
+                            let caller = self.u32(r7.wrapping_add(4)).unwrap_or(0);
+                            let msg = self.string(r4).unwrap_or_default();
+                            eprintln!("ice3-fault r4={r4:#x} r7={r7:#x} caller_lr={caller:#x} msg={msg:?}");
+                        }
                         self.vm.cpu.exception = Default::default();
                         self.deliver_signal(signal, Some((reason, address as u32)))?;
                         if self.exit_code.is_some() { return Ok(()); }
@@ -1661,14 +3028,14 @@ mod tests {
             instruction(&mut m, 0x1000, 0xeafffffe)?; // b .
             let pid = m.process.pid;
             m.post_signal(pid, 0, 17);
-            m.slice(10, &mut 0, &mut |_| {})?;
+            m.slice(10, &mut 0, &mut |_| {}, &mut BootProfile::default())?;
             assert_eq!(m.vm.cpu.icount, 0);
             m.post_signal(pid, 0, 19);
-            m.slice(10, &mut 0, &mut |_| {})?;
+            m.slice(10, &mut 0, &mut |_| {}, &mut BootProfile::default())?;
             assert_eq!(m.vm.cpu.icount, 10);
             m.post_signal(pid, 0, 17);
             m.post_signal(pid, 0, 9);
-            m.slice(20, &mut 0, &mut |_| {})?;
+            m.slice(20, &mut 0, &mut |_| {}, &mut BootProfile::default())?;
             assert_eq!(m.termination_signal, Some(9));
             assert_eq!(m.vm.cpu.icount, 10);
         }

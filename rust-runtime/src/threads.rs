@@ -546,6 +546,9 @@ impl Machine {
                 };
                 let now=self.world.clock.elapsed();
                 if !self.threads.touch_delivery.ready(packet,now,&self.rights,self.process.pid) {return Ok(None);}
+                let mut packet = *packet;
+                crate::input::clamp_to_screen(&mut packet, self.screen_size());
+                let packet = &packet;
                 let size = crate::input::packet_size(packet);
                 if size > capacity { return Ok(Some((22, true))); }
                 if self.put(a, &packet[..size as usize]).is_err() {
@@ -704,7 +707,7 @@ impl Machine {
                     if ptr == 0 {
                         continue;
                     }
-                    let mut bits = self.read(ptr, len)?;
+                    let Ok(mut bits) = self.read(ptr, len) else { return Ok(Some((14, true))); };
                     for fd in 0..n {
                         let byte = &mut bits[(fd / 8) as usize];
                         let mask = 1 << (fd % 8);

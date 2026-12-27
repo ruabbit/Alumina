@@ -323,6 +323,15 @@ pub struct World {
     pub event_sockets: RefCell<Vec<std::rc::Weak<crate::files::OpenFile>>>,
     #[cfg(target_os = "macos")]
     pub wifi_scan: RefCell<std::collections::VecDeque<[u8; 140]>>,
+    // Whether the kernel LINK_CHANGED event for the current association has been
+    // delivered, and the RSSI last reported to the guest with RSSI_CHANGED.
+    #[cfg(target_os = "macos")]
+    pub wifi_link_reported: Cell<bool>,
+    // Sockets that received that LINK_CHANGED; a restarted wifid opens a new one.
+    #[cfg(target_os = "macos")]
+    pub wifi_link_sinks: RefCell<Vec<std::rc::Weak<crate::files::OpenFile>>>,
+    #[cfg(target_os = "macos")]
+    pub wifi_rssi_reported: Cell<Option<i32>>,
     pub compiler: std::cell::OnceCell<crate::startup::Pool>,
     pub task_queries: RefCell<Vec<crate::task_info::TaskQuery>>,
     pub remaps: RefCell<Vec<crate::remap::RemoteRequest>>,
@@ -343,11 +352,26 @@ pub struct World {
     // The second-stage SAH transfer finished, so the target has left the
     // download function and enumerates as the QMI modem instead.
     pub modem_sah_complete: std::cell::Cell<bool>,
+    /// iOS 5.1.1 experiment: Sahara rounds whose last DONE reply has been delivered.
+    pub modem_sah_rounds: std::cell::Cell<u32>,
+    /// iOS 5.1.1 experiment: interface 0's bulk IN stream, shared by every reader.
+    pub modem_at_in: RefCell<std::collections::VecDeque<Vec<u8>>>,
+    /// iOS 5.1.1 experiment: interface 0's Sahara stage finished; later opens
+    /// of the AT function queue nothing.
+    pub modem_at_sahara_done: std::cell::Cell<bool>,
     // A successful first-stage GO makes the download-mode USB functions
     // disappear and reappear for newly created CommCenter monitors.
     pub modem_reenumeration_pending: std::cell::Cell<bool>,
     pub modem_usb_generation: std::cell::Cell<u32>,
+    /// iOS 5.1.1 (loader switch): guest time at which the programmed baseband
+    /// has rebooted and enumerates as the AT/QMI modem (it is absent until then).
+    pub modem_apps_reboot_at: std::cell::Cell<Option<std::time::Duration>>,
+    /// Deferred asynchronous Phoenix SPI-QMUX indications (e.g. BSP `0xe2/0xa001` EFS commit).
+    pub phoenix_pending_writes: RefCell<Vec<(std::time::Duration, std::rc::Weak<crate::files::Endpoint>, Vec<u8>)>>,
     pub offline_modem: bool,
+    pub modem_uart: RefCell<crate::modem_uart::Uart>,
+    /// Non-volatile MDM9615 EFS PRI revision (major, minor, release) committed via BSP 0xe2/0xa000.
+    pub modem_pri: std::cell::Cell<Option<(u8, u8, u16)>>,
     pub n94_boot:bool,
     pub inet:RefCell<BTreeMap<(u32,u32,u16),std::rc::Weak<crate::files::OpenFile>>>,
     pub gl_exports:std::cell::OnceCell<Vec<crate::gli::ExportSite>>,
@@ -380,6 +404,9 @@ impl Default for World {
             event_id: Default::default(),
             event_sockets: Default::default(),
             #[cfg(target_os = "macos")] wifi_scan: Default::default(),
+            #[cfg(target_os = "macos")] wifi_link_reported: Cell::new(false),
+            #[cfg(target_os = "macos")] wifi_link_sinks: Default::default(),
+            #[cfg(target_os = "macos")] wifi_rssi_reported: Cell::new(None),
             compiler: Default::default(),
             task_queries: Default::default(),
             remaps: Default::default(),
@@ -390,8 +417,15 @@ impl Default for World {
             radio_check: std::env::var_os("ARMV7_CHECK_RADIO").map(|_| Default::default()),
             modem_download_mode: Default::default(),
             modem_sah_complete: Default::default(),
+            modem_sah_rounds: Default::default(),
+            modem_at_in: Default::default(),
+            modem_at_sahara_done: Default::default(),
             modem_reenumeration_pending: Default::default(),
             modem_usb_generation: Default::default(),
+            modem_apps_reboot_at: Default::default(),
+            phoenix_pending_writes: Default::default(),
+            modem_uart: Default::default(),
+            modem_pri: Default::default(),
             offline_modem: false,
             pending_modem_boot:Default::default(),
             usb_interface_owners:Default::default(),

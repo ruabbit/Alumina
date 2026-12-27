@@ -301,6 +301,39 @@ impl JIT {
             self.native_image = Some(image);
         }
     }
+    pub fn add_fallback_native_image(&mut self, image: Arc<NativeImage>) -> usize {
+        let index = self.fallback_images.len();
+        self.fallback_images.push((image, None));
+        index
+    }
+    fn link_native_image(&mut self, image: &NativeImage) -> Option<LinkedImage> {
+        let mut signature = self.module.make_signature();
+        let ptr = self.module.target_config().pointer_type();
+        for _ in 0..3 {
+            signature
+                .params
+                .push(cranelift_codegen::ir::AbiParam::new(ptr));
+        }
+        signature
+            .returns
+            .push(cranelift_codegen::ir::AbiParam::new(ptr));
+        let func = self.module.declare_anonymous_function(&signature).ok()?;
+        let relocs = image
+            .imports
+            .iter()
+            .map(|&(offset, kind, index, addend)| ModuleReloc {
+                offset,
+                kind,
+                name: ModuleRelocTarget::user(0, index),
+                addend,
+            })
+            .collect::<Vec<_>>();
+        self.module
+            .define_function_bytes(func, 64, image.text(), &relocs)
+            .ok()?;
+        self.module.finalize_definitions().ok()?;
+        Some(LinkedImage(self.module.get_finalized_function(func)))
+    }
     pub fn image_entry(&mut self, slot: u32) -> Option<JitFunction> {
         let image = self.native_image.clone().or_else(|| INSTALLED.get().cloned())?;
         let pos = slot as usize * 4;
@@ -311,37 +344,28 @@ impl JIT {
             return None;
         }
         if self.image.is_none() {
-            let mut signature = self.module.make_signature();
-            let ptr = self.module.target_config().pointer_type();
-            for _ in 0..3 {
-                signature
-                    .params
-                    .push(cranelift_codegen::ir::AbiParam::new(ptr));
-            }
-            signature
-                .returns
-                .push(cranelift_codegen::ir::AbiParam::new(ptr));
-            let func = self.module.declare_anonymous_function(&signature).ok()?;
-            let relocs = image
-                .imports
-                .iter()
-                .map(|&(offset, kind, index, addend)| ModuleReloc {
-                    offset,
-                    kind,
-                    name: ModuleRelocTarget::user(0, index),
-                    addend,
-                })
-                .collect::<Vec<_>>();
-            self.module
-                .define_function_bytes(func, 64, text, &relocs)
-                .ok()?;
-            self.module.finalize_definitions().ok()?;
-            self.image = Some(LinkedImage(self.module.get_finalized_function(func)));
+            self.image = self.link_native_image(&image);
         }
         // The module owns the linked slab for this JIT's lifetime. Each slot is the
         // start of one independently compiled JitFunction with relative block IDs.
         Some(unsafe {
             std::mem::transmute::<*const u8, JitFunction>(self.image.as_ref()?.0.add(offset))
         })
+    }
+    pub fn fallback_image_entry(&mut self, index: usize, slot: u32) -> Option<JitFunction> {
+        let image = self.fallback_images.get(index)?.0.clone();
+        let pos = slot as usize * 4;
+        let entries = image.entries();
+        let text = image.text();
+        let offset = u32::from_le_bytes(entries.get(pos..pos + 4)?.try_into().ok()?) as usize;
+        if offset >= text.len() {
+            return None;
+        }
+        if self.fallback_images[index].1.is_none() {
+            let linked = self.link_native_image(&image)?;
+            self.fallback_images[index].1 = Some(linked);
+        }
+        let base = self.fallback_images[index].1.as_ref()?.0;
+        Some(unsafe { std::mem::transmute::<*const u8, JitFunction>(base.add(offset)) })
     }
 }

@@ -57,11 +57,34 @@ impl Machine {
             _ => Err(22),
         }
     }
+    /// kern.memorystatus_jetsam_change: iOS 5 launchd announces a job's
+    /// priority after spawn. The entry is accepted for any live pid (and for
+    /// pid 0, which launchd uses while the child has not checked in yet);
+    /// unknown pids are ignored the way the kernel ignores a vanished one.
+    pub(crate) fn jetsam_change(&mut self, pid: u32, priority: i32) -> anyhow::Result<u32> {
+        if let Some((p, _)) = self.world.records.borrow().get(&pid) {
+            let mut props = p.jetsam.get();
+            props.priority = priority;
+            p.jetsam.set(props);
+        }
+        Ok(0)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn jetsam_change_registers_the_priority_launchd_announces() -> anyhow::Result<()> {
+        let mut m = Machine::empty(crate::pack::Pack::empty(), &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"), "/init", false)?;
+        let pid = m.fork_process()?;
+        assert_eq!(m.jetsam_change(pid, 25)?, 0);
+        let priority = m.world.records.borrow()[&pid].0.jetsam.get().priority;
+        assert_eq!(priority, 25);
+        assert_eq!(m.jetsam_change(0, -49)?, 0);
+        assert_eq!(m.jetsam_change(9999, 1)?, 0);
+        Ok(())
+    }
     #[test]
     fn jetsam_list_reports_live_process_properties_in_arm_layout() -> anyhow::Result<()> {
         let mut m = Machine::empty(crate::pack::Pack::empty(), &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"), "/init", false)?;

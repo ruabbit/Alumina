@@ -85,6 +85,7 @@ pub struct PreparedCode {
 pub struct JIT {
     image: Option<image::LinkedImage>,
     native_image: Option<std::sync::Arc<image::NativeImage>>,
+    fallback_images: Vec<(std::sync::Arc<image::NativeImage>, Option<image::LinkedImage>)>,
     portable: bool,
     /// The endianness of the guest architecture
     endianness: Endianness,
@@ -171,6 +172,7 @@ impl JIT {
         Self {
             image: None,
             native_image: None,
+            fallback_images: Vec::new(),
             portable,
             endianness,
             builder_ctx: FunctionBuilderContext::new(),

@@ -4,9 +4,11 @@ use std::{cell::RefCell, ffi::c_void};
 thread_local! { static ACTIVE: RefCell<Option<Input>> = const {RefCell::new(None)}; }
 
 unsafe extern "C" {
-    fn armv7_input_view(view: *mut c_void, x: f32, y: f32, w: f32, h: f32,
+    fn armv7_input_view(view: *mut c_void, x: f32, y: f32, w: f32, h: f32, guest_w: f32, guest_h: f32,
         left: f32, top: f32, right: f32, bottom: f32, active: bool);
     fn armv7_wake_event_loop();
+    #[cfg(test)]
+    fn armv7_guest_point(x: f64, y: f64, left: f64, top: f64, w: f64, h: f64, guest_w: f64, guest_h: f64, out: *mut f64);
 }
 
 #[unsafe(no_mangle)]
@@ -23,10 +25,12 @@ extern "C" fn armv7_input_packet(kind: u32, a: u32, b: u32, c: u32, d: u32) {
     });
 }
 
-pub fn update(input: &Input, rect: egui::Rect, clip: egui::Rect, active: bool, scale: f32) {
+pub fn update(input: &Input, rect: egui::Rect, clip: egui::Rect, active: bool, scale: f32,
+    screen: crate::display::ScreenSize) {
     let hit = rect.intersect(clip);
+    let (guest_w, guest_h) = screen.points();
     unsafe { armv7_input_view(miniquad::window::apple_view().cast(), rect.min.x*scale, rect.min.y*scale,
-        rect.width()*scale, rect.height()*scale, hit.min.x*scale, hit.min.y*scale, hit.max.x*scale,
+        rect.width()*scale, rect.height()*scale, guest_w, guest_h, hit.min.x*scale, hit.min.y*scale, hit.max.x*scale,
         hit.max.y*scale, active); }
     ACTIVE.with_borrow_mut(|slot| {
         if active && slot.as_ref().is_none_or(|current| !std::sync::Arc::ptr_eq(current, input)) {
@@ -37,4 +41,29 @@ pub fn update(input: &Input, rect: egui::Rect, clip: egui::Rect, active: bool, s
 
 pub fn wake_event_loop() {
     unsafe { armv7_wake_event_loop(); }
+}
+
+#[cfg(test)]
+#[test]
+fn native_events_map_to_points_of_the_shown_panel() {
+    use crate::display::ScreenSize;
+    for (screen, bottom) in [(ScreenSize::RETINA_3_5, 479.), (ScreenSize::RETINA_4, 567.)] {
+        let (guest_w, guest_h) = screen.points();
+        for width in [320f32, 480., 640.] {
+            let height = screen.height_for_width(width);
+            let map = |x: f32, y: f32| {
+                let mut out = [0f64; 2];
+                unsafe { armv7_guest_point((20. + x).into(), (50. + y).into(), 20., 50., width.into(), height.into(),
+                    guest_w.into(), guest_h.into(), out.as_mut_ptr()); }
+                out
+            };
+            assert_eq!(map(0., 0.), [0., 0.]);
+            assert_eq!(map(width / 2., height / 2.), [160., f64::from(guest_h) / 2.]);
+            // The two host paths agree on a point near the bottom edge.
+            let (x, y) = screen.point_at(width / 4., height * 0.95, width);
+            let native = map(width / 4., height * 0.95);
+            assert!((native[0] - f64::from(x)).abs() < 0.01 && (native[1] - f64::from(y)).abs() < 0.01);
+            assert_eq!(map(width + 9., height + 9.), [319., bottom]);
+        }
+    }
 }

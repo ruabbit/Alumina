@@ -74,6 +74,33 @@ impl Machine {
         }
         Ok(())
     }
+    /// madvise(2). The advice itself has no effect on this guest, so only the
+    /// range is checked, as xnu-1699 and xnu-2050 do: whole pages, EINVAL for a
+    /// hole and ENOMEM beyond the address space. Guest memory is never read.
+    pub(crate) fn madvise(&mut self, addr: u32, len: u32, advice: u32) -> Result<(), u32> {
+        let result = self.advised_range(addr, len, advice);
+        if (result.is_err() || len > 256 << 20) && std::env::var_os("ARMV7_TRACE_DEVICES").is_some() {
+            let origin = self.regions.0.get(addr.into()).map(|entry| (entry.origin, entry.offset, entry.shared));
+            let head = origin.and_then(|(start, _, _)| self.read(start as u32, 8).ok());
+            eprintln!("madvise-region origin={origin:x?} head={head:02x?}");
+            let reg = |i| crate::machine::reg(&self.vm.cpu, i);
+            eprintln!("madvise pid={} program={} addr={addr:#x} len={len:#x} advice={advice} result={result:?} lr={:#x} r4={:#x} r5={:#x} r6={:#x} r7={:#x}",
+                self.process.pid, self.program, reg(14), reg(4), reg(5), reg(6), reg(7));
+        }
+        result
+    }
+    fn advised_range(&self, addr: u32, len: u32, advice: u32) -> Result<(), u32> {
+        if advice > 9 { return Err(22); }
+        if len == 0 { return Ok(()); }
+        let mut pos = u64::from(addr & !4095);
+        let end = (u64::from(addr) + u64::from(len)).next_multiple_of(4096);
+        if end > 1 << 32 { return Err(12); }
+        while pos < end {
+            let (_, last, _) = self.vm.cpu.mem.mapping.get_with_range(pos).ok_or(22u32)?;
+            pos = last + 1;
+        }
+        Ok(())
+    }
     pub(crate) fn protect_pages(&mut self, start: u64, len: u64, prot: u32, set_max: bool) -> Result<(), u32> {
         if len == 0 { return Ok(()); }
         let end = start.checked_add(len).filter(|n| *n <= 1 << 32).ok_or(1u32)?;
@@ -398,8 +425,44 @@ impl Machine {
 mod tests {
     use super::*;
     use crate::pack::Pack;
-    use icicle_vm::cpu::mem::perm;
+    use icicle_vm::cpu::{ValueSource, mem::perm};
     use std::path::Path;
+
+    #[test]
+    fn madvise_checks_the_range_without_reading_or_stopping_the_guest() -> anyhow::Result<()> {
+        let mut m = Machine::empty(Pack::empty(), &Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"), "/probe", false)?;
+        let base = m.allocate(4 * 4096, 3)?;
+        m.put(base, b"kept")?;
+        let call = |m: &mut Machine, addr, len, advice| -> anyhow::Result<(u32, bool)> {
+            for (i, v) in [addr, len, advice].into_iter().enumerate() {
+                let var = m.vm.cpu.arch.sleigh.get_varnode(["r0", "r1", "r2"][i]).unwrap();
+                m.vm.cpu.write_var(var, v);
+            }
+            m.syscall(75)?;
+            let carry: u8 = m.vm.cpu.read_var(m.vm.cpu.arch.sleigh.get_varnode("CY").unwrap());
+            Ok((crate::machine::reg(&m.vm.cpu, 0), carry != 0))
+        };
+        for advice in 0..=9 {
+            assert_eq!(call(&mut m, base, 4 * 4096, advice)?, (0, false), "advice {advice}");
+        }
+        assert_eq!(m.read(base, 4)?, b"kept", "advice leaves the contents alone");
+        assert_eq!(call(&mut m, base + 100, 50, 3)?, (0, false), "the kernel rounds to whole pages");
+        assert_eq!(call(&mut m, 0x10, 0, 3)?, (0, false), "an empty range is valid anywhere");
+        assert_eq!(call(&mut m, base, 4096, 10)?, (22, true));
+        assert_eq!(call(&mut m, base, 0x7000_0000 - base, 3)?, (22, true), "over 256 MiB with a hole");
+        assert_eq!(call(&mut m, base, u32::MAX, 3)?, (12, true), "past the address space");
+        // ImageIO's read-ahead passes `size - offset`, which is negative once the offset is past
+        // the end of the file. A page-aligned address with such a length used to stop the machine.
+        for (address, length) in [(base + 4096, -23560i32), (base + 0x7e, -23560), (base + 4096, -4096)] {
+            assert_eq!(call(&mut m, address, length as u32, 3)?, (12, true), "{address:#x} {length}");
+        }
+        m.vm.cpu.mem.unmap_memory_len(u64::from(base) + 4096, 4096);
+        assert_eq!(call(&mut m, base, 3 * 4096, 5)?, (22, true), "unmapped middle page");
+        assert_eq!(call(&mut m, base + 2 * 4096, 2 * 4096, 5)?, (0, false), "the machine keeps running");
+        m.vm.cpu.mem.update_perm(u64::from(base) + 8192, 4096, perm::INIT).unwrap();
+        assert_eq!(call(&mut m, base + 2 * 4096, 4096, 4)?, (0, false), "protection does not matter");
+        Ok(())
+    }
 
     #[test]
     fn quartzcore_query_preserves_materialized_allocation_boundaries() -> anyhow::Result<()> {

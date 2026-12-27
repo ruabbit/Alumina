@@ -14,7 +14,7 @@ use icicle_vm::{
 };
 use pcode::{Op, Value, VarNode};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -79,6 +79,12 @@ const CORE_SHARED_LIBS: &[&str] = &[
 ];
 
 const CHUNK_SEEDS: usize = 256;
+/// Upper bound on estimated compiled groups for offline precompilation.
+/// The native image format addresses text with u32 offsets, so the whole
+/// set (plus any merged runtime cache) must stay well below 4 GiB of text;
+/// targets are admitted in priority order until this estimate is exhausted.
+const MAX_AOT_GROUPS_EST: usize = 1_600_000;
+const GROUPS_PER_SEED_EST: usize = 12;
 const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x8000_0000;
 const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x0000_0400;
 
@@ -201,6 +207,9 @@ struct StandaloneTarget {
     seeds: Vec<(u32, u8)>,
     visited: VisitedBitmap,
     compiled_groups: AtomicUsize,
+    /// Admission tier for the compile budget: core executables 0, core
+    /// shared libraries 10+rank, built-in apps 100, other libraries 200.
+    priority: u32,
 }
 
 struct SharedTarget {
@@ -208,6 +217,7 @@ struct SharedTarget {
     seeds: Vec<(u32, u8)>,
     visited: VisitedBitmap,
     compiled_groups: AtomicUsize,
+    priority: u32,
 }
 
 enum WorkChunk {
@@ -512,6 +522,41 @@ fn parse_macho(file: &[u8], header_off: usize, image_va_hint: Option<u64>) -> Op
     })
 }
 
+/// Basenames of libraries this Mach-O links (LC_LOAD_DYLIB and friends),
+/// from a load-command walk only -- no seed extraction.
+fn macho_deps(file: &[u8], header_off: usize) -> Vec<String> {
+    let mut deps = Vec::new();
+    let Some(ncmds) = read_u32(file, header_off + 16) else { return deps };
+    let Some(sizeofcmds) = read_u32(file, header_off + 20) else { return deps };
+    let cmds_start = header_off + 28;
+    let Some(cmds_end) = cmds_start.checked_add(sizeofcmds as usize) else { return deps };
+    if cmds_end > file.len() {
+        return deps;
+    }
+    let mut pos = cmds_start;
+    for _ in 0..ncmds {
+        let Some(cmd) = read_u32(file, pos) else { break };
+        let Some(cmdsize) = read_u32(file, pos + 4).map(|v| v as usize) else { break };
+        if cmdsize < 8 || pos + cmdsize > cmds_end {
+            break;
+        }
+        if matches!(cmd, 0x0c | 0x8000_0018 | 0x1f) && cmdsize >= 12 {
+            if let Some(name_off) = read_u32(file, pos + 8).map(|v| v as usize)
+                && name_off < cmdsize
+            {
+                let name = string_at(file, pos + name_off);
+                if let Some(base) = name.rsplit('/').next()
+                    && !base.is_empty()
+                {
+                    deps.push(base.to_owned());
+                }
+            }
+        }
+        pos += cmdsize;
+    }
+    deps
+}
+
 fn parse_standalone(name: String, bytes: Arc<[u8]>) -> Option<StandaloneTarget> {
     let slice = macho::arm_slice(&bytes).ok()?;
     let arm_offset = (slice.as_ptr() as usize).checked_sub(bytes.as_ptr() as usize)?;
@@ -531,11 +576,13 @@ fn parse_standalone(name: String, bytes: Arc<[u8]>) -> Option<StandaloneTarget> 
         seeds: parsed.seeds,
         visited,
         compiled_groups: AtomicUsize::new(0),
+        priority: 100,
     })
 }
 
 fn parse_shared_cache(
     cache: &Arc<[u8]>,
+    seed_libs: &HashSet<String>,
 ) -> Result<(Vec<(u32, u64, usize)>, Vec<SharedTarget>)> {
     ensure!(
         cache.len() >= 32 && cache.starts_with(b"dyld_v1"),
@@ -568,33 +615,79 @@ fn parse_shared_cache(
         all_mappings.push((addr, u32::try_from(size)?, u32::try_from(off)?));
     }
 
-    let mut seen_va = HashSet::new();
-    let mut targets = Vec::new();
+    // Collect every image with its linked-library basenames, then grow the
+    // allowed set to the transitive dependency closure of the core libraries
+    // and whatever the standalone targets (core executables and built-in
+    // apps discovered by the caller) link against.
+    let mut images: Vec<(u64, String, usize, Vec<String>)> = Vec::new();
     for i in 0..img_cnt {
         let entry = img_off + i * 32;
         let image_va = read_u64(cache, entry).context("image va")?;
         let path_off = read_u32(cache, entry + 24).context("image path offset")? as usize;
         let path = string_at(cache, path_off);
-        let base_name = path.rsplit('/').next().unwrap_or("");
-        if !CORE_SHARED_LIBS.contains(&base_name) || !seen_va.insert(image_va) {
-            continue;
-        }
+        let base_name = path.rsplit('/').next().unwrap_or("").to_owned();
         let Some(header_off) = va_to_offset(image_va, &all_mappings) else {
             continue;
         };
-        let Some(parsed) = parse_macho(cache, header_off, Some(image_va)) else {
+        let deps = macho_deps(cache, header_off);
+        images.push((image_va, base_name, header_off, deps));
+    }
+    let mut allowed: HashSet<String> =
+        CORE_SHARED_LIBS.iter().map(|name| (*name).to_owned()).collect();
+    allowed.extend(seed_libs.iter().cloned());
+    loop {
+        let mut grown = false;
+        for (_, name, _, deps) in &images {
+            if allowed.contains(name) {
+                for dep in deps {
+                    if allowed.insert(dep.clone()) {
+                        grown = true;
+                    }
+                }
+            }
+        }
+        if !grown {
+            break;
+        }
+    }
+
+    let core_rank: HashMap<&str, usize> = CORE_SHARED_LIBS
+        .iter()
+        .enumerate()
+        .map(|(rank, name)| (*name, rank))
+        .collect();
+    let mut seen_va = HashSet::new();
+    let mut targets = Vec::new();
+    for (image_va, base_name, header_off, _) in &images {
+        if !allowed.contains(base_name) || !seen_va.insert(*image_va) {
+            continue;
+        }
+        let Some(parsed) = parse_macho(cache, *header_off, Some(*image_va)) else {
             continue;
         };
         if !parsed.seeds.is_empty() {
             let visited = VisitedBitmap::from_ranges(&parsed.code_ranges);
             targets.push(SharedTarget {
-                name: base_name.to_owned(),
+                name: base_name.clone(),
                 seeds: parsed.seeds,
                 visited,
                 compiled_groups: AtomicUsize::new(0),
+                priority: core_rank
+                    .get(base_name.as_str())
+                    .map(|rank| 10 + *rank as u32)
+                    .unwrap_or(200),
             });
         }
     }
+    // Priority order for the compile budget in compile_targets: core
+    // libraries first (in listed order), then the rest by ascending seed
+    // count so smaller libraries fill the remaining budget first.
+    targets.sort_by_key(|target| {
+        (
+            core_rank.get(target.name.as_str()).copied().unwrap_or(usize::MAX),
+            target.seeds.len(),
+        )
+    });
     Ok((exec_ranges, targets))
 }
 
@@ -695,8 +788,8 @@ fn ensure_shared_pages(
 }
 
 fn compile_targets(
-    standalone: Vec<StandaloneTarget>,
-    shared_cache: Option<(Arc<[u8]>, Vec<(u32, u64, usize)>, Vec<SharedTarget>)>,
+    mut standalone: Vec<StandaloneTarget>,
+    mut shared_cache: Option<(Arc<[u8]>, Vec<(u32, u64, usize)>, Vec<SharedTarget>)>,
     spec: &Path,
     cache_dir: &Path,
     fingerprint: &str,
@@ -704,6 +797,46 @@ fn compile_targets(
     progress: &Arc<Progress>,
 ) -> Result<Summary> {
     let t0 = Instant::now();
+    // Admit targets in unified priority order (core executables, then core
+    // shared libraries, then built-in apps, then remaining libraries; by
+    // ascending seed count within a tier) until the estimated group budget
+    // is exhausted.
+    let trace_aot = std::env::var_os("ALUMINA_TRACE_AOT").is_some();
+    {
+        let mut admission: Vec<(u32, usize, bool, usize)> = Vec::new();
+        for (idx, target) in standalone.iter().enumerate() {
+            admission.push((target.priority, target.seeds.len(), false, idx));
+        }
+        if let Some((_, _, list)) = &shared_cache {
+            for (idx, target) in list.iter().enumerate() {
+                admission.push((target.priority, target.seeds.len(), true, idx));
+            }
+        }
+        admission.sort();
+        let mut budget = MAX_AOT_GROUPS_EST;
+        let mut keep_standalone = vec![false; standalone.len()];
+        let mut keep_shared = vec![false; shared_cache.as_ref().map_or(0, |(_, _, list)| list.len())];
+        for (priority, seeds, shared, idx) in admission {
+            let est = seeds.saturating_mul(GROUPS_PER_SEED_EST);
+            if est <= budget {
+                budget -= est;
+                if shared { keep_shared[idx] = true; } else { keep_standalone[idx] = true; }
+            } else if trace_aot {
+                let name = if shared {
+                    shared_cache.as_ref().unwrap().2[idx].name.as_str()
+                } else {
+                    standalone[idx].name.as_str()
+                };
+                eprintln!("aot-skip {} {} seeds={} priority={} (budget)", if shared { "shared" } else { "standalone" }, name, seeds, priority);
+            }
+        }
+        let mut kept_idx = 0;
+        standalone.retain(|_| { let keep = keep_standalone[kept_idx]; kept_idx += 1; keep });
+        if let Some((_, _, list)) = &mut shared_cache {
+            let mut kept_idx = 0;
+            list.retain(|_| { let keep = keep_shared[kept_idx]; kept_idx += 1; keep });
+        }
+    }
     let target_count = standalone.len()
         + shared_cache.as_ref().map_or(0, |(_, _, list)| list.len());
     let mut chunks = Vec::new();
@@ -782,6 +915,7 @@ fn compile_targets(
                                 if needs_init {
                                     let mut vm = template.instantiate(&config)?;
                                     crate::neon::install(&mut vm);
+                                    crate::armv7s::install(&mut vm);
                                     let lifts = SharedLifts::default();
                                     let seg_end = t.text_fileoff + t.text_filesize;
                                     let slice = &t.bytes[t.arm_offset..];
@@ -850,6 +984,7 @@ fn compile_targets(
                                 if shared_vm.is_none() {
                                     let mut vm = template.instantiate(&config)?;
                                     crate::neon::install(&mut vm);
+                                    crate::armv7s::install(&mut vm);
                                     vm.cpu.mem.set_capacity(65536);
                                     let lifts = SharedLifts::default();
                                     for &(addr, size, _) in exec_ranges {
@@ -996,6 +1131,8 @@ pub fn precompile_pack(
 ) -> Result<Summary> {
     progress.set_stage("Scanning system binaries…");
     let mut standalone = Vec::new();
+    let mut seed_libs: HashSet<String> = HashSet::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
     for &path in CORE_EXECUTABLES {
         if cancel.load(Ordering::Relaxed) {
             bail!("cancelled");
@@ -1003,15 +1140,50 @@ pub fn precompile_pack(
         let Ok(bytes) = pack.file(path) else {
             continue;
         };
+        seen_paths.insert(path.to_owned());
+        if let Ok(slice) = macho::arm_slice(&bytes) {
+            seed_libs.extend(macho_deps(slice, 0));
+        }
         let name = path.rsplit('/').next().unwrap_or(path).to_owned();
-        if let Some(target) = parse_standalone(name, bytes) {
+        if let Some(mut target) = parse_standalone(name, bytes) {
+            target.priority = 0;
+            standalone.push(target);
+        }
+    }
+    // Every built-in app under /Applications joins the offline translation
+    // set: its executable is a standalone target and its linked libraries
+    // seed the shared-cache dependency closure below.
+    for (entry_name, _) in pack.list("/Applications") {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("cancelled");
+        }
+        let Some(stem) = entry_name.strip_suffix(".app") else {
+            continue;
+        };
+        let exe_path = format!("/Applications/{entry_name}/{stem}");
+        if !seen_paths.insert(exe_path.clone()) {
+            continue;
+        }
+        let Ok(bytes) = pack.file(&exe_path) else {
+            continue;
+        };
+        if let Ok(slice) = macho::arm_slice(&bytes) {
+            seed_libs.extend(macho_deps(slice, 0));
+        }
+        if let Some(target) = parse_standalone(stem.to_owned(), bytes) {
             standalone.push(target);
         }
     }
 
+    // Smaller built-in apps first so the compile budget covers as many
+    // apps as possible; core executables keep their priority order.
+    let core_count = CORE_EXECUTABLES.len();
+    if standalone.len() > core_count {
+        standalone[core_count..].sort_by_key(|target| target.seeds.len());
+    }
     progress.set_stage("Scanning dyld shared cache…");
-    let shared_cache = if let Ok(cache) = pack.file(pack::DYLD_CACHE) {
-        let (exec_ranges, targets) = parse_shared_cache(&cache)?;
+    let shared_cache = if let Ok(cache) = pack.file(pack.device.dyld_cache()) {
+        let (exec_ranges, targets) = parse_shared_cache(&cache, &seed_libs)?;
         if !exec_ranges.is_empty() && !targets.is_empty() {
             Some((cache, exec_ranges, targets))
         } else {

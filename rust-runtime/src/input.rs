@@ -9,8 +9,8 @@ pub fn enqueue(input: &Input, kind: u32, x: f32, y: f32) {
     }
     let mut packet = [0; 20];
     packet[..4].copy_from_slice(&kind.to_le_bytes());
-    packet[4..8].copy_from_slice(&x.clamp(0., 320.).to_le_bytes());
-    packet[8..12].copy_from_slice(&y.clamp(0., 480.).to_le_bytes());
+    packet[4..8].copy_from_slice(&x.to_le_bytes());
+    packet[8..12].copy_from_slice(&y.to_le_bytes());
     push(input, packet);
 }
 
@@ -24,6 +24,17 @@ pub fn push(input: &Input, packet: [u8; 20]) {
         queue.push_back(packet);
     }
     if let Some(t)=crate::display::trace_time(){eprintln!("input-queued {t:.6} {kind} {}",queue.len());}
+}
+
+/// Keep a contact on the panel of the guest that reads it. The hosts queue points
+/// without knowing the model, so the edge is applied when the guest takes the packet.
+pub fn clamp_to_screen(packet: &mut [u8; 20], screen: crate::display::ScreenSize) {
+    if !(1..=7).contains(&packet[0]) { return; }
+    let (width, height) = screen.points();
+    for (at, max) in [(4, width), (8, height)] {
+        let value = f32::from_le_bytes(packet[at..at + 4].try_into().unwrap());
+        packet[at..at + 4].copy_from_slice(&value.clamp(0., max).to_le_bytes());
+    }
 }
 
 pub fn packet_size(packet: &[u8; 20]) -> u32 {
@@ -115,6 +126,31 @@ impl crate::machine::Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contacts_stay_on_the_panel_of_the_reading_guest() {
+        use crate::display::ScreenSize;
+        let read = |x, y, screen| {
+            let input = Input::default();
+            enqueue(&input, 1, x, y);
+            let mut packet = input.lock().unwrap().pop_front().unwrap();
+            clamp_to_screen(&mut packet, screen);
+            [4, 8].map(|at| f32::from_le_bytes(packet[at..at + 4].try_into().unwrap()))
+        };
+        for (screen, height) in [(ScreenSize::RETINA_3_5, 480.), (ScreenSize::RETINA_4, 568.)] {
+            assert_eq!(read(400., 900., screen), [320., height]);
+            assert_eq!(read(-5., -1., screen), [0., 0.]);
+            assert_eq!(read(46., 435., screen), [46., 435.]);
+        }
+        // The iPhone 5 dock lies below the edge of the shorter panel.
+        assert_eq!(read(46., 523., ScreenSize::RETINA_4), [46., 523.]);
+        assert_eq!(read(46., 523., ScreenSize::RETINA_3_5), [46., 480.]);
+        // Keyboard packets carry other fields at the same offsets.
+        let mut key = [0xff; 20]; key[0] = 11;
+        let before = key;
+        clamp_to_screen(&mut key, ScreenSize::RETINA_3_5);
+        assert_eq!(key, before);
+    }
 
     #[test]
     fn queued_motion_keeps_first_and_latest_positions_between_button_edges() {

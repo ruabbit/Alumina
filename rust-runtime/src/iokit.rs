@@ -74,6 +74,24 @@ impl DeviceTree {
             crate::pack::Device::IPhone4_1 => [
                 ("model-number", "MD234"), ("region-info", "LL/A"), ("serial-number", "SIMN94000001"),
             ],
+            crate::pack::Device::IPhone3_1 => [
+                ("model-number", "MC603"), ("region-info", "LL/A"), ("serial-number", "SIMN90000001"),
+            ],
+            crate::pack::Device::IPhone3_2 => [
+                ("model-number", "MD128"), ("region-info", "LL/A"), ("serial-number", "SIMN90B00001"),
+            ],
+            crate::pack::Device::IPhone3_3 => [
+                ("model-number", "MC676"), ("region-info", "LL/A"), ("serial-number", "SIMN92000001"),
+            ],
+            crate::pack::Device::IPhone5_1 => [
+                ("model-number", "MD634"), ("region-info", "LL/A"), ("serial-number", "SIMN41000001"),
+            ],
+            crate::pack::Device::IPhone5_2 => [
+                ("model-number", "MD654"), ("region-info", "LL/A"), ("serial-number", "SIMN42000001"),
+            ],
+            crate::pack::Device::IPod5_1 => [
+                ("model-number", "MD723"), ("region-info", "LL/A"), ("serial-number", "SIMN78000001"),
+            ],
             crate::pack::Device::IPod4_1 => [
                 ("model-number", "MC540"), ("region-info", "LL/A"), ("serial-number", "SIMN81000001"),
             ],
@@ -93,9 +111,38 @@ impl DeviceTree {
         let object = identity
             .as_object()
             .context("device identity must map tree paths to properties")?;
+        // WLAN and Bluetooth controller nodes moved between iOS releases
+        // (iPhone 4s: hsic/wlan on iOS 5.0 vs usb-ehci/wlan on iOS 6;
+        // uart3 vs uart1 bluetooth), so a donor identity exported under one
+        // firmware must land on whichever equivalent node this guest tree
+        // actually has instead of failing the whole identity.
+        const WLAN_PATHS: [&str; 3] = [
+            "IODeviceTree:/arm-io/usb-complex/usb-ehci/wlan",
+            "IODeviceTree:/hsic/wlan",
+            "IODeviceTree:/arm-io/sdio",
+        ];
+        const BLUETOOTH_PATHS: [&str; 2] = [
+            "IODeviceTree:/arm-io/uart3/bluetooth",
+            "IODeviceTree:/arm-io/uart1/bluetooth",
+        ];
         for (path, properties) in object {
+            let effective = if WLAN_PATHS.contains(&path.as_str()) {
+                WLAN_PATHS
+                    .iter()
+                    .find(|candidate| self.find(candidate).is_some())
+                    .copied()
+                    .unwrap_or(path.as_str())
+            } else if BLUETOOTH_PATHS.contains(&path.as_str()) {
+                BLUETOOTH_PATHS
+                    .iter()
+                    .find(|candidate| self.find(candidate).is_some())
+                    .copied()
+                    .unwrap_or(path.as_str())
+            } else {
+                path.as_str()
+            };
             let node = self
-                .find(path)
+                .find(effective)
                 .with_context(|| format!("device identity path {path} is not in the tree"))?;
             let properties = properties
                 .as_object()
@@ -140,6 +187,50 @@ impl DeviceTree {
             }
         }
         Ok(())
+    }
+    /// Apply a synthetic virtual identity for offline Hactivation mode.
+    /// Unlike a raw donor JSON, WLAN and Bluetooth MAC addresses are written
+    /// only into whichever controller nodes exist in this firmware's tree
+    /// (e.g. `hsic/wlan` on iOS 5 vs `usb-ehci/wlan` on iOS 6 vs `sdio` on
+    /// iPod touch 4), so one virtual identity works across every iOS build.
+    pub fn apply_virtual_identity(&mut self, identity: &crate::donor::VirtualIdentity) -> Result<()> {
+        let mut map = serde_json::Map::new();
+        map.insert(
+            "IODeviceTree:/".into(),
+            serde_json::json!({
+                "serial-number": identity.serial,
+                "model-number": identity.model_number,
+                "region-info": identity.region_info,
+            }),
+        );
+        if self.find("IODeviceTree:/chosen").is_some() {
+            map.insert(
+                "IODeviceTree:/chosen".into(),
+                serde_json::json!({
+                    "unique-chip-id": identity.ecid,
+                }),
+            );
+        }
+        let wifi = crate::donor::VirtualIdentity::format_mac(identity.wifi_mac);
+        for path in [
+            "IODeviceTree:/arm-io/usb-complex/usb-ehci/wlan",
+            "IODeviceTree:/hsic/wlan",
+            "IODeviceTree:/arm-io/sdio",
+        ] {
+            if self.find(path).is_some() {
+                map.insert(path.into(), serde_json::json!({ "local-mac-address": wifi }));
+            }
+        }
+        let bt = crate::donor::VirtualIdentity::format_mac(identity.bt_mac);
+        for path in [
+            "IODeviceTree:/arm-io/uart3/bluetooth",
+            "IODeviceTree:/arm-io/uart1/bluetooth",
+        ] {
+            if self.find(path).is_some() {
+                map.insert(path.into(), serde_json::json!({ "local-mac-address": bt }));
+            }
+        }
+        self.apply_identity(&serde_json::Value::Object(map))
     }
     /// Publish the boot display scale for the iPhone 4s Retina framebuffer.
     pub fn populate_n94_display(&mut self) {
@@ -326,6 +417,89 @@ mod tests {
         assert!(tree.apply_identity(&missing).is_err());
         let zero: serde_json::Value = serde_json::json!({"IODeviceTree:/chosen": {"unique-chip-id": 0}});
         assert!(tree.apply_identity(&zero).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn donor_identity_paths_remap_across_firmware_tree_layouts() -> Result<()> {
+        // iOS 5.0 iPhone 4s tree: hsic/wlan + uart3/bluetooth. The donor
+        // identity exported under iOS 6 names usb-ehci/wlan instead; the MAC
+        // must land on the hsic node rather than failing the whole identity.
+        let chosen = node("chosen", &[("unique-chip-id", &[0; 8])], &[]);
+        let wlan = node("wlan", &[("local-mac-address", &[0; 6])], &[]);
+        let hsic = node("hsic", &[], &[wlan]);
+        let bluetooth = node("bluetooth", &[("local-mac-address", &[0; 6])], &[]);
+        let uart = node("uart3", &[], &[bluetooth]);
+        let arm = node("arm-io", &[], &[uart]);
+        let root = node("device-tree", &[("serial-number", &[0; 16])], &[chosen, hsic, arm]);
+        let mut tree = DeviceTree::parse(&root)?;
+        let identity: serde_json::Value = serde_json::json!({
+            "IODeviceTree:/arm-io/usb-complex/usb-ehci/wlan": {"local-mac-address": "44:d8:84:39:78:0c"},
+            "IODeviceTree:/arm-io/uart3/bluetooth": {"local-mac-address": "44:d8:84:39:78:0d"},
+        });
+        tree.apply_identity(&identity)?;
+        let wlan = tree.find("IODeviceTree:/hsic/wlan").unwrap();
+        assert_eq!(tree.properties(wlan)["local-mac-address"], [0x44, 0xd8, 0x84, 0x39, 0x78, 0x0c]);
+        let bluetooth = tree.find("IODeviceTree:/arm-io/uart3/bluetooth").unwrap();
+        assert_eq!(tree.properties(bluetooth)["local-mac-address"], [0x44, 0xd8, 0x84, 0x39, 0x78, 0x0d]);
+
+        // iPod touch 4 tree: arm-io/sdio + uart1/bluetooth, fed with an
+        // iPhone iOS 5 hsic/wlan export.
+        let sdio = node("sdio", &[("local-mac-address", &[0; 6])], &[]);
+        let bt = node("bluetooth", &[("local-mac-address", &[0; 6])], &[]);
+        let uart1 = node("uart1", &[], &[bt]);
+        let arm = node("arm-io", &[], &[sdio, uart1]);
+        let root = node("device-tree", &[("serial-number", &[0; 16])], &[arm]);
+        let mut tree = DeviceTree::parse(&root)?;
+        let identity: serde_json::Value = serde_json::json!({
+            "IODeviceTree:/hsic/wlan": {"local-mac-address": "44:d8:84:39:78:0e"},
+            "IODeviceTree:/arm-io/uart3/bluetooth": {"local-mac-address": "44:d8:84:39:78:0f"},
+        });
+        tree.apply_identity(&identity)?;
+        let wlan = tree.find("IODeviceTree:/arm-io/sdio").unwrap();
+        assert_eq!(tree.properties(wlan)["local-mac-address"], [0x44, 0xd8, 0x84, 0x39, 0x78, 0x0e]);
+        let bluetooth = tree.find("IODeviceTree:/arm-io/uart1/bluetooth").unwrap();
+        assert_eq!(tree.properties(bluetooth)["local-mac-address"], [0x44, 0xd8, 0x84, 0x39, 0x78, 0x0f]);
+        Ok(())
+    }
+
+    #[test]
+    fn virtual_identity_populates_present_wlan_and_bt_nodes_across_tree_layouts() -> Result<()> {
+        let virtual_id = crate::donor::VirtualIdentity::generate(crate::pack::Device::IPhone4_1)?;
+        for (wlan_parent, wlan_name, bt_uart) in [
+            ("hsic", "wlan", "uart3"),
+            ("arm-io", "sdio", "uart1"),
+        ] {
+            let chosen = node("chosen", &[("unique-chip-id", &[0; 8])], &[]);
+            let wlan = node(wlan_name, &[("local-mac-address", &[0; 6])], &[]);
+            let bt = node("bluetooth", &[("local-mac-address", &[0; 6])], &[]);
+            let uart = node(bt_uart, &[], &[bt]);
+            let children = if wlan_parent == "arm-io" {
+                vec![chosen, node("arm-io", &[], &[wlan, uart])]
+            } else {
+                vec![chosen, node(wlan_parent, &[], &[wlan]), node("arm-io", &[], &[uart])]
+            };
+            let raw = node(
+                "device-tree",
+                &[
+                    ("serial-number", &[0; 32]),
+                    ("model-number", &[0; 32]),
+                    ("region-info", &[0; 32]),
+                ],
+                &children,
+            );
+            let mut tree = DeviceTree::parse(&raw)?;
+            tree.apply_virtual_identity(&virtual_id)?;
+            assert_eq!(tree.platform_serial(), Some(virtual_id.serial.as_str()));
+            let chosen_idx = tree.find("IODeviceTree:/chosen").unwrap();
+            assert_eq!(tree.properties(chosen_idx)["unique-chip-id"], virtual_id.ecid.to_le_bytes());
+            let wlan_path = format!("IODeviceTree:/{wlan_parent}/{wlan_name}");
+            let wlan_idx = tree.find(&wlan_path).unwrap();
+            assert_eq!(tree.properties(wlan_idx)["local-mac-address"], virtual_id.wifi_mac);
+            let bt_path = format!("IODeviceTree:/arm-io/{bt_uart}/bluetooth");
+            let bt_idx = tree.find(&bt_path).unwrap();
+            assert_eq!(tree.properties(bt_idx)["local-mac-address"], virtual_id.bt_mac);
+        }
         Ok(())
     }
 }

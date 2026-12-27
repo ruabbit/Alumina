@@ -68,8 +68,122 @@ fn unpack(data: &[u8], size: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-pub const DYLD_CACHE: &str = "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_armv7";
-fn asset_digest(data: &[u8]) -> String {
+
+const PURPLEBUDDY_PREFERENCES: &str = "/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist";
+
+/// Read one file out of an installed system image (index.json + raw shard),
+/// the same layout the pack loads, without opening a second pack.
+#[cfg(target_os = "macos")]
+fn system_file(dir: &Path, path: &str) -> Result<Vec<u8>> {
+    let index: Value = serde_json::from_reader(File::open(dir.join("index.json")).with_context(|| format!("index in {}", dir.display()))?)?;
+    for tree in array(&index["trees"])? {
+        for entry in array(&tree["entries"])? {
+            if entry[0].as_str() != Some(path) { continue; }
+            let size = num(&entry[4])?;
+            let location = entry.as_array().and_then(|fields| fields.last()).and_then(Value::as_array).context("file without a location")?;
+            let url = array(&index["shards"])?[num(&location[0])?]["url"].as_str().context("shard without a url")?;
+            let mut file = File::open(dir.join(url))?;
+            file.seek(SeekFrom::Start(num(&location[1])? as u64))?;
+            let mut out = vec![0; size];
+            file.read_exact(&mut out)?;
+            return Ok(out);
+        }
+    }
+    bail!("guest file missing in {}: {path}", dir.display())
+}
+
+/// Unpacks a Mav5 release archive into the files a restore leaves behind, as
+/// (guest path, contents). Real hardware personalizes the images on the way.
+#[cfg(target_os = "macos")]
+pub(crate) fn personalized_mav5(source: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
+    use std::os::unix::fs::DirBuilderExt;
+    use crate::modem_mdm9615::{MEMBERS, PERSONALIZED_ARCHIVE};
+    let scratch = std::env::temp_dir().join(format!("alumina-mav5-{:032x}", getrandom::u64().map_err(|e| anyhow!("temporary directory name: {e}"))?));
+    fs::DirBuilder::new().mode(0o700).create(&scratch)?;
+    let collect = || -> Result<Vec<(&'static str, Vec<u8>)>> {
+        fs::write(scratch.join("release.zip"), source)?;
+        let unpack = std::process::Command::new("/usr/bin/unzip").current_dir(&scratch)
+            .env_remove("UNZIP").env_remove("UNZIPOPT")
+            .args(["-qq", "release.zip"]).args(MEMBERS).output()?;
+        ensure!(unpack.status.success(), "unable to extract installed Mav5 components");
+        MEMBERS.into_iter().map(|name| Ok((name, fs::read(scratch.join(name))?))).collect()
+    };
+    let images = collect();
+    fs::remove_dir_all(&scratch)?;
+    let images = images?;
+    let mut members: Vec<(&str, &[u8])> = images.iter().map(|(name, bytes)| (*name, bytes.as_slice())).collect();
+    members.push(("Options.plist", &[]));
+    let archive = store_zip(&members);
+    let (directory, _) = PERSONALIZED_ARCHIVE.rsplit_once('/').expect("absolute path");
+    let mut files: Vec<_> = images.into_iter().filter(|(name, _)| *name != "restoresbl1.mbn")
+        .map(|(name, bytes)| (format!("{directory}/{name}"), bytes)).collect();
+    files.push((PERSONALIZED_ARCHIVE.to_owned(), archive));
+    Ok(files)
+}
+
+/// Store-only ZIP (method 0, no extra fields) for the firmware package: the
+/// retail reader only scans the last 64 KiB for the end-of-central-directory
+/// record, and nothing in the package is compressed.
+#[cfg(target_os = "macos")]
+pub(crate) fn store_zip(members: &[(&str, &[u8])]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+        let table = TABLE.get_or_init(|| {
+            let mut table = [0u32; 256];
+            for (n, slot) in table.iter_mut().enumerate() {
+                let mut crc = n as u32;
+                for _ in 0..8 { crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 }; }
+                *slot = crc;
+            }
+            table
+        });
+        let mut crc = !0u32;
+        for &byte in data { crc = table[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8); }
+        !crc
+    }
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in members {
+        let offset = out.len() as u32;
+        let crc = crc32(data);
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&20u16.to_le_bytes());
+        // flags, method, mod time, mod date
+        out.extend_from_slice(&[0u8; 8]);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+        central.extend_from_slice(b"PK\x01\x02");
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        // flags, method, mod time, mod date
+        central.extend_from_slice(&[0u8; 8]);
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&[0u8; 12]);
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let directory_offset = out.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&[0u8; 4]);
+    out.extend_from_slice(&(members.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(members.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&directory_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+
+pub(crate) fn asset_digest(data: &[u8]) -> String {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         unsafe extern "C" {
@@ -115,10 +229,11 @@ pub fn expand_initial(dir: &Path, output: &Path) -> Result<()> {
 pub fn prepare_shared_cache(dir: &Path, output: &Path) -> Result<Value> {
     use std::io::Write;
     let mut pack = Pack::open(dir)?;
-    let Some(entry) = pack.entries.get(DYLD_CACHE) else { return Ok(Value::Null); };
+    let dyld_cache = pack.device.dyld_cache();
+    let Some(entry) = pack.entries.get(dyld_cache) else { return Ok(Value::Null); };
     let shard_index = entry.value[6].as_array().and_then(|extent| extent.first())
         .and_then(|index| index.as_u64());
-    let bytes = pack.file(DYLD_CACHE)?;
+    let bytes = pack.file(dyld_cache)?;
     File::create_new(output)?.write_all(&bytes)?;
     let mut result = serde_json::json!({
         "asset": {"size": bytes.len(), "raw": bytes.len(), "encoding": "raw", "sha256": asset_digest(&bytes)}
@@ -148,35 +263,129 @@ struct Entry {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Device {
     IPhone4_1,
+    IPhone3_1,
+    IPhone3_2,
+    IPhone3_3,
     IPod4_1,
+    IPhone5_1,
+    IPhone5_2,
+    IPod5_1,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ModemNode { Ice3, Phoenix, Mdm9615Uart }
 impl Device {
-    pub const ALL: [Self; 2] = [Self::IPhone4_1, Self::IPod4_1];
+    pub const ALL: [Self; 8] = [
+        Self::IPhone5_1, Self::IPhone5_2, Self::IPhone4_1, Self::IPhone3_1, Self::IPhone3_2, Self::IPhone3_3,
+        Self::IPod5_1, Self::IPod4_1,
+    ];
     pub const fn product_type(self) -> &'static str {
-        match self { Self::IPhone4_1 => "iPhone4,1", Self::IPod4_1 => "iPod4,1" }
+        match self {
+            Self::IPhone4_1 => "iPhone4,1",
+            Self::IPhone3_1 => "iPhone3,1",
+            Self::IPhone3_2 => "iPhone3,2",
+            Self::IPhone3_3 => "iPhone3,3",
+            Self::IPod4_1 => "iPod4,1",
+            Self::IPhone5_1 => "iPhone5,1",
+            Self::IPhone5_2 => "iPhone5,2",
+            Self::IPod5_1 => "iPod5,1",
+        }
     }
+    /// Host-side name for menus and status text; unique for every model.
     pub const fn display_name(self) -> &'static str {
-        match self { Self::IPhone4_1 => "iPhone 4s", Self::IPod4_1 => "iPod touch 4" }
+        match self {
+            Self::IPhone4_1 => "iPhone 4s",
+            Self::IPhone3_1 => "iPhone 4 (GSM)",
+            Self::IPhone3_2 => "iPhone 4 (GSM, Rev A)",
+            Self::IPhone3_3 => "iPhone 4 (CDMA)",
+            Self::IPod4_1 => "iPod touch 4",
+            Self::IPhone5_1 => "iPhone 5 (GSM)",
+            Self::IPhone5_2 => "iPhone 5 (Global)",
+            Self::IPod5_1 => "iPod touch 5",
+        }
     }
     pub const fn short_name(self) -> &'static str {
-        match self { Self::IPhone4_1 => "iPhone", Self::IPod4_1 => "iPod touch" }
+        match self {
+            Self::IPhone5_1 | Self::IPhone5_2 | Self::IPhone4_1 | Self::IPhone3_1 | Self::IPhone3_2 | Self::IPhone3_3 => "iPhone",
+            Self::IPod4_1 | Self::IPod5_1 => "iPod touch",
+        }
     }
     pub const fn hostname(self) -> &'static str {
-        match self { Self::IPhone4_1 => "iPhone", Self::IPod4_1 => "iPod" }
+        match self {
+            Self::IPhone5_1 | Self::IPhone5_2 | Self::IPhone4_1 | Self::IPhone3_1 | Self::IPhone3_2 | Self::IPhone3_3 => "iPhone",
+            Self::IPod4_1 | Self::IPod5_1 => "iPod",
+        }
     }
     pub const fn board(self, dev: bool) -> &'static str {
         match (self, dev) {
             (Self::IPhone4_1, false) => "N94AP",
             (Self::IPhone4_1, true) => "N94DEV",
+            (Self::IPhone3_1, false) => "N90AP",
+            (Self::IPhone3_1, true) => "N90DEV",
+            (Self::IPhone3_2, false) => "N90bAP",
+            (Self::IPhone3_2, true) => "N90bDEV",
+            (Self::IPhone3_3, false) => "N92AP",
+            (Self::IPhone3_3, true) => "N92DEV",
             (Self::IPod4_1, false) => "N81AP",
             (Self::IPod4_1, true) => "N81DEV",
+            (Self::IPhone5_1, false) => "N41AP",
+            (Self::IPhone5_1, true) => "N41DEV",
+            (Self::IPhone5_2, false) => "N42AP",
+            (Self::IPhone5_2, true) => "N42DEV",
+            (Self::IPod5_1, false) => "N78AP",
+            (Self::IPod5_1, true) => "N78DEV",
         }
     }
-    pub const fn has_baseband(self) -> bool { matches!(self, Self::IPhone4_1) }
+    pub const fn has_baseband(self) -> bool { !matches!(self, Self::IPod4_1 | Self::IPod5_1) }
+    /// Apple A6 (S5L8950X): the armv7s models.
+    pub const fn is_armv7s(self) -> bool { matches!(self, Self::IPhone5_1 | Self::IPhone5_2) }
+    /// The shared cache this model's dyld maps.
+    pub const fn dyld_cache(self) -> &'static str {
+        if self.is_armv7s() { "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_armv7s" }
+        else { "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_armv7" }
+    }
+    /// Instruction definitions under the bundled `resources` directory.
+    pub fn instruction_set(self, resources: &Path) -> PathBuf {
+        if self.is_armv7s() { resources.join("armv7s") } else { resources.to_owned() }
+    }
+    /// Qualcomm MDM9615 ("Mav5") over HSIC USB.
+    pub const fn is_mdm9615_baseband(self) -> bool { matches!(self, Self::IPhone5_1 | Self::IPhone5_2) }
+    pub const fn is_ice3_baseband(self) -> bool { matches!(self, Self::IPhone3_1 | Self::IPhone3_2) }
+    pub const fn is_phoenix_baseband(self) -> bool { matches!(self, Self::IPhone3_3) }
+    /// Whether the iOS 5 adapter answers CoreTelephony calls itself: only on an
+    /// iPhone 4s running without its USB modem (`usb_modem`). An iPhone 4 always
+    /// asks the real CommCenter. With its modem on the answers come from the
+    /// modem, and with it off there is no carrier or firmware version to report.
+    pub const fn telephony_stubs(self, usb_modem: bool) -> bool {
+        matches!(self, Self::IPhone4_1) && !usb_modem
+    }
+    /// iOS 5.0 on an iPhone 4 must not start with the installer's `SetupDone`.
+    /// SpringBoard (9A334, 0xcf120) runs Setup when that key is unset or the phone is
+    /// not activated, and asks again once Setup has launched before it removes the
+    /// Apple logo window. A new volume is not activated yet at the first question and
+    /// is at the second, so with the key set the logo stays on top for good. Setup
+    /// writes the key itself when the user finishes it.
+    pub fn boots_into_setup(self, build: &str) -> bool {
+        build == "9A334" && (self.is_ice3_baseband() || self.is_phoenix_baseband())
+    }
+    /// Which virtual modem owns a guest device node. `None` for every path
+    /// while the baseband switch is off, so a disabled modem has no nodes.
+    pub fn modem_node(self, path: &str, enabled: bool) -> Option<ModemNode> {
+        if !enabled { return None; }
+        if self.is_ice3_baseband() && crate::modem_ice3::is_ice3_device_path(path) { return Some(ModemNode::Ice3); }
+        if self.is_phoenix_baseband() && crate::modem_phoenix::is_phoenix_device_path(path) { return Some(ModemNode::Phoenix); }
+        if self.is_mdm9615_baseband() && path == crate::modem_uart::PATH { return Some(ModemNode::Mdm9615Uart); }
+        None
+    }
     pub fn from_arg(value: &str) -> Option<Self> {
         match value.to_ascii_lowercase().as_str() {
             "iphone4,1" | "iphone4s" | "n94" | "n94ap" | "4s" => Some(Self::IPhone4_1),
+            "iphone3,1" | "iphone4" | "n90" | "n90ap" => Some(Self::IPhone3_1),
+            "iphone3,2" | "n90b" | "n90bap" => Some(Self::IPhone3_2),
+            "iphone3,3" | "n92" | "n92ap" => Some(Self::IPhone3_3),
             "ipod4,1" | "ipod4" | "ipodtouch4" | "n81" | "n81ap" => Some(Self::IPod4_1),
+            "iphone5,1" | "iphone5" | "n41" | "n41ap" => Some(Self::IPhone5_1),
+            "iphone5,2" | "n42" | "n42ap" => Some(Self::IPhone5_2),
+            "ipod5,1" | "ipod5" | "ipodtouch5" | "n78" | "n78ap" => Some(Self::IPod5_1),
             _ => None,
         }
     }
@@ -190,12 +399,28 @@ fn input_forwarder(device: Device, build: &str) -> Result<&'static [u8]> {
         (Device::IPhone4_1, "10B329") => Ok(include_bytes!("../resources/10B329/inputd.macho")),
         (Device::IPhone4_1, "9B206") => Ok(include_bytes!("../resources/9B206/inputd.macho")),
         (Device::IPhone4_1, "9A334") => Ok(include_bytes!("../resources/inputd.macho")),
+        (Device::IPod5_1, "10B329") => Ok(include_bytes!("../resources/iPod5,1/10B329/inputd.macho")),
+        (Device::IPod5_1, "10A406") => Ok(include_bytes!("../resources/iPod5,1/10A406/inputd.macho")),
         (Device::IPod4_1, "10B329") => Ok(include_bytes!("../resources/iPod4,1/10B329/inputd.macho")),
+        (Device::IPhone3_1, "10B329") => Ok(include_bytes!("../resources/iPhone3,1/10B329/inputd.macho")),
+        (Device::IPhone3_2, "10B329") => Ok(include_bytes!("../resources/iPhone3,2/10B329/inputd.macho")),
+        (Device::IPhone3_3, "10B329") => Ok(include_bytes!("../resources/iPhone3,3/10B329/inputd.macho")),
+        (Device::IPhone3_1, "10A403") => Ok(include_bytes!("../resources/iPhone3,1/10A403/inputd.macho")),
+        (Device::IPhone3_1, "9B206") => Ok(include_bytes!("../resources/iPhone3,1/9B206/inputd.macho")),
+        (Device::IPhone3_1, "9A334") => Ok(include_bytes!("../resources/iPhone3,1/9A334/inputd.macho")),
+        (Device::IPhone3_2, "10A403") => Ok(include_bytes!("../resources/iPhone3,2/10A403/inputd.macho")),
+        (Device::IPhone3_3, "10A403") => Ok(include_bytes!("../resources/iPhone3,3/10A403/inputd.macho")),
+        (Device::IPhone3_3, "9B206") => Ok(include_bytes!("../resources/iPhone3,3/9B206/inputd.macho")),
+        (Device::IPhone3_3, "9A334") => Ok(include_bytes!("../resources/iPhone3,3/9A334/inputd.macho")),
         (Device::IPod4_1, "10A403") => Ok(include_bytes!("../resources/iPod4,1/10A403/inputd.macho")),
         (Device::IPod4_1, "9B206") => Ok(include_bytes!("../resources/iPod4,1/9B206/inputd.macho")),
         (Device::IPod4_1, "9A334") => Ok(include_bytes!("../resources/iPod4,1/9A334/inputd.macho")),
         (Device::IPod4_1, "8L1") => Ok(include_bytes!("../resources/iPod4,1/8L1/inputd.macho")),
         (Device::IPod4_1, "8B118") => Ok(include_bytes!("../resources/iPod4,1/8B118/inputd.macho")),
+        (Device::IPhone5_1, "10A405") => Ok(include_bytes!("../resources/iPhone5,1/10A405/inputd.macho")),
+        (Device::IPhone5_1, "10B329") => Ok(include_bytes!("../resources/iPhone5,1/10B329/inputd.macho")),
+        (Device::IPhone5_2, "10A405") => Ok(include_bytes!("../resources/iPhone5,2/10A405/inputd.macho")),
+        (Device::IPhone5_2, "10B329") => Ok(include_bytes!("../resources/iPhone5,2/10B329/inputd.macho")),
         _ => bail!("missing input forwarder for {} {build}", device.product_type()),
     }
 }
@@ -206,12 +431,28 @@ fn network_helper(device: Device, build: &str) -> Result<&'static [u8]> {
         (Device::IPhone4_1, "10B329") => Ok(include_bytes!("../resources/10B329/netconfig.macho")),
         (Device::IPhone4_1, "9B206") => Ok(include_bytes!("../resources/9B206/netconfig.macho")),
         (Device::IPhone4_1, "9A334") => Ok(include_bytes!("../resources/netconfig.macho")),
+        (Device::IPod5_1, "10B329") => Ok(include_bytes!("../resources/iPod5,1/10B329/netconfig.macho")),
+        (Device::IPod5_1, "10A406") => Ok(include_bytes!("../resources/iPod5,1/10A406/netconfig.macho")),
         (Device::IPod4_1, "10B329") => Ok(include_bytes!("../resources/iPod4,1/10B329/netconfig.macho")),
+        (Device::IPhone3_1, "10B329") => Ok(include_bytes!("../resources/iPhone3,1/10B329/netconfig.macho")),
+        (Device::IPhone3_2, "10B329") => Ok(include_bytes!("../resources/iPhone3,2/10B329/netconfig.macho")),
+        (Device::IPhone3_3, "10B329") => Ok(include_bytes!("../resources/iPhone3,3/10B329/netconfig.macho")),
+        (Device::IPhone3_1, "10A403") => Ok(include_bytes!("../resources/iPhone3,1/10A403/netconfig.macho")),
+        (Device::IPhone3_1, "9B206") => Ok(include_bytes!("../resources/iPhone3,1/9B206/netconfig.macho")),
+        (Device::IPhone3_1, "9A334") => Ok(include_bytes!("../resources/iPhone3,1/9A334/netconfig.macho")),
+        (Device::IPhone3_2, "10A403") => Ok(include_bytes!("../resources/iPhone3,2/10A403/netconfig.macho")),
+        (Device::IPhone3_3, "10A403") => Ok(include_bytes!("../resources/iPhone3,3/10A403/netconfig.macho")),
+        (Device::IPhone3_3, "9B206") => Ok(include_bytes!("../resources/iPhone3,3/9B206/netconfig.macho")),
+        (Device::IPhone3_3, "9A334") => Ok(include_bytes!("../resources/iPhone3,3/9A334/netconfig.macho")),
         (Device::IPod4_1, "10A403") => Ok(include_bytes!("../resources/iPod4,1/10A403/netconfig.macho")),
         (Device::IPod4_1, "9B206") => Ok(include_bytes!("../resources/iPod4,1/9B206/netconfig.macho")),
         (Device::IPod4_1, "9A334") => Ok(include_bytes!("../resources/iPod4,1/9A334/netconfig.macho")),
         (Device::IPod4_1, "8L1") => Ok(include_bytes!("../resources/iPod4,1/8L1/netconfig.macho")),
         (Device::IPod4_1, "8B118") => Ok(include_bytes!("../resources/iPod4,1/8B118/netconfig.macho")),
+        (Device::IPhone5_1, "10A405") => Ok(include_bytes!("../resources/iPhone5,1/10A405/netconfig.macho")),
+        (Device::IPhone5_1, "10B329") => Ok(include_bytes!("../resources/iPhone5,1/10B329/netconfig.macho")),
+        (Device::IPhone5_2, "10A405") => Ok(include_bytes!("../resources/iPhone5,2/10A405/netconfig.macho")),
+        (Device::IPhone5_2, "10B329") => Ok(include_bytes!("../resources/iPhone5,2/10B329/netconfig.macho")),
         _ => bail!("missing network helper for {} {build}", device.product_type()),
     }
 }
@@ -220,6 +461,50 @@ fn network_helper(device: Device, build: &str) -> Result<&'static [u8]> {
 mod helper_tests {
     use super::*;
 
+    #[test]
+    fn every_device_has_a_distinct_display_name() {
+        let names: std::collections::HashSet<_> = Device::ALL.iter().map(|device| device.display_name()).collect();
+        assert_eq!(names.len(), Device::ALL.len());
+    }
+
+    #[test]
+    fn only_an_iphone_4s_without_its_modem_uses_the_telephony_stubs() {
+        for device in Device::ALL {
+            assert_eq!(device.telephony_stubs(false), device == Device::IPhone4_1, "{device:?}");
+            assert!(!device.telephony_stubs(true), "{device:?} with a USB modem");
+        }
+    }
+
+    #[test]
+    fn only_ios_5_0_on_an_iphone_4_drops_the_preset_setup_state() {
+        for device in Device::ALL {
+            for build in ["8B118", "9A334", "9B206", "10A403", "10A405", "10A406", "10B329"] {
+                let iphone4 = matches!(device, Device::IPhone3_1 | Device::IPhone3_2 | Device::IPhone3_3);
+                assert_eq!(device.boots_into_setup(build), iphone4 && build == "9A334", "{device:?} {build}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_disabled_modem_has_no_device_nodes() {
+        let paths = [crate::modem_ice3::MUX_PATH, crate::modem_ice3::GPS_PATH, "/dev/dlci.spi-baseband.reg",
+            "/dev/mux.log", "/dev/uart.umts", "/dev/uart.debug", "/dev/bbcdc.eureka.0", crate::modem_uart::PATH];
+        for device in Device::ALL {
+            for path in paths {
+                assert_eq!(device.modem_node(path, false), None, "{device:?} {path}");
+            }
+            // Exhaustive on purpose: a new model has to state its modem here.
+            let expected = match device {
+                Device::IPhone3_1 | Device::IPhone3_2 => Some(ModemNode::Ice3),
+                Device::IPhone3_3 => Some(ModemNode::Phoenix),
+                Device::IPhone4_1 | Device::IPod4_1 | Device::IPhone5_1 | Device::IPhone5_2 | Device::IPod5_1 => None,
+            };
+            assert_eq!(device.modem_node(crate::modem_ice3::MUX_PATH, true), expected, "{device:?}");
+            let uart = matches!(device, Device::IPhone5_1 | Device::IPhone5_2).then_some(ModemNode::Mdm9615Uart);
+            assert_eq!(device.modem_node(crate::modem_uart::PATH, true), uart, "{device:?}");
+        }
+    }
+
     // IPConfiguration publishes the router identity once the gateway answers
     // ARP. CaptiveNetworkSupport only ranks an interface as a candidate
     // network when its service carries this signature.
@@ -227,8 +512,14 @@ mod helper_tests {
         b"IPv4.Router=10.0.2.2;IPv4.RouterHardwareAddress=02:00:00:00:02:02";
 
     // Every firmware the simulator boots, as product type and build.
-    const SUPPORTED: [(&str, &[&str]); 2] = [
+    const SUPPORTED: [(&str, &[&str]); 8] = [
+        ("iPhone5,1", &["10A405", "10B329"]),
+        ("iPhone5,2", &["10A405", "10B329"]),
         ("iPhone4,1", &["9A334", "9B206", "10A403", "10B329"]),
+        ("iPhone3,1", &["9A334", "9B206", "10A403", "10B329"]),
+        ("iPhone3,2", &["10A403", "10B329"]),
+        ("iPhone3,3", &["9A334", "9B206", "10A403", "10B329"]),
+        ("iPod5,1", &["10A406", "10B329"]),
         ("iPod4,1", &["8B118", "8L1", "9A334", "9B206", "10A403", "10B329"]),
     ];
 
@@ -315,6 +606,12 @@ pub fn activation_prefix(root: &Path) -> Result<&'static str> {
     if root.join("activation_records").is_dir() {
         return Ok(LOCKDOWN);
     }
+    // Flat export bundle: the record file sits beside identity.json at the
+    // root instead of under activation_records/; treat the root as the
+    // Lockdown directory and let the copy lay out the guest tree.
+    if root.is_dir() && root.join("activation_record.plist").is_file() {
+        return Ok(LOCKDOWN);
+    }
     match root.file_name().and_then(|name| name.to_str()) {
         Some("activation_records") => Ok(RECORDS),
         Some("activation_record.plist") if root.is_file() => Ok(RECORDS),
@@ -322,10 +619,21 @@ pub fn activation_prefix(root: &Path) -> Result<&'static str> {
         _ => bail!("choose a Lockdown folder, an activation_records folder or an activation_record.plist"),
     }
 }
+/// How the guest's factory hardware identity is populated into `IODeviceTree`.
+#[derive(Clone, Copy)]
+pub enum IdentitySource<'a> {
+    /// Built-in static placeholders (`SIMN94000001` / `SIMN81000001`).
+    Default,
+    /// Real donor device JSON exported from physical hardware.
+    DonorFile(&'a Path),
+    /// Per-device synthetic random identity bound to Virtual Hactivation mode.
+    Virtual(&'a crate::donor::VirtualIdentity),
+}
+
 impl Pack {
     pub(crate) fn ios_major(&self) -> u8 {
         match self.build {
-            "10A403" | "10B329" => 6,
+            "10A403" | "10A405" | "10A406" | "10B329" => 6,
             "9A334" | "9B206" => 5,
             "8L1" | "8B118" => 4,
             _ => 5,
@@ -342,6 +650,13 @@ impl Pack {
     /// `identity` replaces the `ALUMINA_DEVICE_IDENTITY` bundle the plain
     /// opener reads; the macOS interface passes the choice made in its panel.
     pub fn open_with_identity(dir: &Path, image: Option<File>, identity: Option<&Path>) -> Result<Self> {
+        let source = match identity {
+            Some(path) => IdentitySource::DonorFile(path),
+            None => IdentitySource::Default,
+        };
+        Self::open_with_identity_source(dir, image, source)
+    }
+    pub fn open_with_identity_source(dir: &Path, image: Option<File>, identity: IdentitySource<'_>) -> Result<Self> {
         let manifest: Value = serde_json::from_slice(&fs::read(dir.join("pack.json"))?)?;
         ensure!(manifest["version"] == 1, "unsupported pack version");
         let (index_bytes, index_hash) = read_asset(dir, &manifest["index"])?;
@@ -394,6 +709,8 @@ impl Pack {
                 "9A334" => Some("9A334"),
                 "9B206" => Some("9B206"),
                 "10A403" => Some("10A403"),
+                "10A405" => Some("10A405"),
+                "10A406" => Some("10A406"),
                 "10B329" => Some("10B329"),
                 _ => None,
             });
@@ -404,7 +721,7 @@ impl Pack {
         );
         let device = generated_device.unwrap_or(if ipod4_build.is_some() { Device::IPod4_1 } else { Device::IPhone4_1 });
         let build = generated_build.or(ipod4_build).or(ios6_build).unwrap_or(if trial_511 { "9B206" } else { "9A334" });
-        let is_ios6 = matches!(build, "10A403" | "10B329");
+        let is_ios6 = matches!(build, "10A403" | "10A405" | "10A406" | "10B329");
         let is_ios5 = matches!(build, "9A334" | "9B206");
         let n94_snapshot = runtime_pack || ipod4_build.is_some() || ios6_build.is_some() || trial_511 || installed_firmware || index_hash
             == "547900152a0cf53189c3dbf179b8253924b52b275c7df81b3bc40654b6349f10"
@@ -442,11 +759,20 @@ impl Pack {
                             .context("missing device tree")?,
                     )?;
                     if n94_snapshot { device_tree.populate_device_identity(device); }
-                    if n94_snapshot && let Some(path) = identity {
-                        let identity: Value = serde_json::from_slice(&fs::read(path)?)
-                            .with_context(|| format!("read device identity {}", path.display()))?;
-                        device_tree.apply_identity(&identity)
-                            .with_context(|| format!("apply device identity {}", path.display()))?;
+                    if n94_snapshot {
+                        match identity {
+                            IdentitySource::Default => {}
+                            IdentitySource::DonorFile(path) => {
+                                let identity: Value = serde_json::from_slice(&fs::read(path)?)
+                                    .with_context(|| format!("read device identity {}", path.display()))?;
+                                device_tree.apply_identity(&identity)
+                                    .with_context(|| format!("apply device identity {}", path.display()))?;
+                            }
+                            IdentitySource::Virtual(virtual_id) => {
+                                device_tree.apply_virtual_identity(virtual_id)
+                                    .context("apply synthetic virtual identity")?;
+                            }
+                        }
                     }
                     if n94_snapshot { device_tree.populate_n94_display(); }
                 }
@@ -463,7 +789,7 @@ impl Pack {
                 entries.retain(|k, _| {
                     !k.starts_with(&prefix)
                         || mount == "/System/Library/LaunchDaemons"
-                            && ((is_ios6 && matches!(k.rsplit('/').next(), Some("com.apple.accountsd.plist" | "com.apple.xpcd.plist" | "com.apple.CommCenterMobileHelper.plist" | "com.apple.CommCenterLite.plist" | "com.apple.backupd.plist" | "com.apple.fseventsd.plist" | "com.apple.networkd_privileged.plist" | "com.apple.datamigrator.plist" | "com.apple.distnoted.xpc.daemon.plist" | "com.apple.tccd.plist"))) || (cfg!(target_os="macos") && n94_snapshot && matches!(k.rsplit('/').next(), Some(
+                            && ((is_ios6 && matches!(k.rsplit('/').next(), Some("com.apple.accountsd.plist" | "com.apple.xpcd.plist" | "com.apple.CommCenterMobileHelper.plist" | "com.apple.CommCenterLite.plist" | "com.apple.backupd.plist" | "com.apple.fseventsd.plist" | "com.apple.networkd_privileged.plist" | "com.apple.datamigrator.plist" | "com.apple.distnoted.xpc.daemon.plist" | "com.apple.tccd.plist" | "com.apple.WebBookmarks.webbookmarksd.plist"))) || (cfg!(target_os="macos") && n94_snapshot && matches!(k.rsplit('/').next(), Some(
                                 "com.apple.wifid.plist" | "com.apple.mDNSResponder.plist" | "com.apple.SCHelper-embedded.plist"
                                 | "com.apple.mDNSResponderHelper.plist" | "com.apple.CommCenterRootHelper.plist"
                                 | "com.apple.managedconfiguration.profiled.plist" | "com.apple.voiced.plist" | "com.apple.sandboxd.plist"
@@ -472,7 +798,7 @@ impl Pack {
                                 | "com.apple.spd.plist" | "com.apple.gmmd.plist" | "com.apple.itdbprep.server.plist"
                                 | "com.apple.iapd.plist" | "com.apple.itunesstored.plist" | "com.apple.MobileInternetSharing.plist"
                                 | "com.apple.ReportCrash.SimulateCrash.plist"
-                            ))) || (n94_snapshot && k.ends_with("/com.apple.mediaserverd.plist")) || (!device.has_baseband() && !is_ios6 && k.ends_with("/com.apple.CommCenterClassic.plist")) || (n94_snapshot && device.has_baseband() && crate::modem_usb::enabled() && matches!(k.rsplit('/').next(), Some("com.apple.CommCenterRootHelper.plist" | "com.apple.CommCenterMobileHelper.plist"))) || matches!(
+                            ))) || (n94_snapshot && k.ends_with("/com.apple.mediaserverd.plist")) || (!device.has_baseband() && !is_ios6 && k.ends_with("/com.apple.CommCenterClassic.plist")) || (device.is_ice3_baseband() && k.ends_with("/com.apple.CommCenterClassic.plist")) || (n94_snapshot && device.has_baseband() && crate::modem_usb::enabled() && matches!(k.rsplit('/').next(), Some("com.apple.CommCenterRootHelper.plist" | "com.apple.CommCenterMobileHelper.plist"))) || matches!(
                                 k.rsplit('/').next(),
                                 Some(
                                     "com.apple.AddressBook.plist"
@@ -483,16 +809,29 @@ impl Pack {
                                         | "com.apple.mobile.lockbot.plist"
                                         | "com.apple.fairplayd.N94.plist"
                                         | "com.apple.fairplayd.N81.plist"
+                                        | "com.apple.fairplayd.N90.plist"
+                                        | "com.apple.fairplayd.N90b.plist"
+                                        | "com.apple.fairplayd.N92.plist"
+                                        | "com.apple.fairplayd.N41.plist"
+                                        | "com.apple.fairplayd.N42.plist"
+                                        | "com.apple.fairplayd.N78.plist"
                                         | "com.apple.fairplayd.default.plist"
                                         | "com.apple.securityd.plist"
                                         | "com.apple.powerd.plist"
                                         | "com.apple.CommCenter.plist"
+                                        | "com.apple.UIKit.pasteboardd.plist"
+                                        // iOS 5 Setup.app resolves com.apple.backupd through
+                                        // launchd (MobileBackup's MBManagerClient) as soon as it
+                                        // leaves the activation-only path; the job is OnDemand with
+                                        // RunAtLoad, exactly like MobileInternetSharing above.
+                                        | "com.apple.backupd.plist"
                                 )
                             ))
                 });
             }
             for (row, ent) in array(&tree["entries"])?.iter().enumerate() {
                 let k = format!("{mount}{}", string(&ent[0])?);
+                if name == "overlay" && device.boots_into_setup(build) && k == PURPLEBUDDY_PREFERENCES { continue; }
                 if n94_snapshot
                     && mount == "/System/Library/LaunchDaemons"
                     && k.ends_with("/com.apple.mobile.lockdown.plist")
@@ -619,7 +958,7 @@ impl Pack {
             if device.has_baseband() {
                 // CommCenter's hardware lists differ between these builds.
                 let commcenter: &[u8] = match build {
-                    "10A403" => include_bytes!("../guest-services/ios6/10A403/com.apple.CommCenter.plist"),
+                    "10A403" | "10A405" => include_bytes!("../guest-services/ios6/10A403/com.apple.CommCenter.plist"),
                     "10B329" => include_bytes!("../guest-services/ios6/10B329/com.apple.CommCenter.plist"),
                     _ => unreachable!(),
                 };
@@ -665,8 +1004,16 @@ impl Pack {
             files: Rc::new(RefCell::new(files)),
         };
         #[cfg(target_os = "macos")]
-        if device.has_baseband() && crate::modem_usb::enabled() && is_ios6 {
+        if device == Device::IPhone4_1 && crate::modem_usb::enabled() && is_ios6 {
             pack.install_trek(build)?;
+        }
+        #[cfg(target_os = "macos")]
+        if device == Device::IPhone4_1 && crate::modem_usb::enabled() && build == "9B206" && crate::modem_usb::loader_stage_enabled() {
+            pack.install_ios5_trek()?;
+        }
+        #[cfg(target_os = "macos")]
+        if device.is_mdm9615_baseband() && crate::modem_usb::enabled() {
+            pack.install_mav5(build)?;
         }
         Ok(pack)
     }
@@ -726,6 +1073,96 @@ impl Pack {
         }
         Ok(())
     }
+
+    /// The iPhone 5 counterpart of `install_trek`: the package RadioBootController
+    /// opens (`<firmware path>/Mav5-personalized.zip`) and its loose images.
+    #[cfg(target_os = "macos")]
+    fn install_mav5(&mut self, build: &str) -> Result<()> {
+        let source = self.file(crate::modem_mdm9615::RELEASE_ARCHIVE)?;
+        let expected = crate::modem_mdm9615::archive_sha256(build).with_context(|| format!("unknown Mav5 build {build}"))?;
+        ensure!(asset_digest(&source) == expected, "Mav5 archive mismatch for {build}");
+        let files = personalized_mav5(&source)?;
+        let entries = Arc::make_mut(&mut self.entries);
+        let mut add = |path: &str, kind: &str, mode: u32, size: usize| {
+            entries.entry(path.to_owned()).or_insert_with(|| {
+                let inode = self.next_inode.get();
+                self.next_inode.set(inode + 1);
+                Entry { owner: [0, 0], inode, value: serde_json::json!([path, kind, mode, 0, size]), packed: false }
+            });
+        };
+        let (directory, _) = crate::modem_mdm9615::PERSONALIZED_ARCHIVE.rsplit_once('/').expect("absolute path");
+        for (at, _) in directory.match_indices('/').skip(2) {
+            add(&directory[..at], "d", 0o755, 0);
+        }
+        add(directory, "d", 0o755, 0);
+        for (path, bytes) in files {
+            add(&path, "f", 0o644, bytes.len());
+            self.files.borrow_mut().insert(path, bytes.into());
+        }
+        Ok(())
+    }
+
+    /// iOS 5.1.1 ships no baseband package of its own: RadioBootController's
+    /// lookup wants /usr/standalone/firmware/Trek-*.zip and the updater opens
+    /// it as a ZIP of the same members the iOS 6 package carries (install_trek).
+    /// Build that package from the iOS 5.1.1 radio boot image (as osbl.mbn) plus
+    /// the iOS 6 release members for the rest, so the user-approved loader
+    /// handshake has the shape CommCenter expects. The DBL/AMSS members are not
+    /// the 9B206 ones (fidelity gap, recorded in perf-opt/progress.md §30.112);
+    /// the virtual baseband never executes them.
+    #[cfg(target_os = "macos")]
+    fn install_ios5_trek(&mut self) -> Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::process::Command;
+
+        let osbl: Arc<[u8]> = self.file("/usr/standalone/firmware/HighlandPark/N94/gsm/nb/firmware.bin")?;
+        let six = self.dir.parent().map(|parent| parent.join("iPhone4,1-10B329")).context("system directory without a sibling")?;
+        let source = system_file(&six, "/usr/standalone/update/Trek.Release.bbfw")?;
+        ensure!(asset_digest(&source) == "c9e5f2bd91b9e8563eda2fd861788a1c24a6c41de23328cb52159e83a59504ed", "Trek archive mismatch for 10B329");
+        let scratch = std::env::temp_dir().join(format!("alumina-trek5-{:032x}", getrandom::u64().map_err(|e| anyhow!("temporary directory name: {e}"))?));
+        fs::DirBuilder::new().mode(0o700).create(&scratch)?;
+        let collect = || -> Result<Vec<(&'static str, Vec<u8>)>> {
+            const MBNS: [&str; 3] = ["restoredbl.mbn", "dbl.mbn", "amss.mbn"];
+            fs::write(scratch.join("release.zip"), &source)?;
+            let unpack = Command::new("/usr/bin/unzip").current_dir(&scratch)
+                .env_remove("UNZIP").env_remove("UNZIPOPT")
+                .args(["-qq", "release.zip"]).args(MBNS).output()?;
+            ensure!(unpack.status.success(), "unable to extract the iOS 6 Trek components");
+            MBNS.into_iter().map(|name| Ok((name, fs::read(scratch.join(name))?))).collect()
+        };
+        let loose = collect();
+        fs::remove_dir_all(&scratch)?;
+        let loose = loose?;
+        let member = |name: &str| -> Arc<[u8]> { loose.iter().find(|(n, _)| *n == name).map(|(_, b)| Arc::from(&b[..])).expect("extracted Trek member") };
+        let restoredbl = member("restoredbl.mbn");
+        let dbl = member("dbl.mbn");
+        let amss = member("amss.mbn");
+        let zip = store_zip(&[("restoredbl.mbn", &restoredbl), ("dbl.mbn", &dbl), ("osbl.mbn", &osbl), ("amss.mbn", &amss), ("Options.plist", &[])]);
+
+        let entries = Arc::make_mut(&mut self.entries);
+        let mut add = |path: &str, kind: &str, mode: u32, size: usize| {
+            entries.entry(path.to_owned()).or_insert_with(|| {
+                let inode = self.next_inode.get();
+                self.next_inode.set(inode + 1);
+                Entry { owner: [0, 0], inode, value: serde_json::json!([path, kind, mode, 0, size]), packed: false }
+            });
+        };
+        add("/usr/standalone/firmware/Trek-personalized.zip", "f", 0o644, zip.len());
+        self.files.borrow_mut().insert("/usr/standalone/firmware/Trek-personalized.zip".into(), zip.into());
+        let mut parent = String::from("/usr");
+        for component in ["local", "standalone", "firmware", "Baseband", "Trek"] {
+            parent.push('/');
+            parent.push_str(component);
+            add(&parent, "d", 0o755, 0);
+        }
+        for (name, bytes) in [("dbl.mbn", dbl), ("osbl.mbn", osbl), ("amss.mbn", amss)] {
+            let path = format!("{parent}/{name}");
+            add(&path, "f", 0o644, bytes.len());
+            self.files.borrow_mut().insert(path, bytes);
+        }
+        Ok(())
+    }
+
     pub fn resolve(&self, path: &str) -> Result<String> {
         ensure!(path.starts_with('/'), "expected absolute guest path");
         let mut parts: VecDeque<String> = path.split('/').map(str::to_owned).collect();
@@ -1136,6 +1573,38 @@ impl Pack {
         n.meta[4] = size.into();
         Ok(())
     }
+    /// Rewrites RadioBootController::Path=<value> in the data volume's
+    /// /var/wireless/Library/Preferences/csidata (experiment hook).
+    pub fn seed_csidata_path(&mut self, value: &str) -> Result<()> {
+        const PATH: &str = "/private/var/wireless/Library/Preferences/csidata";
+        let key = "RadioBootController::Path=";
+        let Some(node) = self.node(PATH) else { anyhow::bail!("csidata not present in this volume") };
+        let size = num(&node.borrow().meta[4])?;
+        let bytes = self.read_node(&node, 0, size)?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let mut out = String::with_capacity(text.len() + value.len());
+        let mut hits = 0usize;
+        for line in text.split_inclusive('\n') {
+            if let Some(_rest) = line.strip_prefix(key) {
+                out.push_str(key);
+                out.push_str(value.trim());
+                out.push('\n');
+                hits += 1;
+            } else {
+                out.push_str(line);
+            }
+        }
+        ensure!(hits == 1, "csidata has {hits} RadioBootController::Path lines");
+        self.write_node(&node, 0, out.as_bytes())?;
+        eprintln!("csidata-path seeded {value:?} ({size} -> {} bytes)", out.len());
+        Ok(())
+    }
+
+    /// Places a guest file ahead of any packed entry; the firmware installer
+    /// and tests use it for members the loader handshake reads back.
+    pub(crate) fn seed_file(&mut self, path: &str, bytes: std::sync::Arc<[u8]>) {
+        self.files.borrow_mut().insert(path.to_owned(), bytes);
+    }
     pub fn write_node(&mut self, node: &Node, pos: usize, data: &[u8]) -> Result<()> {
         if data.is_empty() {return Ok(());}
         let end = pos.checked_add(data.len()).context("file position overflow")?;
@@ -1173,7 +1642,7 @@ impl Pack {
         ensure!(v[1] == "f", "not a guest file: {k}");
         let size = num(&v[4])?;
         ensure!(size <= 512 << 20, "guest file too large");
-        if k == DYLD_CACHE && let Some(desc) = &self.prepared_cache {
+        if k == self.device.dyld_cache() && let Some(desc) = &self.prepared_cache {
             ensure!(desc["encoding"] == "raw" && num(&desc["raw"])? == size, "invalid prepared dyld cache");
             let (data, hash) = read_asset(&self.dir, desc)?;
             ensure!(desc["sha256"] == hash, "prepared dyld cache checksum mismatch");

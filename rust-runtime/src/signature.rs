@@ -15,7 +15,13 @@ pub fn firmware_entitlements(image: &[u8]) -> Option<Rc<[u8]>> {
         include_bytes!("../resources/iPod4,1/9A334/entitlements.bin").as_slice(),
         include_bytes!("../resources/iPod4,1/9B206/entitlements.bin").as_slice(),
         include_bytes!("../resources/iPod4,1/10A403/entitlements.bin").as_slice(),
-        include_bytes!("../resources/iPod4,1/10B329/entitlements.bin").as_slice()]
+        include_bytes!("../resources/iPhone5,1/10A405/entitlements.bin").as_slice(),
+        include_bytes!("../resources/iPhone5,1/10B329/entitlements.bin").as_slice(),
+        include_bytes!("../resources/iPhone5,2/10A405/entitlements.bin").as_slice(),
+        include_bytes!("../resources/iPhone5,2/10B329/entitlements.bin").as_slice(),
+        include_bytes!("../resources/iPod4,1/10B329/entitlements.bin").as_slice(),
+        include_bytes!("../resources/iPod5,1/10A406/entitlements.bin").as_slice(),
+        include_bytes!("../resources/iPod5,1/10B329/entitlements.bin").as_slice()]
         .into_iter().find_map(|index| indexed_entitlements(index, image))
 }
 

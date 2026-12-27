@@ -27,8 +27,13 @@ struct Inner {
     resident: Cell<usize>,
     code: Rc<SharedCode>,
     archive: RefCell<Option<LiftArchive>>,
+    fallback_archives: RefCell<Vec<(LiftArchive, Option<u16>)>>,
     recording: RefCell<Option<std::io::BufWriter<std::fs::File>>>,
     dirty_lifts: Cell<usize>,
+    restore_hits: Cell<u64>,
+    restore_misses: Cell<u64>,
+    fallback_lookups: Cell<u64>,
+    fallback_hits: Cell<u64>,
     native_overrides: RefCell<HashMap<BlockKey, icicle_jit::JitFunction>>,
     async_pool: RefCell<Option<AsyncCompilePool>>,
 }
@@ -155,11 +160,19 @@ impl Versions {
 struct SharedCode {
     jit: RefCell<Option<icicle_jit::JIT>>,
     native_image: RefCell<Option<Arc<icicle_jit::NativeImage>>>,
+    fallback_images: RefCell<Vec<Arc<icicle_jit::NativeImage>>>,
     persist: Cell<bool>,
     dirty_native: Cell<usize>,
     image_hits: Cell<usize>,
+    fallback_native_hits: Cell<usize>,
     async_hits: Cell<usize>,
     sync_compiles: Cell<usize>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum NativeSlot {
+    Primary(u32),
+    Fallback { image: u16, slot: u32 },
 }
 
 impl Drop for SharedCode {
@@ -172,7 +185,7 @@ impl Drop for SharedCode {
 }
 
 pub(crate) struct CachedGroup {
-    native_slot:Option<u32>,
+    native_slot: Option<NativeSlot>,
     source: Vec<u8>,
     /// The blocks of the group, with internal jump targets relative to the first block.
     blocks: Vec<Block>,
@@ -242,18 +255,37 @@ impl CachedGroup {
     /// Returns native code for `blocks` if they still match this group. The code must be called
     /// with a block-id base of `first`. Unless `compile` is set, only code that has already been
     /// compiled (by any VM) is returned.
+    fn matches_fast(&self, blocks: &[Block], first: usize) -> bool {
+        blocks.len() == self.blocks.len()
+            && blocks.iter().zip(&self.blocks).all(|(vm, shared)| {
+                vm.breakpoints == 0
+                    && vm.entry == shared.entry
+                    && vm.start == shared.start
+                    && vm.end == shared.end
+                    && vm.num_instructions == shared.num_instructions
+                    && vm.pcode.instructions.len() == shared.pcode.instructions.len()
+                    && same_exit(&vm.exit, &shared.exit, first)
+            })
+    }
+
     pub(super) fn native(
         &self,
         cpu: &Cpu,
         blocks: &[Block],
         first: usize,
         compile: bool,
+        fast_match: bool,
     ) -> Option<icicle_jit::JitFunction> {
         let ready = self.native.get();
         if ready.is_none() && ((!compile && self.native_slot.is_none() && self.prepared.borrow().is_none()) || self.compile_failed.get()) {
             return None;
         }
-        if !self.matches(blocks, first) {
+        let matched = if fast_match {
+            self.matches_fast(blocks, first)
+        } else {
+            self.matches(blocks, first)
+        };
+        if !matched {
             return None;
         }
         if let Some(func) = ready {
@@ -265,14 +297,28 @@ impl CachedGroup {
             if let Some(img) = self.code.native_image.borrow().as_ref() {
                 j.set_native_image(img.clone());
             }
+            for img in self.code.fallback_images.borrow().iter() {
+                j.add_fallback_native_image(img.clone());
+            }
             j
         });
-        if let Some(slot) = self.native_slot
-            && let Some(f) = jit.image_entry(slot)
-        {
-            self.native.set(Some(f));
-            self.code.image_hits.set(self.code.image_hits.get() + 1);
-            return Some(f);
+        if let Some(slot) = self.native_slot {
+            let entry = match slot {
+                NativeSlot::Primary(slot) => jit.image_entry(slot).map(|f| (f, false)),
+                NativeSlot::Fallback { image, slot } => {
+                    jit.fallback_image_entry(usize::from(image), slot).map(|f| (f, true))
+                }
+            };
+            if let Some((f, from_fallback)) = entry {
+                self.native.set(Some(f));
+                self.code.image_hits.set(self.code.image_hits.get() + 1);
+                if from_fallback {
+                    self.code
+                        .fallback_native_hits
+                        .set(self.code.fallback_native_hits.get() + 1);
+                }
+                return Some(f);
+            }
         }
         let persist = self.code.persist.get();
         let prepared = self.prepared.take();
@@ -378,6 +424,34 @@ impl SharedLifts {
             jit.set_native_image(image);
         }
     }
+    pub fn add_fallback_cache(
+        &self,
+        archive: LiftArchive,
+        image: Option<Arc<icicle_jit::NativeImage>>,
+    ) {
+        let image_idx = image.and_then(|img| {
+            let mut images = self.0.code.fallback_images.borrow_mut();
+            let idx = u16::try_from(images.len()).ok()?;
+            images.push(img.clone());
+            if let Some(jit) = self.0.code.jit.borrow_mut().as_mut() {
+                let jit_idx = jit.add_fallback_native_image(img);
+                debug_assert_eq!(jit_idx, usize::from(idx));
+            }
+            Some(idx)
+        });
+        self.0
+            .fallback_archives
+            .borrow_mut()
+            .push((archive, image_idx));
+    }
+    pub fn fallback_stats(&self) -> (usize, u64, u64, usize) {
+        (
+            self.0.fallback_archives.borrow().len(),
+            self.0.fallback_hits.get(),
+            self.0.fallback_lookups.get(),
+            self.0.code.fallback_native_hits.get(),
+        )
+    }
     pub fn has_native_image(&self) -> bool {
         self.0.code.native_image.borrow().is_some()
     }
@@ -395,6 +469,15 @@ impl SharedLifts {
             self.0.code.sync_compiles.get(),
         )
     }
+    pub fn cache_hit_stats(&self) -> (u64, u64, usize, usize, usize) {
+        (
+            self.0.restore_hits.get(),
+            self.0.restore_misses.get(),
+            self.0.code.image_hits.get(),
+            self.0.code.async_hits.get(),
+            self.0.code.sync_compiles.get(),
+        )
+    }
     pub fn export_cache(
         &self,
         ir_path: &Path,
@@ -404,10 +487,12 @@ impl SharedLifts {
         self.collect_async_compiled_limit(usize::MAX);
         let archive = self.0.archive.borrow();
         let old_image = self.0.code.native_image.borrow();
+        let fallback_images = self.0.code.fallback_images.borrow();
         let groups = self.0.groups.borrow();
         archive::export_merged(
             archive.as_ref(),
             old_image.as_deref(),
+            &fallback_images,
             &groups,
             ir_path,
             native_path,
@@ -496,34 +581,109 @@ impl SharedLifts {
         addr: u64,
         context: u64,
     ) -> Option<(BlockGroup, Rc<CachedGroup>)> {
-        let key=(addr,context);
+        let key = (addr, context);
         let mut groups = self.0.groups.borrow_mut();
-        let cached = if let Some(versions) = groups.get(&key) {
-            versions.matching(cpu,addr,table)
+        let mut cached = if let Some(versions) = groups.get(&key) {
+            versions.matching(cpu, addr, table)
         } else {
             let native_image = self.0.code.native_image.borrow();
-            let versions = self.0.archive.borrow_mut().as_mut()?.get(
-                addr,
-                context,
-                self.0.code.clone(),
-                native_image.as_deref(),
-            )?;
-            let matched = versions.matching(cpu,addr,table);
-            let total = self.0.resident.get() + 1 + versions.others.len();
-            if total <= MAX_GROUPS {
-                groups.insert(key,versions);
-                self.0.resident.set(total);
+            let versions = self.0.archive.borrow_mut().as_mut().and_then(|arch| {
+                arch.get(
+                    addr,
+                    context,
+                    self.0.code.clone(),
+                    native_image.as_deref(),
+                )
+            });
+            if let Some(versions) = versions {
+                let matched = versions.matching(cpu, addr, table);
+                let total = self.0.resident.get() + 1 + versions.others.len();
+                if total <= MAX_GROUPS {
+                    groups.insert(key, versions);
+                    self.0.resident.set(total);
+                }
+                matched
+            } else {
+                None
             }
-            matched
-        }?;
+        };
+        if cached.is_none() {
+            let mut fallbacks = self.0.fallback_archives.borrow_mut();
+            if !fallbacks.is_empty() {
+                self.0
+                    .fallback_lookups
+                    .set(self.0.fallback_lookups.get() + 1);
+                let fb_images = self.0.code.fallback_images.borrow();
+                for (arch, img_idx) in fallbacks.iter_mut() {
+                    let fb_image = img_idx
+                        .and_then(|idx| fb_images.get(usize::from(idx)))
+                        .map(Arc::as_ref);
+                    let Some(versions) = arch.get_with_slot(
+                        addr,
+                        context,
+                        self.0.code.clone(),
+                        fb_image,
+                        *img_idx,
+                    ) else {
+                        continue;
+                    };
+                    if let Some(matched) = versions.matching(cpu, addr, table) {
+                        self.0.fallback_hits.set(self.0.fallback_hits.get() + 1);
+                        if self.0.resident.get() < MAX_GROUPS {
+                            use std::collections::hash_map::Entry;
+                            let inserted = match groups.entry(key) {
+                                Entry::Occupied(mut occupied) => {
+                                    if occupied
+                                        .get()
+                                        .iter()
+                                        .any(|g| g.source == matched.source && g.matches(&matched.blocks, 0))
+                                    {
+                                        false
+                                    } else {
+                                        occupied.get_mut().others.push(matched.clone());
+                                        true
+                                    }
+                                }
+                                Entry::Vacant(vacant) => {
+                                    vacant.insert(Versions::new(matched.clone()));
+                                    true
+                                }
+                            };
+                            if inserted {
+                                self.0.resident.set(self.0.resident.get() + 1);
+                                if self.0.code.persist.get() {
+                                    self.0.dirty_lifts.set(self.0.dirty_lifts.get() + 1);
+                                    if matched.native_slot.is_some() {
+                                        self.0
+                                            .code
+                                            .dirty_native
+                                            .set(self.0.code.dirty_native.get() + 1);
+                                    }
+                                }
+                            }
+                        }
+                        cached = Some(matched);
+                        break;
+                    }
+                }
+            }
+        }
         drop(groups);
+        let Some(cached) = cached else {
+            self.0.restore_misses.set(self.0.restore_misses.get() + 1);
+            return None;
+        };
+        self.0.restore_hits.set(self.0.restore_hits.get() + 1);
         let len = cached.source.len();
         let start = table.blocks.len();
+        table.blocks.reserve(cached.blocks.len());
         for mut block in cached.blocks.iter().cloned() {
             map_internal_targets(&mut block.exit, |id| start + id);
             table.blocks.push(block);
         }
-        table.disasm.extend(cached.disassembly.iter().cloned());
+        if !cached.disassembly.is_empty() {
+            table.disasm.extend(cached.disassembly.iter().cloned());
+        }
         let group = BlockGroup {
             blocks: (start, table.blocks.len()),
             start: addr,

@@ -1,13 +1,18 @@
 #import <AppKit/AppKit.h>
 #import <math.h>
 
-// Called on the main thread, with guest coordinates in 320 x 480 points.
+// Called on the main thread, with guest coordinates in points.
 extern void armv7_input_packet(uint32_t kind, uint32_t a, uint32_t b, uint32_t c, uint32_t d);
 static uint32_t bits(float f) { union { float f; uint32_t u; } n = { .f=f }; return n.u; }
 static void contact(unsigned kind, NSPoint a, NSPoint b) {
     armv7_input_packet(kind,bits(a.x),bits(a.y),bits(b.x),bits(b.y));
 }
 static CGFloat bound(CGFloat x, CGFloat max) { return fmin(max,fmax(0,x)); }
+// Contacts stay one point inside the right and bottom edges.
+static NSPoint guestPoint(NSPoint local, NSRect view, NSSize guest) {
+    return NSMakePoint(bound((local.x-NSMinX(view))*guest.width/view.size.width,guest.width-1),
+                       bound((local.y-NSMinY(view))*guest.height/view.size.height,guest.height-1));
+}
 // Apple virtual key positions to USB HID Keyboard/Keypad usages.
 static unsigned usage(NSEvent *e) {
     static const uint8_t codes[128] = {
@@ -33,6 +38,7 @@ static uint32_t scalar(NSString *text, NSUInteger *index) {
 @interface GuestTextView : NSTextView
 @property(nonatomic,weak) NSView *host;
 @property NSRect guestRect, hitRect;
+@property NSSize guestSize;
 @property BOOL active, guestFocus, scrolling, transforming;
 @property BOOL magnifying, rotating;
 @property BOOL clearingComposition;
@@ -45,6 +51,8 @@ static uint32_t scalar(NSString *text, NSUInteger *index) {
 @property(nonatomic,strong) NSMutableDictionary<NSNumber *, NSArray *> *down;
 @end
 @implementation GuestTextView
+- (CGFloat)maxX { return self.guestSize.width-1; }
+- (CGFloat)maxY { return self.guestSize.height-1; }
 - (NSView *)hitTest:(NSPoint)p { return nil; }
 - (void)emit:(NSString *)text physical:(BOOL)physical {
     NSEvent *e=self.key;
@@ -110,24 +118,24 @@ static uint32_t scalar(NSString *text, NSUInteger *index) {
 }
 - (void)transformPacket:(unsigned)kind {
     CGFloat dx=self.radius*cos(self.angle), dy=self.radius*sin(self.angle);
-    NSPoint a=NSMakePoint(bound(self.anchor.x-dx,319),bound(self.anchor.y-dy,479));
-    NSPoint b=NSMakePoint(bound(self.anchor.x+dx,319),bound(self.anchor.y+dy,479));
+    NSPoint a=NSMakePoint(bound(self.anchor.x-dx,self.maxX),bound(self.anchor.y-dy,self.maxY));
+    NSPoint b=NSMakePoint(bound(self.anchor.x+dx,self.maxX),bound(self.anchor.y+dy,self.maxY));
     contact(kind,a,b);
 }
 - (void)processWheel:(NSEvent *)e at:(NSPoint)p {
     if (e.momentumPhase!=NSEventPhaseNone) return; // UIKit computes the flick after lift.
-    CGFloat gain=(e.hasPreciseScrollingDeltas ? 1. : 32.)*320./self.guestRect.size.width;
+    CGFloat gain=(e.hasPreciseScrollingDeltas ? 1. : 32.)*self.guestSize.width/self.guestRect.size.width;
     CGFloat dx=e.scrollingDeltaX*gain, dy=e.scrollingDeltaY*gain;
-    if (self.transforming) { self.anchor=NSMakePoint(bound(self.anchor.x+dx,319),bound(self.anchor.y+dy,479)); [self transformPacket:9]; return; }
+    if (self.transforming) { self.anchor=NSMakePoint(bound(self.anchor.x+dx,self.maxX),bound(self.anchor.y+dy,self.maxY)); [self transformPacket:9]; return; }
     if (e.phase & NSEventPhaseCancelled) { [self finishGesture]; return; }
     if (e.phase & NSEventPhaseBegan) [self finishGesture];
     if (e.phase != NSEventPhaseNone) self.wheelHasPhase=YES;
     if (dx!=0 || dy!=0) {
         self.lastWheel=NSProcessInfo.processInfo.systemUptime;
-        NSPoint next=NSMakePoint(bound(self.finger.x+dx,319),bound(self.finger.y+dy,479));
+        NSPoint next=NSMakePoint(bound(self.finger.x+dx,self.maxX),bound(self.finger.y+dy,self.maxY));
         if (self.scrolling && NSEqualPoints(next,self.finger)) {
             contact(3,self.finger,NSZeroPoint);
-            self.scrolling=NO; self.wheelPending=YES; self.wheelOrigin=NSMakePoint(160,240);
+            self.scrolling=NO; self.wheelPending=YES; self.wheelOrigin=NSMakePoint(self.guestSize.width/2,self.guestSize.height/2);
         }
         if (!self.scrolling) {
             if (!self.wheelPending) { self.wheelOrigin=p; self.wheelPending=YES; }
@@ -140,10 +148,10 @@ static uint32_t scalar(NSString *text, NSUInteger *index) {
             if (distance>=startDistance) {
                 CGFloat sx=startDistance*dx/distance, sy=startDistance*dy/distance;
                 NSPoint origin=self.wheelOrigin;
-                origin.x=bound(origin.x+sx,319)-sx;
-                origin.y=bound(origin.y+sy,479)-sy;
+                origin.x=bound(origin.x+sx,self.maxX)-sx;
+                origin.y=bound(origin.y+sy,self.maxY)-sy;
                 contact(1,origin,NSZeroPoint);
-                next=NSMakePoint(bound(origin.x+dx,319),bound(origin.y+dy,479));
+                next=NSMakePoint(bound(origin.x+dx,self.maxX),bound(origin.y+dy,self.maxY));
                 self.scrolling=YES; self.wheelPending=NO; self.wheelDelta=NSZeroPoint;
             }
         }
@@ -157,7 +165,7 @@ static uint32_t scalar(NSString *text, NSUInteger *index) {
     NSPoint local=[self.host convertPoint:e.locationInWindow fromView:nil];
     if (!self.host.isFlipped) local.y=NSMaxY(self.host.bounds)-local.y;
     BOOL inside=NSPointInRect(local,self.hitRect);
-    NSPoint p=NSMakePoint(bound((local.x-NSMinX(self.guestRect))*320/self.guestRect.size.width,319),bound((local.y-NSMinY(self.guestRect))*480/self.guestRect.size.height,479));
+    NSPoint p=guestPoint(local,self.guestRect,self.guestSize);
     if (e.type==NSEventTypeLeftMouseDown) {
         if (inside) { [self finishGesture]; self.guestFocus=YES; [self.window makeFirstResponder:self]; }
         else [self clearFocus];
@@ -199,7 +207,7 @@ static uint32_t scalar(NSString *text, NSUInteger *index) {
 }
 @end
 
-void armv7_input_view(NSView *host, float x, float y, float w, float h, float left, float top, float right, float bottom, bool active) {
+void armv7_input_view(NSView *host, float x, float y, float w, float h, float guestW, float guestH, float left, float top, float right, float bottom, bool active) {
     static GuestTextView *editor;
     if (!editor) {
         editor=[[GuestTextView alloc] initWithFrame:NSMakeRect(0,0,1,1)]; editor.host=host; editor.down=[NSMutableDictionary dictionary]; editor.alphaValue=0; editor.richText=NO;
@@ -209,9 +217,14 @@ void armv7_input_view(NSView *host, float x, float y, float w, float h, float le
         [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidResignKeyNotification object:host.window queue:nil usingBlock:^(NSNotification *n){ [editor clearFocus]; }];
     }
     if (editor.active && !active) [editor clearFocus];
-    editor.active=active; editor.guestRect=NSMakeRect(x,y,w,h); editor.hitRect=NSMakeRect(left,top,right-left,bottom-top);
+    editor.active=active; editor.guestRect=NSMakeRect(x,y,w,h); editor.guestSize=NSMakeSize(guestW,guestH); editor.hitRect=NSMakeRect(left,top,right-left,bottom-top);
     if (!editor.wheelHasPhase && (editor.scrolling || editor.wheelPending) &&
         NSProcessInfo.processInfo.systemUptime-editor.lastWheel>0.16) [editor finishGesture];
+}
+
+void armv7_guest_point(double x, double y, double left, double top, double w, double h, double guestW, double guestH, double *out) {
+    NSPoint p=guestPoint(NSMakePoint(x,y),NSMakeRect(left,top,w,h),NSMakeSize(guestW,guestH));
+    out[0]=p.x; out[1]=p.y;
 }
 
 void armv7_wake_event_loop(void) {

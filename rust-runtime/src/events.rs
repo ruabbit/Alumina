@@ -472,6 +472,25 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn an_exec_before_the_watch_is_visible_in_the_process_record() -> Result<()> {
+        // SpringBoard's order: register NOTE_EXEC, read KERN_PROC_PID, wait only without P_EXEC.
+        let mut m = Machine::empty(crate::pack::Pack::empty(), &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"), "/probe", false)?;
+        let base = m.allocate(4096, 3)?;
+        let pid = 77;
+        m.world.records.borrow_mut().insert(pid, (m.process.clone(), "/Applications/MobilePhone.app/MobilePhone".into()));
+        let flags = |m: &mut Machine| -> Result<u32> {
+            m.put(base, &[1u32, 14, 1, pid].map(u32::to_le_bytes).concat())?;
+            m.put(base + 64, &492u32.to_le_bytes())?;
+            assert_eq!(m.sysctl([base, 4, base + 128, base + 64, 0, 0])?, 0);
+            m.u32(base + 128 + 16)
+        };
+        assert_eq!(flags(&mut m)? & 0x4000, 0, "forked, not yet executed");
+        m.world.proc_events.borrow_mut().entry(pid).or_default().execs += 1;
+        assert_eq!(flags(&mut m)? & 0x4000, 0x4000);
+        Ok(())
+    }
+
+    #[test]
     fn process_watch_reports_exec_exit_status_and_reap_in_order() -> Result<()> {
         let mut m=Machine::empty(Pack::empty(),&Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"),"/probe",false)?;
         map(&mut m.vm.cpu,0x2000,4096,3)?;

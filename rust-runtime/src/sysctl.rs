@@ -41,6 +41,9 @@ const MIBS: &[(&str, [u32; 2], Value)] = &[
     ("kern.netboot", [1, 40], Value::Int(0)),
     ("kern.osversion", [1, 65], Value::Text("9A334")),
     ("kern.bootargs", [1, 66], Value::Text("")),
+    // iOS 5 launchd registers a job's jetsam priority through this sysctl
+    // (XNU 1699 names it dynamically; the number only has to be unique here).
+    ("kern.memorystatus_jetsam_change", [1, 123], Value::Int(0)),
     ("hw.machine", [6, 1], Value::Text("iPhone4,1")),
     ("hw.model", [6, 2], Value::Text("N94AP")),
     ("hw.ncpu", [6, 3], Value::Int(2)),
@@ -75,6 +78,12 @@ impl Machine {
             return Ok(22);
         }
         let key = [self.u32(name)?, self.u32(name + 4)?];
+        if std::env::var_os("ALUMINA_TRACE_SYSCTL").is_some() {
+            let mut mib = Vec::new();
+            for i in 0..n.min(12) { if let Ok(v) = self.u32(name + i * 4) { mib.push(v); } }
+            let extra = if n == 6 { format!(" newp={input:#x} newlen={size}") } else { String::new() };
+            eprintln!("sysctl pid={} mib={mib:?}{extra}", self.process.pid);
+        }
         let data = if n == 6 && key == [4, 17] && self.u32(name + 16)? == 3 {
             if input != 0 {
                 return Ok(1);
@@ -93,7 +102,11 @@ impl Machine {
                 // user32_kinfo_proc, shared by the 32-bit ARM firmware. Opaque
                 // kernel pointers have no guest address and remain zero.
                 let mut bytes = vec![0; 492];
-                let flags = u32::from(p.traced) * 0x800;
+                // P_EXEC tells iOS 5 SpringBoard and iOS 6 backboardd (10A403 0x18048,
+                // 10B329 0x17f40) that a launched app got past exec before their
+                // NOTE_EXEC watch existed; without it the wait never ends.
+                let executed = pid == 1 || self.world.proc_events.borrow().get(&pid).is_some_and(|ev| ev.execs > 0);
+                let flags = u32::from(p.traced) * 0x800 | u32::from(executed) * 0x4000;
                 for (at, value) in [(16,flags),(24,pid),(416,p.parent),(420,p.group),(280,p.real_uid),
                     (284,p.saved_uid),(288,p.real_gid),(292,p.saved_gid),(304,p.uid)] {
                     bytes[at..at+4].copy_from_slice(&value.to_le_bytes());
@@ -113,11 +126,17 @@ impl Machine {
             if input == 0 || size == 0 || size > 1024 {
                 return Ok(22);
             }
-            let bytes = self.read(input, size as usize)?;
+            let Ok(bytes) = self.read(input, size as usize) else { return Ok(14); };
             let text = bytes.split(|b| *b == 0).next().unwrap_or_default();
             let Some((_, oid, _)) = MIBS.iter().find(|v| v.0.as_bytes() == text) else {
+                if std::env::var_os("ALUMINA_TRACE_SYSCTL").is_some() {
+                    eprintln!("sysctlbyname MISS pid={} name={text:?} -> ENOENT", self.process.pid);
+                }
                 return Ok(2);
             };
+            if std::env::var_os("ALUMINA_TRACE_SYSCTL").is_some() {
+                eprintln!("sysctlbyname hit pid={} name={text:?}", self.process.pid);
+            }
             oid.iter()
                 .flat_map(|i| i.to_le_bytes())
                 .collect::<Vec<u8>>()
@@ -132,7 +151,7 @@ impl Machine {
                 if size > 255 {
                     return Ok(22);
                 }
-                let buf = self.read(input, size as usize)?;
+                let Ok(buf) = self.read(input, size as usize) else { return Ok(14); };
                 let host =
                     String::from_utf8_lossy(buf.split(|v| *v == 0).next().unwrap_or_default())
                         .into_owned();
@@ -150,20 +169,40 @@ impl Machine {
                 self.put(len, &(n as u32).to_le_bytes())?;
                 return Ok(if n < data.len() { 12 } else { 0 });
             }
+            if key == [1, 123] {
+                // sysctlbyname("kern.memorystatus_jetsam_change", NULL, NULL, &jpe, 24):
+                // one jetsam_priority_entry_t {pid, flags, _pad, priority, _pad}.
+                if input == 0 || size != 24 {
+                    return Ok(22);
+                }
+                let entry = self.read(input, 24)?;
+                let pid = u32::from_le_bytes(entry[0..4].try_into().unwrap());
+                let priority = i32::from_le_bytes(entry[16..20].try_into().unwrap());
+                return self.jetsam_change(pid, priority);
+            }
             let Some((_, _, value)) = MIBS.iter().find(|v| v.1 == key) else {
                 return Ok(2);
             };
             match key {
                 [1, 2] => {
-                    let release = if self.pack.build == "8B118" { "10.4.0" } else { "11.0.0" };
+                    let release = if self.pack.build == "8B118" { "10.4.0" } else if self.pack.device.is_armv7s() || self.pack.device == crate::pack::Device::IPod5_1 { "13.0.0" } else { "11.0.0" };
                     [release.as_bytes(), &[0]].concat()
                 }
                 [1, 4] => {
                     let version = match (self.pack.device, self.pack.build) {
-                        (crate::pack::Device::IPod4_1, "8B118") =>
+                        (crate::pack::Device::IPod4_1 | crate::pack::Device::IPhone3_1 | crate::pack::Device::IPhone3_2 | crate::pack::Device::IPhone3_3, "8B118") =>
                             "Darwin Kernel Version 10.4.0: Thu Sep 16 14:47:13 PDT 2010; root:xnu-1504.58.28~3/RELEASE_ARM_S5L8930X",
-                        (crate::pack::Device::IPod4_1, _) =>
+                        (crate::pack::Device::IPod4_1 | crate::pack::Device::IPhone3_1 | crate::pack::Device::IPhone3_2 | crate::pack::Device::IPhone3_3, _) =>
                             "Darwin Kernel Version 11.0.0: Thu Sep 15 23:34:43 PDT 2011; root:xnu-1878.4.43~2/RELEASE_ARM_S5L8930X",
+                        // Read from each restore kernelcache; both models share these strings.
+                        (crate::pack::Device::IPhone5_1 | crate::pack::Device::IPhone5_2, "10A405") =>
+                            "Darwin Kernel Version 13.0.0: Sun Aug 19 00:31:06 PDT 2012; root:xnu-2107.2.33~4/RELEASE_ARM_S5L8950X",
+                        (crate::pack::Device::IPhone5_1 | crate::pack::Device::IPhone5_2, _) =>
+                            "Darwin Kernel Version 13.0.0: Wed Feb 13 21:40:10 PST 2013; root:xnu-2107.7.55.2.2~1/RELEASE_ARM_S5L8950X",
+                        (crate::pack::Device::IPod5_1, "10A406") =>
+                            "Darwin Kernel Version 13.0.0: Sun Aug 19 00:28:36 PDT 2012; root:xnu-2107.2.33~4/RELEASE_ARM_S5L8942X",
+                        (crate::pack::Device::IPod5_1, _) =>
+                            "Darwin Kernel Version 13.0.0: Wed Feb 13 21:37:47 PST 2013; root:xnu-2107.7.55.2.2~1/RELEASE_ARM_S5L8942X",
                         (crate::pack::Device::IPhone4_1, _) =>
                             "Darwin Kernel Version 11.0.0: Thu Sep 15 23:34:43 PDT 2011; root:xnu-1878.4.43~2/RELEASE_ARM_S5L8940X",
                     };
@@ -189,36 +228,42 @@ impl Machine {
                 [6, 2] => [self.pack.device.board(dev_board()).as_bytes(), &[0]].concat(),
                 [6, 3] | [6, 25] | [100, 4] | [100, 5] | [100, 6] | [100, 7] | [100, 8] => {
                     let cpus: u32 = match self.pack.device {
-                        crate::pack::Device::IPhone4_1 => 2,
-                        crate::pack::Device::IPod4_1 => 1,
+                        crate::pack::Device::IPhone4_1 | crate::pack::Device::IPhone5_1 | crate::pack::Device::IPhone5_2 | crate::pack::Device::IPod5_1 => 2,
+                        crate::pack::Device::IPhone3_1 | crate::pack::Device::IPhone3_2 | crate::pack::Device::IPhone3_3 | crate::pack::Device::IPod4_1 => 1,
                     };
                     cpus.to_le_bytes().to_vec()
                 }
                 [6, 5] | [6, 6] => {
                     let mem: u32 = match self.pack.device {
-                        crate::pack::Device::IPhone4_1 => 536870912,
+                        crate::pack::Device::IPhone4_1 | crate::pack::Device::IPhone3_1 | crate::pack::Device::IPhone3_2 | crate::pack::Device::IPhone3_3 | crate::pack::Device::IPod5_1 => 536870912,
+                        crate::pack::Device::IPhone5_1 | crate::pack::Device::IPhone5_2 => 1073741824,
                         crate::pack::Device::IPod4_1 => 268435456,
                     };
                     mem.to_le_bytes().to_vec()
                 }
                 [6, 20] => {
                     let l2: u32 = match self.pack.device {
-                        crate::pack::Device::IPhone4_1 => 1048576,
-                        crate::pack::Device::IPod4_1 => 524288,
+                        crate::pack::Device::IPhone4_1 | crate::pack::Device::IPhone5_1 | crate::pack::Device::IPhone5_2 | crate::pack::Device::IPod5_1 => 1048576,
+                        crate::pack::Device::IPhone3_1 | crate::pack::Device::IPhone3_2 | crate::pack::Device::IPhone3_3 | crate::pack::Device::IPod4_1 => 524288,
                     };
                     l2.to_le_bytes().to_vec()
                 }
                 [6, 24] => {
                     let mem: u64 = match self.pack.device {
-                        crate::pack::Device::IPhone4_1 => 536870912,
+                        crate::pack::Device::IPhone4_1 | crate::pack::Device::IPhone3_1 | crate::pack::Device::IPhone3_2 | crate::pack::Device::IPhone3_3 | crate::pack::Device::IPod5_1 => 536870912,
+                        crate::pack::Device::IPhone5_1 | crate::pack::Device::IPhone5_2 => 1073741824,
                         crate::pack::Device::IPod4_1 => 268435456,
                     };
                     mem.to_le_bytes().to_vec()
                 }
+                // CPU_SUBTYPE_ARM_V7S
+                [100, 2] if self.pack.device.is_armv7s() => 11u32.to_le_bytes().to_vec(),
                 [100, 3] => {
                     let family: u32 = match self.pack.device {
-                        crate::pack::Device::IPhone4_1 => 0xe73283ae,
-                        crate::pack::Device::IPod4_1 => 0x573b5eec,
+                        crate::pack::Device::IPhone4_1 | crate::pack::Device::IPod5_1 => 0xe73283ae,
+                        // CPUFAMILY_ARM_SWIFT
+                        crate::pack::Device::IPhone5_1 | crate::pack::Device::IPhone5_2 => 0x1e2d6381,
+                        crate::pack::Device::IPhone3_1 | crate::pack::Device::IPhone3_2 | crate::pack::Device::IPhone3_3 | crate::pack::Device::IPod4_1 => 0x573b5eec,
                     };
                     family.to_le_bytes().to_vec()
                 }

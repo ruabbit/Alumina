@@ -45,6 +45,7 @@ struct Window {
     smoke: bool,
     input: crate::input::Input,
     screen: crate::display::Monitor,
+    size: crate::display::ScreenSize,
     stop: Arc<AtomicBool>,
     inbox: Option<Receiver<Result<String, Result<u32, String>>>>,
 }
@@ -121,7 +122,7 @@ impl Window {
     }
     unsafe fn refresh_frame(&mut self,h:HWND) { unsafe {
         let f=self.screen.lock().unwrap().clone();if self.frame_seq==f.sequence{return;}
-        self.frame_seq=f.sequence;self.asleep=f.asleep;
+        self.frame_seq=f.sequence;self.asleep=f.asleep;if let Some(size)=f.size{self.size=size;}
         if let Some(pixels)=f.pixels {let first=self.bgra.is_empty();self.bgra.clear();self.bgra.extend_from_slice(&pixels);for p in self.bgra.chunks_exact_mut(4){p.swap(0,2);} if first {let mut r:RECT=zeroed();GetClientRect(h,&mut r);SendMessageW(h,WM_SIZE,0,((r.bottom as isize)<<16)|r.right as isize);}}
         InvalidateRect(h,&self.rect,0);
     }}
@@ -231,8 +232,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             WM_SIZE => {
                 let width = (l & 65535) as i32;
                 let height = ((l >> 16) & 65535) as i32;
-                let display=if (*ptr).bgra.is_empty(){0}else{((height-80).max(0)*2/3).min(width/2)};
-                (*ptr).rect=RECT{left:8,top:42,right:8+display,bottom:42+display*3/2};
+                let (screen_w,screen_h)=((*ptr).size.width as i32,(*ptr).size.height as i32);
+                let display=if (*ptr).bgra.is_empty(){0}else{((height-80).max(0)*screen_w/screen_h).min(width/2)};
+                (*ptr).rect=RECT{left:8,top:42,right:8+display,bottom:42+display*screen_h/screen_w};
                 let selector = (width - 365).clamp(40, 360);
                 for (id, x, y, cx, cy) in [
                     (PROGRAM, 8, 8, selector, 160),
@@ -264,12 +266,12 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             WM_PAINT if !(*ptr).bgra.is_empty()=>{
                 let state=&*ptr;let mut ps:PAINTSTRUCT=zeroed();let dc=BeginPaint(h,&mut ps);let r=&state.rect;
                 if state.asleep{FillRect(dc,r,GetStockObject(BLACK_BRUSH) as HBRUSH);}else{
-                    let mut bitmap:BITMAPINFO=zeroed();bitmap.bmiHeader.biSize=size_of::<BITMAPINFOHEADER>() as u32;bitmap.bmiHeader.biWidth=640;bitmap.bmiHeader.biHeight=-960;bitmap.bmiHeader.biPlanes=1;bitmap.bmiHeader.biBitCount=32;bitmap.bmiHeader.biCompression=BI_RGB;
-                    StretchDIBits(dc,r.left,r.top,r.right-r.left,r.bottom-r.top,0,0,640,960,state.bgra.as_ptr().cast(),&bitmap,DIB_RGB_COLORS,SRCCOPY);
+                    let mut bitmap:BITMAPINFO=zeroed();bitmap.bmiHeader.biSize=size_of::<BITMAPINFOHEADER>() as u32;bitmap.bmiHeader.biWidth=state.size.width as i32;bitmap.bmiHeader.biHeight=-(state.size.height as i32);bitmap.bmiHeader.biPlanes=1;bitmap.bmiHeader.biBitCount=32;bitmap.bmiHeader.biCompression=BI_RGB;
+                    StretchDIBits(dc,r.left,r.top,r.right-r.left,r.bottom-r.top,0,0,state.size.width as i32,state.size.height as i32,state.bgra.as_ptr().cast(),&bitmap,DIB_RGB_COLORS,SRCCOPY);
                 }EndPaint(h,&ps);0
             }
             WM_LBUTTONDOWN|WM_MOUSEMOVE|WM_LBUTTONUP=>{let st=&mut *ptr;let x=l as i16 as i32;let y=(l>>16)as i16 as i32;let r=&st.rect;let w=r.right-r.left;
-                if w>0 && ((msg==WM_LBUTTONDOWN && x>=r.left && x<r.right && y>=r.top && y<r.bottom)||st.touch){let kind=match msg{WM_LBUTTONDOWN=>{windows_sys::Win32::UI::Input::KeyboardAndMouse::SetCapture(h);st.touch=true;1},WM_LBUTTONUP=>{windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();st.touch=false;3},_=>2};crate::input::enqueue(&st.input,kind,(x-r.left)as f32*320./w as f32,(y-r.top)as f32*320./w as f32);}0}
+                if w>0 && ((msg==WM_LBUTTONDOWN && x>=r.left && x<r.right && y>=r.top && y<r.bottom)||st.touch){let kind=match msg{WM_LBUTTONDOWN=>{windows_sys::Win32::UI::Input::KeyboardAndMouse::SetCapture(h);st.touch=true;1},WM_LBUTTONUP=>{windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();st.touch=false;3},_=>2};let (px,py)=st.size.point_at((x-r.left)as f32,(y-r.top)as f32,w as f32);crate::input::enqueue(&st.input,kind,px,py);}0}
             WM_TIMER => {
                 (*ptr).refresh_frame(h);
                 (*ptr).collect(h);
@@ -305,6 +307,7 @@ pub fn open(paths: Paths, jit: bool, limit: u64, smoke: bool) {
             smoke,
             input: Default::default(),
             screen:Default::default(),
+            size:crate::display::ScreenSize::RETINA_3_5,
             stop: Arc::new(AtomicBool::new(false)),
             inbox: None,
         });

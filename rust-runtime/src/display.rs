@@ -2,15 +2,82 @@ use crate::{machine::Machine, shared::{Backing,SharedMap}};
 use anyhow::{Result,ensure};
 use std::{cell::RefCell,collections::BTreeMap,rc::Rc,sync::{Arc,Mutex}};
 
-pub const WIDTH:usize=640;
-pub const HEIGHT:usize=960;
+/// Panel size in pixels. Every host and guest view of the screen derives from this.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ScreenSize { pub width: usize, pub height: usize }
+impl ScreenSize {
+    pub const RETINA_3_5: Self = Self { width: 640, height: 960 };
+    /// iPhone 5 and iPod touch 5.
+    pub const RETINA_4: Self = Self { width: 640, height: 1136 };
+    pub const fn stride(self) -> usize { self.width * 4 }
+    pub const fn frame_bytes(self) -> usize { self.stride() * self.height }
+    /// UIKit coordinates; every supported panel has a scale of 2.
+    pub const fn points(self) -> (f32, f32) { (self.width as f32 / 2., self.height as f32 / 2.) }
+    pub fn height_for_width(self, width: f32) -> f32 { width * (self.height as f32 / self.width as f32) }
+    /// Guest point under an offset from the top left of a view `view_width` wide.
+    pub fn point_at(self, x: f32, y: f32, view_width: f32) -> (f32, f32) {
+        let points = self.points().0;
+        (x * points / view_width, y * points / view_width)
+    }
+}
+impl crate::pack::Device {
+    pub const fn screen_size(self) -> ScreenSize {
+        // Exhaustive on purpose: a new model has to state its panel here.
+        match self {
+            Self::IPhone4_1 | Self::IPhone3_1 | Self::IPhone3_2 | Self::IPhone3_3 | Self::IPod4_1 => ScreenSize::RETINA_3_5,
+            Self::IPhone5_1 | Self::IPhone5_2 | Self::IPod5_1 => ScreenSize::RETINA_4,
+        }
+    }
+}
 pub const BGRA:u32=u32::from_be_bytes(*b"BGRA");
 pub const RGBA:u32=u32::from_be_bytes(*b"RGBA");
 pub const RGB555_LE:u32=u32::from_be_bytes(*b"L555");
 pub const ALPHA8: u32 = u32::from_be_bytes(*b"A008");
 pub type Monitor=Arc<Mutex<Frame>>;
+#[cfg(test)]
+thread_local! {
+    /// Lets a test run the device paths on a panel that no bundled model has yet.
+    pub(crate) static TEST_SCREEN: std::cell::Cell<Option<ScreenSize>> = const { std::cell::Cell::new(None) };
+}
+impl Machine {
+    pub fn screen_size(&self) -> ScreenSize {
+        #[cfg(test)]
+        if let Some(size) = TEST_SCREEN.get() { return size; }
+        self.pack.device.screen_size()
+    }
+}
+#[derive(Default,Clone,Copy,Debug)]
+pub struct PerfSnapshot {
+    pub active: bool,
+    pub fps: f32,
+    pub frame_ms: f32,
+    pub mips: f32,
+    pub syscalls_per_sec: f32,
+    pub native_blocks: usize,
+    pub sync_compiles: usize,
+    pub lift_hits: u64,
+    pub lift_misses: u64,
+    pub lift_hit_rate: f32,
+    pub jit_hit_rate: f32,
+    pub fallback_sources: usize,
+    pub fallback_hits: u64,
+    pub fallback_lookups: u64,
+    pub fallback_hit_rate: f32,
+    pub fallback_native_hits: usize,
+    pub processes: usize,
+    pub frames: u64,
+    pub elapsed_secs: f32,
+}
 #[derive(Default,Clone)]
-pub struct Frame{pub sequence:u64,pub pixels:Option<Arc<[u8]>>,pub asleep:bool}
+pub struct Frame {
+    pub sequence: u64,
+    /// Set once the guest's model is known, before its first frame.
+    pub size: Option<ScreenSize>,
+    pub pixels: Option<Arc<[u8]>>,
+    pub asleep: bool,
+    pub perf: PerfSnapshot,
+    pub last_present: Option<std::time::Instant>,
+}
 pub fn trace_time() -> Option<f64> {
     use std::{sync::OnceLock, time::Instant};
     static ORIGIN: OnceLock<Option<Instant>>=OnceLock::new();
@@ -294,7 +361,8 @@ impl Display {
         if s.id % 64 == 0 {self.surfaces.retain(|_,weak| weak.strong_count()!=0);}
         self.surfaces.insert(s.id,Rc::downgrade(&s.0));
     }
-    pub fn swap(&self,packet:&[u8], ios6:bool)->Option<()>{
+    pub fn swap(&self,packet:&[u8], ios6:bool, screen:ScreenSize)->Option<()>{
+        let ScreenSize {width,height}=screen;
         let (dest_off, mask_off, bg_off) = if packet.len() >= 216 {
             (136, 184, 192)
         } else if packet.len() >= 140 {
@@ -307,16 +375,16 @@ impl Display {
         // SpringBoard usually presents one full-screen premultiplied surface on black.
         // Its RGB channels are already the composite; only the output alpha and byte order change.
         if mask == 1 && bg & 0xff_ffff == 0
-            && [16,dest_off].iter().all(|&o| [word(o),word(o+4),word(o+8),word(o+12)] == [0,0,WIDTH as u32,HEIGHT as u32])
+            && [16,dest_off].iter().all(|&o| [word(o),word(o+4),word(o+8),word(o+12)] == [0,0,width as u32,height as u32])
             && let Some(surface) = self.surface(word(4))
-            && surface.is_color32() && surface.width as usize==WIDTH && surface.height as usize==HEIGHT
-            && surface.stride as usize==WIDTH*4 && matches!(surface.format,0|BGRA|RGBA) {
+            && surface.is_color32() && surface.width as usize==width && surface.height as usize==height
+            && surface.stride as usize==screen.stride() && matches!(surface.format,0|BGRA|RGBA) {
             let data=surface.data.borrow();
-            let pixels = copy_opaque_frame(&data[surface.offset as usize..][..WIDTH * HEIGHT * 4], surface.format == RGBA);
-            self.present(pixels);
+            let pixels = copy_opaque_frame(&data[surface.offset as usize..][..screen.frame_bytes()], surface.format == RGBA);
+            self.present(pixels, screen);
             return Some(());
         }
-        let mut pixels=vec![0;WIDTH*HEIGHT*4];for p in pixels.chunks_exact_mut(4){p.copy_from_slice(&[(bg>>16)as u8,(bg>>8)as u8,bg as u8,255]);}
+        let mut pixels=vec![0;screen.frame_bytes()];for p in pixels.chunks_exact_mut(4){p.copy_from_slice(&[(bg>>16)as u8,(bg>>8)as u8,bg as u8,255]);}
         // iOS 6 presents the migration UI above its plane-zero backdrop.
         // The iOS 5 camera submits a UI plane in front of the video plane.
         let back_to_front = if ios6 { [0,1,2] } else { [2,1,0] };
@@ -325,9 +393,9 @@ impl Display {
             if !s.is_color32() && nv12.is_none() {return None;}
             let rect=|offset| std::array::from_fn::<_,4,_>(|j|i64::from(word(offset+i*16+j*4) as i32));
             let [sx,sy,sw,sh]=rect(16);let [dx,dy,dw,dh]=rect(dest_off);if dw<=0||dh<=0||sw<=0||sh<=0{continue;}
-            let src=s.data.borrow();for y in dy.max(0)..(dy+dh).min(HEIGHT as i64){let v=sy+(y-dy)*sh/dh;if !(0..i64::from(s.height)).contains(&v){continue;}
-                for x in dx.max(0)..(dx+dw).min(WIDTH as i64){let u=sx+(x-dx)*sw/dw;if !(0..i64::from(s.width)).contains(&u){continue;}
-                    let out=(y as usize*WIDTH+x as usize)*4;
+            let src=s.data.borrow();for y in dy.max(0)..(dy+dh).min(height as i64){let v=sy+(y-dy)*sh/dh;if !(0..i64::from(s.height)).contains(&v){continue;}
+                for x in dx.max(0)..(dx+dw).min(width as i64){let u=sx+(x-dx)*sw/dw;if !(0..i64::from(s.width)).contains(&u){continue;}
+                    let out=(y as usize*width+x as usize)*4;
                     if let Some([(luma,ys,_,_),(chroma,cs,_,_)])=nv12 {
                         let uv=chroma+(v as usize/2)*cs+(u as usize/2)*2;
                         let rgb=full_range_601(src[luma+v as usize*ys+u as usize],src[uv],src[uv+1]);
@@ -339,24 +407,31 @@ impl Display {
                 }
             }
         }
-        self.present(pixels);
+        self.present(pixels, screen);
         Some(())
     }
-    fn present(&self, pixels:Vec<u8>) {
+    fn present(&self, pixels:Vec<u8>, screen:ScreenSize) {
         {
             let mut frame=self.monitor.lock().unwrap();
             frame.sequence=frame.sequence.wrapping_add(1);
+            let now = std::time::Instant::now();
+            if let Some(prev) = frame.last_present {
+                frame.perf.frame_ms = now.duration_since(prev).as_secs_f32() * 1000.0;
+            }
+            frame.last_present = Some(now);
+            frame.perf.frames = frame.sequence;
             if let Some(time)=trace_time() {
                 // Exclude the status bar. Identical refreshes do not advance an animation.
                 use std::hash::Hasher;
                 let mut hash=std::collections::hash_map::DefaultHasher::new();
-                for y in (56..HEIGHT).step_by(17) {
-                    for x in (9..WIDTH).step_by(19) {let p=(y*WIDTH+x)*4;hash.write(&pixels[p..p+3]);}
+                for y in (56..screen.height).step_by(17) {
+                    for x in (9..screen.width).step_by(19) {let p=(y*screen.width+x)*4;hash.write(&pixels[p..p+3]);}
                 }
                 eprintln!("guest-frame {time:.6} {} {:016x}",frame.sequence,hash.finish());
                 #[cfg(target_os = "macos")]
-                { let (draws, reads) = crate::gli::readback::counts(); eprintln!("color-readback {draws} {reads}"); }
+                { let (draws, reads) = crate::gli::readback::counts(); eprintln!("color-readback {draws} {reads} {}", crate::gli::readback::pbo_copy_ns() as f64 / 1e6); }
             }
+            frame.size=Some(screen);
             frame.pixels=Some(pixels.into());
         }
         crate::ui::request_redraw();
@@ -469,21 +544,79 @@ impl Surface {
 
 #[cfg(test)]
 #[test]
+fn every_model_states_its_panel_and_points_follow_it() {
+    use crate::pack::Device;
+    for device in [Device::IPhone4_1, Device::IPhone3_1, Device::IPhone3_2, Device::IPhone3_3, Device::IPod4_1] {
+        assert_eq!(device.screen_size(), ScreenSize { width: 640, height: 960 }, "{device:?}");
+    }
+    for device in [Device::IPhone5_1, Device::IPhone5_2, Device::IPod5_1] {
+        assert_eq!(device.screen_size(), ScreenSize { width: 640, height: 1136 }, "{device:?}");
+    }
+    let (short, tall) = (ScreenSize::RETINA_3_5, ScreenSize::RETINA_4);
+    assert_eq!((short.frame_bytes(), short.points()), (2_457_600, (320., 480.)));
+    assert_eq!((tall.frame_bytes(), tall.points()), (2_908_160, (320., 568.)));
+    // The view keeps square pixels at any width, and its corner is the last point.
+    for (screen, height) in [(short, 480.), (tall, 568.)] {
+        for view in [320., 480., 640., 1280.] {
+            let bottom = screen.height_for_width(view);
+            assert_eq!(bottom, view * height / 320.);
+            assert_eq!(screen.point_at(view, bottom, view), (320., height));
+            assert_eq!(screen.point_at(view / 2., bottom / 2., view), (160., height / 2.));
+        }
+    }
+}
+
+// GraphicsServices reads the panel from this shared plist while MobileGestalt asks the
+// framebuffer. The two have to agree, so a new model's resources are picked up here.
+#[cfg(test)]
+#[test]
+fn bundled_graphics_capabilities_state_the_models_panel() -> Result<()> {
+    use crate::{bplist::{self, Value}, pack::Device};
+    let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+    let mut files = vec![(Device::IPhone4_1, resources.join("n94-graphics-capabilities.bin"))];
+    for model in std::fs::read_dir(&resources)? {
+        let model = model?;
+        let Some(device) = model.file_name().to_str().and_then(Device::from_arg) else { continue; };
+        for build in std::fs::read_dir(model.path())? {
+            let file = build?.path().join("graphics-capabilities.bin");
+            if file.is_file() { files.push((device, file)); }
+        }
+    }
+    ensure!(files.len() > 1, "no per-model capabilities found");
+    for (device, file) in files {
+        let bytes = std::fs::read(&file)?;
+        let plist = bplist::parse(&bytes[4..])?;
+        let panel = plist.get("screen-dimensions").unwrap_or_else(|| panic!("{}", file.display()));
+        let pixels = |key: &str| match panel.get(key) { Some(&Value::Int(n)) => n as usize, other => panic!("{key} {other:?} in {}", file.display()) };
+        let stated = ScreenSize { width: pixels("main-screen-width"), height: pixels("main-screen-height") };
+        assert_eq!(stated, device.screen_size(), "{}", file.display());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
 fn full_screen_surface_matches_premultiplied_layer_compositing() {
-    for format in [RGBA, BGRA, 0] {
+    for (screen, format) in [ScreenSize::RETINA_3_5, ScreenSize::RETINA_4].into_iter().flat_map(|s| [RGBA, BGRA, 0].map(|f| (s, f))) {
+        let (width, height) = (screen.width as u32, screen.height as u32);
         let mut display=Display::default();
-        let surface=display.allocate(WIDTH as u32,HEIGHT as u32,4,None,None,format).unwrap();
-        for (i,byte) in surface.data.borrow_mut()[..WIDTH*HEIGHT*4].iter_mut().enumerate() {
+        let surface=display.allocate(width,height,4,None,None,format).unwrap();
+        for (i,byte) in surface.data.borrow_mut()[..screen.frame_bytes()].iter_mut().enumerate() {
             *byte=(i.wrapping_mul(13) ^ (i>>6)) as u8;
         }
         let mut packet=[0;216];
-        for (offset,value) in [(4,surface.id),(24,WIDTH as u32),(28,HEIGHT as u32),(144,WIDTH as u32),(148,HEIGHT as u32),(184,1)] {
+        for (offset,value) in [(4,surface.id),(24,width),(28,height),(144,width),(148,height),(184,1)] {
             packet[offset..offset+4].copy_from_slice(&value.to_le_bytes());
         }
-        display.swap(&packet, false).unwrap();
+        display.swap(&packet, false, screen).unwrap();
         let first=display.monitor.lock().unwrap().pixels.clone().unwrap();
+        assert_eq!((first.len(), display.monitor.lock().unwrap().size), (screen.frame_bytes(), Some(screen)));
+        // The last pixel comes from the last row of the guest surface.
+        let end=screen.frame_bytes()-4;
+        let source=surface.data.borrow()[end..end+4].to_vec();
+        assert_eq!(first[end..], if format==RGBA {[source[0],source[1],source[2],255]} else {[source[2],source[1],source[0],255]});
         // A missing second plane exercises the general compositor with the same inputs.
-        packet[184]=3; display.swap(&packet, false).unwrap();
+        packet[184]=3; display.swap(&packet, false, screen).unwrap();
         assert_eq!(display.monitor.lock().unwrap().pixels.as_deref(), Some(first.as_ref()));
     }
 }
@@ -502,7 +635,7 @@ fn ios6_overlay_blends_above_the_opaque_backdrop() {
         packet[offset..offset+4].copy_from_slice(&value.to_le_bytes());
     }
     for (ios6, expected) in [(true,[40,128,0,255]),(false,[80,0,0,255])] {
-        display.swap(&packet, ios6).unwrap();
+        display.swap(&packet, ios6, ScreenSize::RETINA_3_5).unwrap();
         assert_eq!(display.monitor.lock().unwrap().pixels.as_ref().unwrap()[..4], expected);
     }
 }

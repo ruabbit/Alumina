@@ -2,7 +2,7 @@
 
 解压整个安装包，保留可执行文件旁的资源。macOS 预览首次启动会从 Apple 下载 iPhone 4s 的 iOS 5.0（9A334）恢复固件（835 MB）。窗口中的进度条显示下载、校验和安装阶段。已知总量的阶段按实际处理的字节显示百分比，展开和挂载系统卷时显示当前操作。首次安装请预留 5 GB，完成后本地系统数据约占 1.37 GB。下载中断后按 **Run** 可重试。安装完成后，SpringBoard 可以离线启动并绘制锁屏和桌面。用鼠标拖动锁屏底部的滑块解锁。窗口中的 **Home** 和 **Sleep / Wake** 按钮向来宾发送按键事件，可以在同一窗口查看运行日志。
 
-macOS 窗口默认以 100% 显示来宾的 640 × 960 画面，占用 640 × 960 个 macOS 点。小屏幕可纵向滚动，或在工具栏选择 75% 或 50%。
+macOS 窗口默认以 **Fit** 模式自适应当前窗口高度，画面比例随所选机型自动切换（3.5 寸 `640 × 960` 或 4 寸 `640 × 1136`）。也可在工具栏选择 `50%`、`75%`、`100%` 固定比例或拖拽分割线自由调整。
 
 | 平台 | 启动入口 | 窗口与来宾图形 |
 | --- | --- | --- |
@@ -14,7 +14,7 @@ macOS 窗口默认以 100% 显示来宾的 640 × 960 画面，占用 640 × 960
 
 Rust 核心用 Icicle 解释 ARM/Thumb 指令，由 Cranelift 生成宿主机器码。Darwin 兼容层实现来宾使用的 BSD 系统调用、Mach 消息、IOKit 设备和图形接口。macOS ARM64 预览包随附 369,004 组 ARM 和 Thumb 基本块的预编译机器码，覆盖实测的启动、解锁和内置应用路径。运行时核对来宾指令字节、地址、解码上下文与执行权限，用各进程自己的基本块编号恢复异常和中途退出。未命中预编译记录的代码仍可由 Icicle 翻译。每个进程保留自己的寄存器、内存映射和文件描述符。
 
-macOS 首次安装会校验 IPSW 的 SHA-256，从恢复卷读取系统文件和 dyld 共享缓存，并验证生成的系统数据。后续启动复用 `~/Library/Application Support/ARMv7 Runtime/Firmware/iPhone4,1-9A334/`。`--pack` 也可以直接读取原版压缩系统包。显式指定 `--pack` 时优先使用该目录。来宾通过虚拟文件系统访问该系统包，创建与修改的文件保存在本次运行的内存中。停止来宾后，选择 `/Developer/host/hello_dyn` 并按 **Run**，可在日志中看到 `sqrt(2)=1.414214` 和退出码 7。
+macOS 首次安装会校验 IPSW 的 SHA-256，从恢复卷读取系统文件和 dyld 共享缓存，并验证生成的系统数据。后续启动复用 `~/Library/Application Support/Alumina/systems/`。`--pack` 也可以直接读取原版压缩系统包。显式指定 `--pack` 时优先使用该目录。来宾通过虚拟文件系统访问该系统包，创建与修改的文件保存在本次运行的内存中。停止来宾后，选择 `/Developer/host/hello_dyn` 并按 **Run**，可在日志中看到 `sqrt(2)=1.414214` 和退出码 7。
 
 ## 内置应用
 
@@ -45,7 +45,7 @@ python3 rust-runtime/tools/run-local.py
 
 命令行支持 `--pack DIRECTORY`、`--run /guest/program`、`--interp`、`--limit INSTRUCTIONS` 和 `--ui-smoke`。例如，`--run /Developer/host/gles2` 会链接来宾着色器、绘制三角形并检查 RGBA 读回。设置 `ARMV7_TRACE=1` 可输出系统调用轨迹。`--check-display REFERENCE_DIR EVIDENCE_DIR` 在无窗口模式下启动系统，等待锁屏、自然息屏、Home 唤醒和滑动后的桌面，并保存匹配的帧。私有源码包的 `qa/` 提供锁屏、桌面、设置、Safari 书签、桌面第二页和工具文件夹六幅参考图。
 
-在当前平台执行 `python3 rust-runtime/tools/build-host.py` 可生成 `dist/` 下的本机应用。macOS 打包时读取 `ARMV7_MACOS_SIGNING_IDENTITY` 或 `~/Library/Application Support/ARMv7 Runtime/signing-identity` 中的证书指纹。后续构建使用同一 Apple 签名身份和 Bundle ID，以便系统沿用本地网络授权。Windows 私有源码包的 `graphics/windows` 提供所需 DLL 和许可文件，自备 ANGLE 时可用 `--angle-dir PATH` 指定位置。打包已有的可执行文件请使用 `python3 rust-runtime/tools/package.py --help` 查看参数。
+在当前平台执行 `python3 rust-runtime/tools/build-host.py` 可生成 `dist/` 下的本机应用。macOS 打包时读取 `ARMV7_MACOS_SIGNING_IDENTITY` 或 `~/Library/Application Support/Alumina/signing-identity` 中的证书指纹。后续构建使用同一 Apple 签名身份和 Bundle ID，以便系统沿用本地网络授权。Windows 私有源码包的 `graphics/windows` 提供所需 DLL 和许可文件，自备 ANGLE 时可用 `--angle-dir PATH` 指定位置。打包已有的可执行文件请使用 `python3 rust-runtime/tools/package.py --help` 查看参数。
 
 源码包随附编译器可读的指令记录。`build-host.py` 使用目标平台上的运行时生成宿主机器码并重新链接。记录新的启动路径时，设置 `ARMV7_TRAIN_LIFTS` 为一个尚不存在的文件，再运行完整的显示验收。用 `python3 rust-runtime/tools/build-startup-hints.py RECORDING` 重建记录，然后重新构建应用。
 
@@ -65,4 +65,4 @@ macOS 安装包的窗口顶栏提供 **Device** 面板，以上能力均可在�
 - **Activation record**：该真机导出的激活记录，可选 `Lockdown` 文件夹、`activation_records` 文件夹或单个 `activation_record.plist`。面板核对记录是否属于当前身份，属于其它设备时拒绝启动。记录只在数据卷首次创建时写入，更换记录前需要先擦除数据卷。
 - **Data volume**：显示已保存的数据卷大小，可二次确认后擦除。
 
-这些选择保存在 `~/Library/Application Support/ARMv7 Runtime/Firmware/settings.json`。命令行 `--ios VERSION`、`--offline-baseband` 以及环境变量 `ALUMINA_DEVICE_IDENTITY`、`ALUMINA_ACTIVATION_RECORDS` 继续可用，供无窗口验收使用。`--offline-baseband` 强制开启基带；界面未设置身份或记录时才读取对应环境变量。
+这些选择保存在 `~/Library/Application Support/Alumina/settings.json`。命令行 `--device MODEL`、`--ios VERSION`、`--offline-baseband` 以及环境变量 `ALUMINA_DEVICE_IDENTITY`、`ALUMINA_ACTIVATION_RECORDS` 继续可用，供无窗口验收使用。`--offline-baseband` 强制开启基带；界面未设置身份或记录时才读取对应环境变量。

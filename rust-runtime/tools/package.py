@@ -78,6 +78,7 @@ def package(target, binary, pack, dest, angle=None, host_runtime=None):
         executable.parent.mkdir()
         info = dict(CFBundleExecutable=executable.name, CFBundleDisplayName='Alumina',
                     CFBundleName='Alumina', CFBundleIdentifier='dev.armv7.runtime.native',
+                    CFBundleIconFile='Alumina',
                     CFBundlePackageType='APPL', CFBundleShortVersionString=version.split('-')[0],
                     CFBundleVersion='1', NSHighResolutionCapable=True,
                     NSLocalNetworkUsageDescription='Allow apps in the simulated iPhone to connect to devices on your local network.',
@@ -87,6 +88,9 @@ def package(target, binary, pack, dest, angle=None, host_runtime=None):
     shutil.copy2(binary, executable)
     copy_tree(project / 'resources', resources / 'resources')
     if target == 'macos-arm64':
+        icon = project / 'resources' / 'Alumina.icns'
+        if icon.is_file():
+            shutil.copy2(icon, resources / 'Alumina.icns')
         copy_tree(project / 'firmware-tools', resources / 'firmware-tools')
         helper = resources / 'firmware-tools' / 'dmg'
         subprocess.run(['codesign', '--force', '--sign', identity, helper], check=True)

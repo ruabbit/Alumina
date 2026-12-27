@@ -1,54 +1,111 @@
-# Alumina
-
-Alumina combines ARM binary translation with a Darwin compatibility layer for classic 32-bit iOS userland.
-
-Alumina runs user-space programs from iPhone firmware on a desktop. Its current device profile uses the retail iPhone 4s board identity (`N94AP`). The long-term goal is to run the wider family of 32-bit iOS releases.
-
-<p>
-  <img src="docs/images/ios-5-home.png" width="240" alt="iOS 5.0 home screen running in Alumina">
-  <img src="docs/images/ios-5-settings.png" width="240" alt="The original iOS 5.0 Settings app showing the simulated Wi-Fi connection">
+<p align="center">
+  <img src="docs/images/logo.png" width="144" height="144" alt="Alumina icon">
 </p>
 
-## Compatibility
+<h1 align="center">Alumina</h1>
 
-| Guest firmware | Device | Tested on Apple Silicon |
-| --- | --- | --- |
-| iOS 5.0 (9A334) | iPhone 4s (`iPhone4,1`) | Dynamic ARM programs run. Offline Setup reached Wi-Fi selection on a fresh volume. |
-| iOS 5.1.1 (9B206) | iPhone 4s (`iPhone4,1`) | Dynamic ARM programs run. Offline Setup reached Wi-Fi selection on a fresh volume. |
-| iOS 6.0 (10A403) | iPhone 4s (`iPhone4,1`) | Activates offline with a device identity and its activation record, then reaches the home screen and Settings. Without a record, offline Setup stops at **Connect to iTunes**. |
-| iOS 6.1.3 (10B329) | iPhone 4s (`iPhone4,1`) | Activates offline with a device identity and its activation record, then reaches the home screen and Settings. Without a record, offline Setup stops at **Connect to iTunes**. |
+<p align="center">
+  <strong>ARMv7 / ARMv7s binary translation and Darwin userspace compatibility layer for classic 32-bit iOS.</strong>
+</p>
 
-The iOS 5 screenshots above and earlier tests that reached Settings used the previous `N94DEV` board profile.
+<p align="center">
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+</p>
 
-macOS on Apple Silicon is the current test platform. Linux and Windows ports exist and were last tested on an earlier build. Guest apps can open TCP and UDP connections through the host. Online features still depend on the original client and service. The App Store can report a secure connection error, and Maps can open without loading map tiles.
+---
 
-## Run on macOS
+Alumina boots stock 32-bit iOS userland directly at `/sbin/launchd` on desktop hardware. It combines **Icicle** (ARM/Thumb/ARMv7s decoding & lifting) with **Cranelift** JIT compilation, a Rust Darwin/Mach/BSD/IOKit compatibility runtime, and OpenGL ES 2.0 rendering to run SpringBoard and stock iOS 4–6 applications at interactive frame rates.
 
-Building the desktop app requires Rust with Cargo, Python 3.11 or later, the Xcode Command Line Tools, and an Apple-issued code-signing identity. To list available identities, run `security find-identity -v -p codesigning`. Set `ARMV7_MACOS_SIGNING_IDENTITY` to your certificate fingerprint, then run the launcher from the project root.
+<p align="center">
+  <img src="docs/images/ios6-iphone4-home.png" width="210" alt="iPhone 4 (iOS 6.1.3) home screen running in Alumina">
+  <img src="docs/images/ios6-iphone4-settings.png" width="210" alt="iPhone 4 (iOS 6.1.3) Settings showing simulated Wi-Fi">
+  <img src="docs/images/ios6-ipod5-home.png" width="186" alt="iPod touch 5 (iOS 6.1.3, 4-inch Retina) home screen">
+  <img src="docs/images/ios5-iphone4-home.png" width="210" alt="iPhone 4 (iOS 5.1.1) classic home screen">
+</p>
+
+## Highlights
+
+- **Multi-device 32-bit iOS support**: Supports **iPhone 4** (`iPhone3,1` / `3,2` / `3,3`), **iPhone 4s** (`iPhone4,1`), **iPhone 5** (`iPhone5,1` / `5,2`), **iPod touch 4** (`iPod4,1`), and **iPod touch 5** (`iPod5,1`) across **3.5-inch (`640×960`)** and **4-inch (`640×1136`)** Retina displays.
+- **ARMv7 & ARMv7s JIT with disk cache**: Translates ARM, Thumb-2, NEON, and Apple Swift (`ARMv7s`) binaries with persistent per-firmware JIT caches, cross-firmware read-only fallback pooling, and offline precompilation.
+- **Virtual profiles & Hactivation**: Boots straight through Setup out of the box using synthetic virtual device profiles (`Hactivation`), or imports a real donor device identity and activation record via USB or local files. Every profile maintains its own isolated data volume.
+- **Offline baseband simulation**: Optional `--offline-baseband` / Device panel mode simulates modem stacks per device family — Infineon ICE3 (`iPhone3,1`/`3,2`), Qualcomm Phoenix (`iPhone3,3`), Qualcomm Trek (`iPhone4,1`), and Qualcomm MDM9615 (`iPhone5,1`/`5,2`) — for carrier registration, signal bars, and `CommCenter` / `locationd` compatibility (off by default).
+- **Native macOS desktop workbench**: Adaptive `Fit` display scaling for 3.5-inch and 4-inch panels, trackpad two-finger scroll/pinch/rotate gestures, Mac Wi-Fi bridging, virtual Bluetooth controller, live performance telemetry, and a collapsible guest console.
+
+## Supported Devices & Firmware
+
+All offered targets below have passed automated boot, reboot, and stock-app acceptance on Apple Silicon macOS:
+
+| Device | Identifier | Display | Supported iOS Releases | Optional Offline Baseband |
+| --- | --- | --- | --- | --- |
+| **iPhone 4 (GSM)** | `iPhone3,1` (`N90AP`) | 3.5" `640×960` | 5.0 (`9A334`), 5.1.1 (`9B206`), 6.0 (`10A403`), 6.1.3 (`10B329`) | ICE3 (AT / DLCI) |
+| **iPhone 4 (GSM Rev A)** | `iPhone3,2` (`N90bAP`) | 3.5" `640×960` | 6.0 (`10A403`), 6.1.3 (`10B329`) | ICE3 (AT / DLCI) |
+| **iPhone 4 (CDMA)** | `iPhone3,3` (`N92AP`) | 3.5" `640×960` | 5.0 (`9A334`), 5.1.1 (`9B206`), 6.0 (`10A403`), 6.1.3 (`10B329`) | Phoenix (QMI / MUX) |
+| **iPhone 4s** | `iPhone4,1` (`N94AP`) | 3.5" `640×960` | 5.0 (`9A334`), 5.1.1 (`9B206`), 6.0 (`10A403`), 6.1.3 (`10B329`) | Trek (DLOAD / Sahara / QMI) |
+| **iPhone 5 (GSM)** | `iPhone5,1` (`N41AP`) | 4.0" `640×1136` | 6.0 (`10A405`), 6.1.3 (`10B329`) | MDM9615 (HSIC / QMI) |
+| **iPhone 5 (Global)** | `iPhone5,2` (`N42AP`) | 4.0" `640×1136` | 6.0 (`10A405`), 6.1.3 (`10B329`) | MDM9615 (HSIC / QMI) |
+| **iPod touch 4** | `iPod4,1` (`N81AP`) | 3.5" `640×960` | 4.1 (`8B118`), 4.3.5 (`8L1`), 5.0 (`9A334`), 5.1.1 (`9B206`), 6.0 (`10A403`), 6.1.3 (`10B329`) | — |
+| **iPod touch 5** | `iPod5,1` (`N78AP`) | 4.0" `640×1136` | 6.0 (`10A406`), 6.1.3 (`10B329`) | — |
+
+> **Platform status**: macOS on Apple Silicon (`aarch64-apple-darwin`) is the primary active development and acceptance platform. Linux (`x86_64`) and Windows (`x64`, via ANGLE) ports also exist in the repository. Guest apps can open TCP/UDP connections through the host network; legacy Apple online services depend on upstream certificate and server availability.
+
+## Quick Start on macOS
+
+### Prerequisites
+
+- macOS on Apple Silicon
+- Rust toolchain (`cargo`)
+- Python 3.11+
+- Xcode Command Line Tools
+- An Apple-issued code-signing identity (`security find-identity -v -p codesigning`)
+
+### Build & Launch
+
+Set `ARMV7_MACOS_SIGNING_IDENTITY` to your certificate fingerprint (or store it in `~/Library/Application Support/Alumina/signing-identity`), then run from the repository root:
 
 ```sh
 python3 rust-runtime/tools/run-local.py
 ```
 
-The launcher installs the signed app at `~/Applications/Alumina.app`. On first launch, choose an iOS version, leave `/sbin/launchd` selected, and click **Run**. Alumina downloads the matching IPSW from Apple, verifies it, and prepares the guest filesystem. Allow about 5 GB of free space for installation. Subsequent launches reuse the installed firmware.
+The launcher compiles, signs, and installs `~/Applications/Alumina.app`, then opens it.
 
-Click and drag to interact with the guest screen. Two-finger scrolling works in lists and on the home screen. In Photos, use the trackpad to pinch or rotate. The **Home** and **Sleep / Wake** buttons send the corresponding device events. The guest console stays visible alongside the display.
+1. Pick a **Device** model and **iOS version** from the top toolbar and click **Run**.
+2. On first run for a target, Alumina downloads the official IPSW from Apple, verifies its SHA-256 hash, extracts the root filesystem, and caches it under `~/Library/Application Support/Alumina/systems/`. Allow ~5 GB of free disk space per target during extraction.
+3. Subsequent launches reuse the prepared system image, per-profile user volume, and warm JIT cache.
 
-The **Device** button opens the options for the selected system. **Offline baseband** attaches the packaged iPhone 4s modem with no SIM inserted. It is on by default for iOS 6, which needs it to report its baseband version and SIM status, and off for iOS 5. **Device identity** loads the factory properties of a real iPhone from a JSON file. **Activation record** loads the record that iPhone exported, as a `Lockdown` folder, an `activation_records` folder or a single `activation_record.plist`. The panel shows the identity's serial number and UDID and whether the record belongs to it. A record is copied into the data volume when the volume is first created, so change it before the first launch or erase the data volume first. Alumina keeps these choices in `~/Library/Application Support/ARMv7 Runtime/Firmware/settings.json`.
+### Desktop Controls
 
-## How it works
+- **Touch & gestures**: Click and drag for touch input; two-finger scroll in lists and SpringBoard; trackpad pinch/rotate in Photos and Maps.
+- **Hardware keys**: **Home** and **Lock** buttons in the toolbar send native hardware events.
+- **Display scaling**: Defaults to **Fit** (automatically adapts to window height for both 3.5" and 4" displays), with manual **50% / 75% / 100%** presets and a draggable splitter edge.
+- **Device panel**: Manage virtual or imported donor profiles, switch isolated data volumes, toggle **Offline baseband**, export identity/records from a USB-connected jailbroken/SSHRD device, or precompile the JIT cache.
+- **Wi-Fi panel**: Bridge host connectivity and optionally show nearby Mac Wi-Fi SSIDs (with macOS Location permission), or fall back to the simulated `ARMv7 Wi-Fi` network.
 
-SpringBoard and the apps it launches are ARM Mach-O binaries. Alumina uses Icicle to decode ARM and Thumb instructions and Cranelift to generate host machine code. When guest code sends a Mach message, opens a file, or talks to an IOKit device, Alumina handles the request in its Rust runtime. The guest uses its original frameworks and `dyld` shared cache. Alumina boots directly into user space at `/sbin/launchd`.
+## Architecture
 
-The [Mach implementation](rust-runtime/src/mach.rs), [Mach-O loader](rust-runtime/src/macho.rs), and [IOKit implementation](rust-runtime/src/iokit.rs) are useful entry points for working on compatibility. The [macOS input adapter](rust-runtime/macos/guest-input.m) translates trackpad gestures and keyboard input into guest events.
+SpringBoard, system daemons, and apps run as unmodified 32-bit ARM Mach-O executables backed by the firmware's own frameworks and `dyld` shared cache:
 
-## Working on Alumina
+| Area | Entry Points |
+| --- | --- |
+| **CPU & JIT** | `rust-runtime/vendor/icicle-vm/`, `rust-runtime/vendor/icicle-jit/`, [armv7s.rs](rust-runtime/src/armv7s.rs), [startup.rs](rust-runtime/src/startup.rs), [aot.rs](rust-runtime/src/aot.rs) |
+| **Mach / BSD / Loader** | [mach.rs](rust-runtime/src/mach.rs), [kernel.rs](rust-runtime/src/kernel.rs), [macho.rs](rust-runtime/src/macho.rs), [threads.rs](rust-runtime/src/threads.rs) |
+| **IOKit & Graphics** | [iokit.rs](rust-runtime/src/iokit.rs), [io_service.rs](rust-runtime/src/io_service.rs), [display.rs](rust-runtime/src/display.rs), [gli/](rust-runtime/src/gli/) |
+| **Baseband Simulation** | [modem_usb.rs](rust-runtime/src/modem_usb.rs), [modem_ice3.rs](rust-runtime/src/modem_ice3.rs), [modem_phoenix.rs](rust-runtime/src/modem_phoenix.rs), [modem_mdm9615.rs](rust-runtime/src/modem_mdm9615.rs), [modem_h5.rs](rust-runtime/src/modem_h5.rs) |
+| **Firmware, Profiles & UI** | [firmware.rs](rust-runtime/src/firmware.rs), [pack.rs](rust-runtime/src/pack.rs), [profiles.rs](rust-runtime/src/profiles.rs), [hactivate.rs](rust-runtime/src/hactivate.rs), [ui.rs](rust-runtime/src/ui.rs), [guest-input.m](rust-runtime/macos/guest-input.m) |
 
-Run the Rust tests from the project root.
+## Development & Testing
+
+Run the full release test suite from the repository root:
 
 ```sh
 python3 rust-runtime/tools/stop-macos-runtime.py
 cargo test --release --locked --manifest-path rust-runtime/Cargo.toml
 ```
 
-For a compatibility report, include the iOS version and build number, host OS and architecture, steps to reproduce, and the relevant guest console lines. An issue that starts in one app and surfaces in another is easiest to reproduce with the full sequence of taps.
+Build a standalone signed macOS bundle into a custom output directory:
+
+```sh
+python3 rust-runtime/tools/build-host.py --output dist
+python3 rust-runtime/tools/run-local.py --install-app dist/Alumina-0.4.5-macos-arm64/Alumina.app
+```
+
+When reporting a compatibility issue, please include the device model, iOS version and build number, host OS/architecture, reproduction steps, and the relevant guest console output.

@@ -9,6 +9,12 @@ unsafe extern "C" {
     fn armv7_wake_event_loop();
     #[cfg(test)]
     fn armv7_guest_point(x: f64, y: f64, left: f64, top: f64, w: f64, h: f64, guest_w: f64, guest_h: f64, out: *mut f64);
+    #[cfg(test)]
+    fn armv7_test_horizontal_swipe(
+        guest_w: f64, guest_h: f64, start_x: f64, start_y: f64,
+        dxs: *const f64, dys: *const f64, count: i32,
+        out_kinds: *mut u32, out_xs: *mut f64, out_ys: *mut f64, cap: i32,
+    ) -> i32;
 }
 
 #[unsafe(no_mangle)]
@@ -66,4 +72,34 @@ fn native_events_map_to_points_of_the_shown_panel() {
             assert_eq!(map(width + 9., height + 9.), [319., bottom]);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn horizontal_wheel_swipe_locks_axis_avoids_keyboard_and_does_not_reanchor() {
+    // 4-inch iPod touch 5 / iPhone 5: cursor starts in lower icon/keyboard area (y=400)
+    // and swipes right past x=319 with slight downward drift (dy > 0).
+    let dxs = [30.0, 60.0, 80.0, 80.0, 80.0];
+    let dys = [6.0, 12.0, 15.0, 15.0, 15.0];
+    let mut kinds = [0u32; 32];
+    let mut xs = [0f64; 32];
+    let mut ys = [0f64; 32];
+    let n = unsafe {
+        armv7_test_horizontal_swipe(
+            320.0, 568.0, 180.0, 400.0,
+            dxs.as_ptr(), dys.as_ptr(), dxs.len() as i32,
+            kinds.as_mut_ptr(), xs.as_mut_ptr(), ys.as_mut_ptr(), 32,
+        )
+    } as usize;
+    assert!(n >= 3);
+    // Exactly one touch-down (1) and one touch-up (3): never lifts & re-anchors at x=319.
+    assert_eq!(kinds[..n].iter().filter(|&&k| k == 1).count(), 1);
+    assert_eq!(kinds[..n].iter().filter(|&&k| k == 3).count(), 1);
+    // Y stays strictly above the portrait keyboard band (568 - 216 = 352) and never drifts.
+    let y0 = ys[0];
+    assert!(y0 <= 338.0, "expected y above keyboard, got {y0}");
+    for &y in &ys[..n] {
+        assert_eq!(y, y0, "horizontal axis lock should prevent vertical drift");
+    }
+    assert_eq!(xs[n - 1], 319.0);
 }

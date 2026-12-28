@@ -37,6 +37,7 @@ mod modem_mdm9615;
 mod modem_phoenix;
 mod modem_uart;
 mod modem_usb;
+mod perf_trace;
 mod radio_query;
 mod iokit;
 mod kernel;
@@ -486,7 +487,30 @@ fn run(
     #[cfg(target_os="macos")]
     { std::rc::Rc::get_mut(&mut m.world).unwrap().user_volume = user_volume; }
     m.world.display.borrow_mut().monitor = screen;
+    #[cfg(target_os = "macos")]
+    let perf_base = paths.storage_dir();
+    #[cfg(not(target_os = "macos"))]
+    let perf_base: Option<PathBuf> = None;
+    let env_perf = !perf_trace::active() && std::env::var_os("ALUMINA_PERF_TRACE").is_some();
+    if env_perf {
+        perf_trace::init_from_env(
+            perf_base.as_deref(),
+            m.pack.device.product_type(),
+            &m.pack.build,
+            m.screen_size(),
+        );
+    }
     let result = m.run(limit, stop, &mut report);
+    if env_perf && let Some(summary) = perf_trace::stop() {
+        eprintln!(
+            "perf-trace saved {} ({} frames, {} hitches>=50ms, {} stalls, {:.1}s)",
+            summary.path.display(),
+            summary.frames,
+            summary.hitches_50ms,
+            summary.stalls,
+            summary.elapsed_secs,
+        );
+    }
     #[cfg(target_os="macos")]
     if let Some(volume) = &m.world.user_volume && (result.is_ok() || stop.load(std::sync::atomic::Ordering::Relaxed)) {
         volume.save(&m.pack).context("save iPhone data volume")?;

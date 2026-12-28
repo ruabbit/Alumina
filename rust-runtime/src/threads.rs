@@ -73,6 +73,64 @@ pub struct Threads {
     pub identity: Option<(u32, u32)>,
     blocked: VecDeque<(Thread, Wait)>,
     pub idle: bool,
+    pub idle_seen_epoch: u64,
+    pub idle_seen_mach_epoch: u64,
+    pub idle_poll_at: Option<Instant>,
+    pub idle_poll_guest_ns: u64,
+}
+const MACH_WAKE_RING: usize = 64;
+struct MachWakeLog {
+    epoch: u64,
+    ring: [u32; MACH_WAKE_RING],
+}
+thread_local! {
+    static WAKE_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static MACH_WAKE: std::cell::RefCell<MachWakeLog> = const {
+        std::cell::RefCell::new(MachWakeLog { epoch: 0, ring: [0; MACH_WAKE_RING] })
+    };
+}
+#[inline]
+pub fn bump_wake_epoch() {
+    WAKE_EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
+}
+#[inline]
+pub fn wake_epoch() -> u64 {
+    WAKE_EPOCH.with(|e| e.get())
+}
+#[inline]
+pub fn record_mach_wake(port: u32) {
+    MACH_WAKE.with(|m| {
+        let mut log = m.borrow_mut();
+        let idx = (log.epoch as usize) & (MACH_WAKE_RING - 1);
+        log.ring[idx] = port;
+        log.epoch = log.epoch.wrapping_add(1);
+    });
+}
+#[inline]
+pub fn mach_wake_epoch() -> u64 {
+    MACH_WAKE.with(|m| m.borrow().epoch)
+}
+/// Returns true if any Mach port woken since `since_epoch` is owned by `owns`,
+/// or if more than `MACH_WAKE_RING` messages occurred since then.
+#[inline]
+pub fn mach_woke_any(since_epoch: u64, owns: &std::collections::BTreeSet<u32>) -> bool {
+    MACH_WAKE.with(|m| {
+        let log = m.borrow();
+        let diff = log.epoch.wrapping_sub(since_epoch);
+        if diff == 0 {
+            return false;
+        }
+        if diff as usize > MACH_WAKE_RING {
+            return true;
+        }
+        for i in 0..diff {
+            let idx = (since_epoch.wrapping_add(i) as usize) & (MACH_WAKE_RING - 1);
+            if owns.contains(&log.ring[idx]) {
+                return true;
+            }
+        }
+        false
+    })
 }
 pub struct WorkQueue {
     pub limits: [u32; 4],
@@ -440,7 +498,9 @@ impl Machine {
         self.threads.yield_now = false;
         self.poll_timers();
         self.dispatch_work()?;
-        self.poll_blocked()?;
+        if !self.threads.blocked.is_empty() {
+            self.poll_blocked()?;
+        }
         if self.process.job.stopped() { return Ok(()); }
         if !self.threads.terminating
             && !self.threads.idle
@@ -484,6 +544,10 @@ impl Machine {
         };
         let Some(next) = active.and_then(|i|self.threads.ready.remove(i)) else {
             self.threads.idle = true;
+            self.threads.idle_seen_epoch = wake_epoch().wrapping_add(crate::input::input_epoch());
+            self.threads.idle_seen_mach_epoch = mach_wake_epoch();
+            self.threads.idle_poll_at = Some(Instant::now());
+            self.threads.idle_poll_guest_ns = self.world.clock.elapsed().as_nanos() as u64;
             return Ok(());
         };
         if self.threads.idle || self.threads.tid != next.tid {
@@ -555,9 +619,14 @@ impl Machine {
                     (14, true)
                 } else {
                     self.threads.touch_delivery.sampled(packet,now);
+                    let kind = u32::from_le_bytes(packet[..4].try_into().unwrap());
+                    let x = f32::from_le_bytes(packet[4..8].try_into().unwrap());
+                    let y = f32::from_le_bytes(packet[8..12].try_into().unwrap());
                     if let Some(t)=crate::display::trace_time() {
-                        let kind=u32::from_le_bytes(packet[..4].try_into().unwrap());
-                        eprintln!("input-read {t:.6} {kind} {:.1} {}",f32::from_le_bytes(packet[4..8].try_into().unwrap()),queue.len());
+                        eprintln!("input-read {t:.6} {kind} {x:.1} {}",queue.len());
+                    }
+                    if crate::perf_trace::active() && (1..=10).contains(&kind) {
+                        crate::perf_trace::record_input("read", "inputd", kind, x, y, queue.len());
                     }
                     queue.pop_front();
                     (size, false)

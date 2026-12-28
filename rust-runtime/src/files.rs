@@ -73,6 +73,7 @@ impl Endpoint {
     pub fn shutdown(&self,how:u32) {
         if how!=1 {self.input.read_closed.set(true);self.input.bytes.borrow_mut().clear();self.input.records.borrow_mut().clear();self.input.rights.borrow_mut().clear();}
         if how!=0 && let Some(dst)=self.output.upgrade(){dst.write_closed.set(true);}
+        crate::threads::bump_wake_epoch();
     }
     pub fn post_record(&self, bytes: &[u8]) -> Result<(), u32> {
         let dst = self.output.upgrade().ok_or(32u32)?;
@@ -88,6 +89,7 @@ impl Endpoint {
         let dst = self.output.upgrade().ok_or(32u32)?;
         if dst.read_closed.get() || dst.write_closed.get(){return Err(32);}
         dst.bytes.borrow_mut().extend(bytes);
+        crate::threads::bump_wake_epoch();
         Ok(())
     }
 }

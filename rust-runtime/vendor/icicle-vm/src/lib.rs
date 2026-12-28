@@ -2,9 +2,10 @@ mod builder;
 mod shared_lifts;
 pub mod boot_profile {
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static ENV_ENABLED: OnceLock<bool> = OnceLock::new();
+    static RUNTIME_ENABLED: AtomicBool = AtomicBool::new(false);
     pub static LIFT_NS: AtomicU64 = AtomicU64::new(0);
     pub static RESTORE_NS: AtomicU64 = AtomicU64::new(0);
     pub static JIT_COMPILE_NS: AtomicU64 = AtomicU64::new(0);
@@ -15,8 +16,18 @@ pub mod boot_profile {
     pub static STALL_NS: AtomicU64 = AtomicU64::new(0);
 
     #[inline]
+    pub fn env_enabled() -> bool {
+        *ENV_ENABLED.get_or_init(|| std::env::var_os("ALUMINA_BOOT_PROFILE").is_some())
+    }
+
+    #[inline]
+    pub fn set_runtime_enabled(enabled: bool) {
+        RUNTIME_ENABLED.store(enabled, Ordering::Relaxed);
+    }
+
+    #[inline]
     pub fn enabled() -> bool {
-        *ENABLED.get_or_init(|| std::env::var_os("ALUMINA_BOOT_PROFILE").is_some())
+        RUNTIME_ENABLED.load(Ordering::Relaxed) || env_enabled()
     }
 
     pub fn snapshot() -> (u64, u64, u64, u64) {

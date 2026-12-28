@@ -72,7 +72,7 @@ pub struct Ports {
     pub devices: crate::io_service::Devices,
     pub(crate) port_objects: BTreeMap<u32, PortObject>,
     catalog: Rc<RefCell<BTreeMap<u32, &'static str>>>,
-    owns: std::collections::BTreeSet<u32>,
+    pub(crate) owns: std::collections::BTreeSet<u32>,
     // The most recent receive port allocated in this task (Ports is per
     // task; the pid is recorded so a reader can prove the port belongs to
     // the caller) and still owned, with the thread that allocated it so a
@@ -205,6 +205,7 @@ impl Ports {
                 receive_rights,
                 port_objects: Default::default(), bytes: words(&words_), regions: vec![], audit: [0; 8],
             });
+            crate::threads::record_mach_wake(port);
         }
     }
     fn relinquish_receive(&mut self, name: u32) {
@@ -412,7 +413,8 @@ impl Ports {
     pub fn signal_semaphore(&mut self, p: u32) {
         if self.kind(p)!=Some("semaphore"){return;}
         if let Some(v) = self.counts.borrow_mut().get_mut(&p) {
-            *v = v.saturating_add(1)
+            *v = v.saturating_add(1);
+            crate::threads::bump_wake_epoch();
         }
     }
     pub fn readable(&self, port: u32) -> Option<u32> {
@@ -966,7 +968,7 @@ impl Machine {
         let now = self.world.clock.elapsed().as_nanos() as u64;
         self.rights.devices.update_audio(now);
         {
-            let display_on = !self.world.display.borrow().monitor.lock().unwrap().asleep;
+            let display_on = !self.world.display.borrow().is_asleep();
             let ports = &mut self.rights;
             ports.devices.refresh(now, display_on, |port| {
                 !ports.destroyed.borrow().contains(&port) && ports.queues.borrow().get(&port).map_or(0,|q|q.len()) < ports.limits.borrow().get(&port).copied().unwrap_or(5) as usize
@@ -985,6 +987,7 @@ impl Machine {
                         regions: vec![],
                         audit: [0; 8],
                     });
+                    crate::threads::record_mach_wake(port);
                 }
             });
         }
@@ -1000,6 +1003,7 @@ impl Machine {
                         timer_expiration:true, _sends:None, receive_rights:Box::default(), port_objects:Default::default(),
                         bytes:words(&[17<<8,48,0,p,0,0,0,0,0,0,0,0]),regions:vec![],audit:[0;8],
                     });
+                    crate::threads::record_mach_wake(p);
                 }
             }
         }
@@ -1455,6 +1459,7 @@ impl Machine {
                         .iter()
                         .any(|queued| crate::input::TouchDelivery::is_device_event(queued, self.process.pid));
                 queue.push_back(env);
+                crate::threads::record_mach_wake(dest);
                 drop(queues);
                 if pointer_event {
                     if self.rights.destroyed.borrow().contains(&dest) {

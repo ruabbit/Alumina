@@ -605,6 +605,7 @@ pub fn set(cpu: &mut Cpu, i: usize, value: u32) {
 }
 #[derive(Default)]
 struct BootProfile {
+    env_enabled: bool,
     enabled: bool,
     step_ns: u64,
     mach_ns: u64,
@@ -626,8 +627,10 @@ struct BootProfile {
 }
 impl BootProfile {
     fn new() -> Self {
-        let enabled = icicle_vm::boot_profile::enabled();
+        let env_enabled = icicle_vm::boot_profile::env_enabled();
+        let enabled = env_enabled || crate::perf_trace::active();
         Self {
+            env_enabled,
             enabled,
             last_phase_wall: Some(Instant::now()),
             last_phase_vm: icicle_vm::boot_profile::snapshot(),
@@ -635,7 +638,7 @@ impl BootProfile {
         }
     }
     fn emit(&mut self, phase: &str, total: u64, calls: u64, procs: usize, lifts: &icicle_vm::SharedLifts) {
-        if !self.enabled { return; }
+        if !self.env_enabled { return; }
         let now = Instant::now();
         let wall_ms = self.last_phase_wall.map_or(0.0, |t| now.duration_since(t).as_secs_f64() * 1000.0);
         let vm_now = icicle_vm::boot_profile::snapshot();
@@ -1171,6 +1174,7 @@ impl Machine {
         let mut ready: std::collections::VecDeque<Box<Self>> = Default::default();
         let mut total = 0;
         let mut quiet_tasks = 0;
+        let mut fast_skipped = 0usize;
         let mut calls = 0;
         let trace = std::env::var_os("ARMV7_TRACE_STATE").is_some();
         let mut next_dump = Instant::now() + std::time::Duration::from_secs(30);
@@ -1180,6 +1184,7 @@ impl Machine {
         let mut last_perf_calls = 0u64;
         let mut last_perf_frames = 0u64;
         let mut bprof = BootProfile::new();
+        let mut tracker = crate::perf_trace::FrameTracker::new();
         // Per-second per-process wall/instruction split for interactive spike attribution.
         let mut win: std::collections::HashMap<u32,(u64,u64,u64,u64,u64)> = Default::default();
         let mut win_names: std::collections::HashMap<u32,String> = Default::default();
@@ -1192,6 +1197,10 @@ impl Machine {
         let mut pc_hist: std::collections::HashMap<u32,u32> = Default::default();
         let pc_target = std::env::var("ALUMINA_PC_HIST").ok();
         let mut win_iters = 0u64; let mut win_empty = 0u64; let mut win_empty_ns = 0u64; let mut loop_marks = [0u64; 4]; let mut loop_t = Instant::now();
+        self.world.records.borrow_mut().insert(
+            self.process.pid,
+            (self.process.clone(), self.program.clone()),
+        );
         while total < limit {
             if trace && Instant::now() >= next_dump {
                 self.report_threads();
@@ -1205,28 +1214,64 @@ impl Machine {
                 bprof.emit("stop", total, calls, ready.len() + 1, &self.world.lifts);
                 bail!("stopped")
             }
-            self.world.records.borrow_mut().insert(
-                self.process.pid,
-                (self.process.clone(), self.program.clone()),
-            );
+            // Fast-skip already-idle daemons while another process is actively running
+            // and no relevant IPC/signal/input/timer window has elapsed.
+            // Bounded by `fast_skipped < ready.len()` so we never busy-spin if the
+            // last active process just went idle on its previous slice.
+            if quiet_tasks == 0
+                && fast_skipped < ready.len()
+                && self.threads.idle
+                && !self.process.suspended()
+                && self.exit_code.is_none()
+                && self.siblings.is_empty()
+                && self.threads.work.as_ref().is_none_or(|w| w.jobs.is_empty())
+            {
+                let cur_epoch = crate::threads::wake_epoch().wrapping_add(crate::input::input_epoch());
+                let guest_now = self.world.clock.elapsed().as_nanos() as u64;
+                if cur_epoch == self.threads.idle_seen_epoch
+                    && !crate::threads::mach_woke_any(self.threads.idle_seen_mach_epoch, &self.rights.owns)
+                    && guest_now.saturating_sub(self.threads.idle_poll_guest_ns) < 500_000
+                    && self.threads.idle_poll_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(2))
+                {
+                    fast_skipped += 1;
+                    if let Some(mut next) = ready.pop_front() {
+                        std::mem::swap(self, &mut next);
+                        ready.push_back(next);
+                    }
+                    continue;
+                }
+            }
             let count = self.vm.cpu.icount;
             let quantum = if self.rights.defer_for_pointer_event() { 4096 } else { 32768 };
             let quota = (limit - total).min(quantum);
+            let perf_active = crate::perf_trace::active();
+            bprof.enabled = bprof.env_enabled || perf_active;
+            if !perf_active {
+                tracker.reset_if_inactive();
+            }
             let t_pre = Instant::now();
             if let Some(pool) = self.world.compiler.get() { pool.collect(&self.world.lifts); }
             self.world.lifts.collect_async_compiled();
             let slice_start = Instant::now();
-            if bprof.enabled { loop_marks[0] += (t_pre - loop_t).as_nanos() as u64; loop_marks[1] += (slice_start - t_pre).as_nanos() as u64; }
+            if bprof.enabled {
+                let top_ns = (t_pre - loop_t).as_nanos() as u64;
+                let collect_ns = (slice_start - t_pre).as_nanos() as u64;
+                if bprof.env_enabled { loop_marks[0] += top_ns; loop_marks[1] += collect_ns; }
+                if perf_active { tracker.record_loop_overhead(top_ns); tracker.record_collect(collect_ns); }
+            }
             let step_before = bprof.step_ns; let sys_before = bprof.mach_ns + bprof.bsd_ns + bprof.exec_fork_ns; let gl_before = bprof.gl_ns;
-            self.slice(count + quota, &mut calls, &mut event, &mut bprof)
+            self.slice(count + quota, &mut calls, &mut event, &mut bprof, &mut tracker)
                 .with_context(|| format!("PID {} {}", self.process.pid, self.program))?;
             let used = self.vm.cpu.icount - count;
+            if used > 0 {
+                fast_skipped = 0;
+            }
             if used == 0 && (self.threads.idle || self.process.suspended()) && self.exit_code.is_none() && self.siblings.is_empty() {
                 quiet_tasks += 1;
             } else {
                 quiet_tasks = 0;
             }
-            if !self.world.clock.interactive.get() && self.world.display.borrow().monitor.lock().unwrap().sequence != 0 {
+            if !self.world.clock.interactive.get() && self.world.display.borrow().sequence() != 0 {
                 self.world.clock.interactive.set(true);
                 if !bprof.first_frame_logged {
                     bprof.first_frame_logged = true;
@@ -1235,11 +1280,33 @@ impl Machine {
             }
             let slice_wall = slice_start.elapsed();
             let t_tail = Instant::now();
+            let mut tail_slept_ns = 0u64;
             let elapsed = self.world.clock.ran(used, slice_wall);
             let stall = std::time::Duration::from_nanos(icicle_vm::boot_profile::STALL_NS.load(Ordering::Relaxed));
             let synced = self.world.clock.sync(Instant::now(), stall, std::time::Duration::from_millis(250));
             let elapsed = if elapsed.is_zero() { synced } else { elapsed };
-            if bprof.enabled {
+            if perf_active {
+                let seq = self.world.display.borrow().sequence();
+                let pc = self.vm.cpu.read_pc() as u32;
+                let lr = reg(&self.vm.cpu, 14);
+                tracker.after_slice(
+                    self.process.pid,
+                    &self.program,
+                    used,
+                    slice_wall.as_nanos() as u64,
+                    bprof.step_ns - step_before,
+                    bprof.mach_ns + bprof.bsd_ns + bprof.exec_fork_ns - sys_before,
+                    bprof.gl_ns - gl_before,
+                    pc,
+                    lr,
+                    seq,
+                    self.world.clock.elapsed(),
+                    total + used,
+                    calls,
+                    &self.world.lifts,
+                );
+            }
+            if bprof.env_enabled {
                 let pid = self.process.pid;
                 if used > 0 && pc_target.as_deref().is_some_and(|t| self.program.ends_with(t)) {
                     // LR approximates the calling function better than PC in leaf loops.
@@ -1399,7 +1466,7 @@ impl Machine {
                     self.world
                         .clock
                         .reconcile_interactive_frame(Instant::now(), stall_before);
-                    let display_on = !self.world.display.borrow().monitor.lock().unwrap().asleep;
+                    let display_on = !self.world.display.borrow().is_asleep();
                     let guest_now = self.world.clock.elapsed().as_nanos() as u64;
                     let until_vblank = self
                         .rights
@@ -1423,8 +1490,11 @@ impl Machine {
                         std::thread::sleep(sleep_dur);
                         let slept = idle.elapsed();
                         if bprof.enabled {
-                            bprof.idle_ns += slept.as_nanos() as u64;
-                            loop_marks[3] += slept.as_nanos() as u64;
+                            let slept_ns = slept.as_nanos() as u64;
+                            tail_slept_ns += slept_ns;
+                            bprof.idle_ns += slept_ns;
+                            if bprof.env_enabled { loop_marks[3] += slept_ns; }
+                            if perf_active { tracker.record_idle(slept_ns); }
                         }
                         // Advance guest time by the idle sleep (clamped to 250 ms) in
                         // boot and segmented interactive modes; legacy wall mode uses sync().
@@ -1445,7 +1515,13 @@ impl Machine {
                     ready.push_back(next)
                 }
             }
-            if bprof.enabled { loop_t = Instant::now(); loop_marks[2] += (loop_t - t_tail).as_nanos() as u64; }
+            if bprof.enabled {
+                loop_t = Instant::now();
+                let tail_ns = (loop_t - t_tail).as_nanos() as u64;
+                let non_sleep_tail = tail_ns.saturating_sub(tail_slept_ns);
+                if bprof.env_enabled { loop_marks[2] += non_sleep_tail; }
+                if perf_active { tracker.record_loop_overhead(non_sleep_tail); }
+            }
         }
         if trace {
             self.report_threads();
@@ -1458,7 +1534,7 @@ impl Machine {
             self.vm.cpu.read_pc()
         )
     }
-    fn slice(&mut self, limit: u64, calls: &mut u64, event: &mut impl FnMut(String), bprof: &mut BootProfile) -> Result<()> {
+    fn slice(&mut self, limit: u64, calls: &mut u64, event: &mut impl FnMut(String), bprof: &mut BootProfile, tracker: &mut crate::perf_trace::FrameTracker) -> Result<()> {
         if self.process.suspended() {
             if self.world.signals.borrow().get(&self.process.pid).is_some_and(|queue| queue.iter().any(|&(_, sig)| sig == 9)) {
                 self.terminate_by_signal(9);
@@ -1466,7 +1542,9 @@ impl Machine {
             return Ok(());
         }
         if self.threads.idle {
+            let t_sw = bprof.enabled.then(Instant::now);
             self.switch_thread()?;
+            if let Some(t) = t_sw { tracker.record_switch(t.elapsed().as_nanos() as u64); }
             if self.threads.idle {
                 return Ok(());
             }
@@ -1479,7 +1557,11 @@ impl Machine {
             let start = self.vm.cpu.icount;
             let t_step = bprof.enabled.then(Instant::now);
             let exit = self.vm.step((limit - start).min(100000));
-            if let Some(t) = t_step { bprof.step_ns += t.elapsed().as_nanos() as u64; }
+            if let Some(t) = t_step {
+                let ns = t.elapsed().as_nanos() as u64;
+                bprof.step_ns += ns;
+                tracker.record_step(ns);
+            }
             self.usage.record(self.threads.tid, self.vm.cpu.icount - start);
             match exit {
                 VmExit::Breakpoint if self.program.ends_with("/DataMigrator") && std::env::var_os("ALUMINA_TRACE_MIGRATION_THROW").is_some() => {
@@ -2769,9 +2851,18 @@ impl Machine {
                     }
                     continue;
                 }
-                VmExit::InstructionLimit => self.switch_thread()?,
+                VmExit::InstructionLimit => {
+                    let t_sw = bprof.enabled.then(Instant::now);
+                    self.switch_thread()?;
+                    if let Some(t) = t_sw { tracker.record_switch(t.elapsed().as_nanos() as u64); }
+                }
                 VmExit::UnhandledException((ExceptionCode::Syscall, 0xfe000001))
-                    if self.exclusive()? => {}
+                    if {
+                        let t_ex = bprof.enabled.then(Instant::now);
+                        let ok = self.exclusive()?;
+                        if let Some(t) = t_ex { tracker.record_exclusive(t.elapsed().as_nanos() as u64); }
+                        ok
+                    } => {}
                 VmExit::UnhandledException((ExceptionCode::Syscall, _)) => {
                     let ip = reg(&self.vm.cpu, 12);
                     if let Some((slot, export)) = self.gli.slot(self.vm.cpu.read_pc() as u32, ip) {
@@ -2780,7 +2871,12 @@ impl Machine {
                         let mut gli = std::mem::take(&mut self.gli);
                         let t_gl = bprof.enabled.then(Instant::now);
                         let result = gli.call(self, slot);
-                        if let Some(t) = t_gl { bprof.gl_ns += t.elapsed().as_nanos() as u64; *bprof.gl_slots.entry(slot as u32).or_default() += t.elapsed().as_nanos() as u64; }
+                        if let Some(t) = t_gl {
+                            let ns = t.elapsed().as_nanos() as u64;
+                            bprof.gl_ns += ns;
+                            if bprof.env_enabled { *bprof.gl_slots.entry(slot as u32).or_default() += ns; }
+                            tracker.record_gl(slot as u32, ns);
+                        }
                         self.gli = gli;
                         if self.stdout.len() > logged {
                             event(String::from_utf8_lossy(&self.stdout[logged..]).into_owned());
@@ -2826,6 +2922,7 @@ impl Machine {
                         } else {
                             bprof.bsd_ns += ns;
                         }
+                        tracker.record_syscall(id, ns);
                     }
                     if self.stdout.len() > prev
                         && std::env::var_os("ARMV7_TRACE_STATE").is_some()
@@ -2845,7 +2942,9 @@ impl Machine {
                     }
                     *calls += 1;
                     if self.threads.yield_now || self.threads.wait.is_some() {
-                        self.switch_thread()?
+                        let t_sw = bprof.enabled.then(Instant::now);
+                        self.switch_thread()?;
+                        if let Some(t) = t_sw { tracker.record_switch(t.elapsed().as_nanos() as u64); }
                     }
                     if self.stdout.len() > prev {
                         event(String::from_utf8_lossy(&self.stdout[prev..]).into_owned())
@@ -2887,7 +2986,12 @@ impl Machine {
                                 | ExceptionCode::InvalidFloatSize,
                             _
                         ))
-                    ) && self.assist_instruction()?
+                    ) && {
+                        let t_as = bprof.enabled.then(Instant::now);
+                        let ok = self.assist_instruction()?;
+                        if let Some(t) = t_as { tracker.record_assist(t.elapsed().as_nanos() as u64); }
+                        ok
+                    }
                     {
                         continue;
                     }
@@ -3027,15 +3131,16 @@ mod tests {
             m.vm.jit_warmup = 0;
             instruction(&mut m, 0x1000, 0xeafffffe)?; // b .
             let pid = m.process.pid;
+            let mut tracker = crate::perf_trace::FrameTracker::new();
             m.post_signal(pid, 0, 17);
-            m.slice(10, &mut 0, &mut |_| {}, &mut BootProfile::default())?;
+            m.slice(10, &mut 0, &mut |_| {}, &mut BootProfile::default(), &mut tracker)?;
             assert_eq!(m.vm.cpu.icount, 0);
             m.post_signal(pid, 0, 19);
-            m.slice(10, &mut 0, &mut |_| {}, &mut BootProfile::default())?;
+            m.slice(10, &mut 0, &mut |_| {}, &mut BootProfile::default(), &mut tracker)?;
             assert_eq!(m.vm.cpu.icount, 10);
             m.post_signal(pid, 0, 17);
             m.post_signal(pid, 0, 9);
-            m.slice(20, &mut 0, &mut |_| {}, &mut BootProfile::default())?;
+            m.slice(20, &mut 0, &mut |_| {}, &mut BootProfile::default(), &mut tracker)?;
             assert_eq!(m.termination_signal, Some(9));
             assert_eq!(m.vm.cpu.icount, 10);
         }

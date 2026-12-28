@@ -575,6 +575,7 @@ pub struct Pack {
     prepared_cache: Option<Value>,
     initial: Arc<[u8]>,
     entries: Arc<HashMap<String, Entry>>,
+    dir_children: Rc<RefCell<Option<HashMap<String, Vec<String>>>>>,
     shards: Arc<[Value]>,
     block: usize,
     files: Rc<RefCell<HashMap<String, Arc<[u8]>>>>,
@@ -999,6 +1000,7 @@ impl Pack {
             initial: initial.into(),
             tree: Rc::new(device_tree),
             entries: Arc::new(entries),
+            dir_children: Default::default(),
             shards: array(&index["shards"])?.clone().into(),
             block,
             files: Rc::new(RefCell::new(files)),
@@ -1518,19 +1520,45 @@ impl Pack {
         (files, dirs)
     }
     pub fn list(&self, dir: &str) -> Vec<(String, Value)> {
-        let prefix = format!("{}/", dir.trim_end_matches('/'));
+        let norm = dir.trim_end_matches('/');
+        let norm_dir = if norm.is_empty() { "/" } else { norm };
+        let prefix = if norm_dir == "/" { "/".to_owned() } else { format!("{norm_dir}/") };
+        let mut index_slot = self.dir_children.borrow_mut();
+        let index = index_slot.get_or_insert_with(|| {
+            let mut map: HashMap<String, Vec<String>> = HashMap::new();
+            for key in self.entries.keys() {
+                if key == "/" {
+                    continue;
+                }
+                let trimmed = key.trim_end_matches('/');
+                if let Some(slash) = trimmed.rfind('/') {
+                    let parent = if slash == 0 { "/" } else { &trimmed[..slash] };
+                    map.entry(parent.to_owned()).or_default().push(key.clone());
+                }
+            }
+            map
+        });
         let table = self.overlay.borrow();
-        let keys: std::collections::BTreeSet<_> = self
-            .entries
-            .keys()
-            .chain(table.keys())
-            .filter(|s| {
-                s.strip_prefix(&prefix)
-                    .is_some_and(|tail| !tail.is_empty() && !tail.contains('/'))
-            })
-            .collect();
+        let mut keys = std::collections::BTreeSet::<String>::new();
+        if let Some(children) = index.get(norm_dir) {
+            for k in children {
+                keys.insert(k.clone());
+            }
+        }
+        for k in table.keys() {
+            if k.strip_prefix(&prefix)
+                .is_some_and(|tail| !tail.is_empty() && !tail.contains('/'))
+            {
+                keys.insert(k.clone());
+            }
+        }
+        drop(table);
+        drop(index_slot);
         keys.into_iter()
-            .filter_map(|k| self.lookup(k).map(|v| (k[prefix.len()..].into(), v)))
+            .filter_map(|k| {
+                let name = k[prefix.len()..].to_owned();
+                self.lookup(&k).map(|v| (name, v))
+            })
             .collect()
     }
     // File descriptors and MAP_SHARED views reference the same vnode, including
@@ -1877,6 +1905,7 @@ impl Pack {
             prepared_cache: None,
             initial: Arc::default(),
             entries: Arc::default(),
+            dir_children: Default::default(),
             shards: Arc::default(),
             block: 4096,
             files: Default::default(),
@@ -1884,6 +1913,43 @@ impl Pack {
             tree: Default::default(),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn indexed_directory_listing_matches_entries_and_overlay() -> Result<()> {
+    let mut pack = Pack::empty();
+    let entries = Arc::make_mut(&mut pack.entries);
+    for (i, (path, kind)) in [
+        ("/var", "d"),
+        ("/var/mobile", "d"),
+        ("/var/mobile/a.txt", "f"),
+        ("/var/mobile/b.txt", "f"),
+        ("/var/mobile/sub", "d"),
+        ("/var/mobile/sub/deep.txt", "f"),
+        ("/etc", "d"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        entries.insert(
+            path.to_owned(),
+            Entry {
+                owner: [0, 0],
+                inode: 10 + i as u64,
+                value: serde_json::json!([path, kind, 0o755, 0, 0]),
+                packed: false,
+            },
+        );
+    }
+    let names = |p: &Pack, d: &str| -> Vec<String> { p.list(d).into_iter().map(|(n, _)| n).collect() };
+    assert_eq!(names(&pack, "/"), vec!["etc", "var"]);
+    assert_eq!(names(&pack, "/var/mobile"), vec!["a.txt", "b.txt", "sub"]);
+    assert_eq!(names(&pack, "/var/mobile/"), vec!["a.txt", "b.txt", "sub"]);
+    pack.create("/var/mobile/c.txt", "f", 0o644).unwrap();
+    pack.unlink("/var/mobile/a.txt", false).unwrap();
+    assert_eq!(names(&pack, "/var/mobile"), vec!["b.txt", "c.txt", "sub"]);
+    Ok(())
 }
 
 #[cfg(all(test, target_os = "macos"))]

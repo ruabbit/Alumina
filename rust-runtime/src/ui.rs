@@ -862,8 +862,12 @@ impl ConsoleLog {
 
     fn show(&mut self, ui: &mut egui::Ui) {
         let log = &self.rows;
-        ScrollArea::vertical().stick_to_bottom(true).show_viewport(ui, |ui, viewport| {
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show_viewport(ui, |ui, viewport| {
             let width = ui.available_width().max(1.);
+            ui.set_width(width);
             let spacing = 3.0;
             let font = egui::TextStyle::Monospace.resolve(ui.style());
             let metrics = (width, ui.ctx().pixels_per_point(), font.clone(), spacing);
@@ -2635,6 +2639,83 @@ impl mq::EventHandler for Desktop {
                         // Single unified telemetry readout on the right (no top-bar duplication)
                         if active || frame.perf.active {
                             u.with_layout(Layout::right_to_left(Align::Center), |u| {
+                                let recording = crate::perf_trace::active();
+                                let rec_label = if let Some(secs) = crate::perf_trace::elapsed_secs() {
+                                    format!("● Rec {:.0}s", secs)
+                                } else {
+                                    "Profile".to_string()
+                                };
+                                let rec_btn = egui::Button::new(
+                                    RichText::new(rec_label)
+                                        .font(FontId::new(11.0, FontFamily::Monospace))
+                                        .color(if recording { theme::DANGER } else { theme::TEXT_SECONDARY }),
+                                )
+                                .fill(if recording { theme::DANGER_BG } else { theme::BG_CONTROL })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if recording { theme::DANGER_STROKE } else { theme::HAIRLINE_SOLID },
+                                ))
+                                .corner_radius(CornerRadius::same(4));
+                                let rec_resp = u.add(rec_btn).on_hover_text(
+                                    if let Some((path, frames, hitches, stalls, _)) = crate::perf_trace::current_stats() {
+                                        format!(
+                                            "Recording perf trace to:\n{}\nFrames: {} · Hitches ≥50ms: {} · Stalls: {}\nClick to stop and save",
+                                            path.display(),
+                                            frames,
+                                            hitches,
+                                            stalls,
+                                        )
+                                    } else {
+                                        "Record per-frame stutter, JIT/GL/syscall & touch trace to JSONL".to_string()
+                                    },
+                                );
+                                if rec_resp.clicked() {
+                                    if recording {
+                                        if let Some(summary) = crate::perf_trace::stop() {
+                                            let file_name = summary
+                                                .path
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("perf.jsonl");
+                                            self.status = format!(
+                                                "Saved {file_name} ({} frames, {} hitches)",
+                                                summary.frames, summary.hitches_50ms
+                                            );
+                                            eprintln!(
+                                                "perf-trace saved {} ({} frames, {} hitches>=50ms, {} stalls, {:.1}s)",
+                                                summary.path.display(),
+                                                summary.frames,
+                                                summary.hitches_50ms,
+                                                summary.stalls,
+                                                summary.elapsed_secs,
+                                            );
+                                        }
+                                    } else {
+                                        #[cfg(target_os = "macos")]
+                                        let (base, dev, build) = (
+                                            self.paths.storage_dir(),
+                                            self.paths.release.device.product_type(),
+                                            self.paths.release.build,
+                                        );
+                                        #[cfg(not(target_os = "macos"))]
+                                        let (base, dev, build) = (None::<std::path::PathBuf>, "guest", "unknown");
+                                        let path = crate::perf_trace::default_profile_path(base.as_deref(), dev, build);
+                                        match crate::perf_trace::start(path, dev, build, screen) {
+                                            Ok(saved) => {
+                                                let file_name = saved
+                                                    .file_name()
+                                                    .and_then(|n| n.to_str())
+                                                    .unwrap_or("perf.jsonl");
+                                                self.status = format!("Profiling → {file_name}");
+                                                eprintln!("perf-trace recording to {}", saved.display());
+                                            }
+                                            Err(err) => {
+                                                self.status = format!("Profile error: {err}");
+                                            }
+                                        }
+                                    }
+                                }
+                                u.add_space(8.0);
                                 let perf_color = if active {
                                     if frame.perf.fps >= 55.0 {
                                         theme::LIVE
@@ -2676,26 +2757,64 @@ impl mq::EventHandler for Desktop {
 
             if self.last_frame != frame.sequence {
                 self.last_frame = frame.sequence;
+                let ui_perf = crate::perf_trace::active();
+                let ui_start = ui_perf.then(Instant::now);
+                let present_to_ui_ms = if ui_perf {
+                    frame
+                        .last_present
+                        .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0)
+                } else {
+                    0.0
+                };
                 if let Some(pixels) = &frame.pixels {
                     let width = screen.width;
                     let stride = screen.stride();
+                    let mut diff_ms = 0.0;
+                    let mut upload_ms = 0.0;
+                    let mut uploaded_rows = 0usize;
                     if let (Some(texture), Some(previous)) = (&mut self.texture, &self.uploaded_pixels) {
-                        if let Some(rows) = changed_rows(previous, pixels, stride) {
+                        let t_diff = ui_perf.then(Instant::now);
+                        let rows = changed_rows(previous, pixels, stride);
+                        if let Some(t) = t_diff {
+                            diff_ms = t.elapsed().as_secs_f64() * 1000.0;
+                        }
+                        if let Some(rows) = rows {
+                            uploaded_rows = rows.len();
+                            let t_up = ui_perf.then(Instant::now);
                             let region = &pixels[rows.start * stride..rows.end * stride];
                             let image = egui::ColorImage::from_rgba_premultiplied([width, rows.len()], region);
                             texture.set_partial([0, rows.start], image, egui::TextureOptions::LINEAR);
+                            if let Some(t) = t_up {
+                                upload_ms = t.elapsed().as_secs_f64() * 1000.0;
+                            }
                             if crate::display::trace_time().is_some() {
                                 eprintln!("window-upload {} {}", frame.sequence, region.len());
                             }
                         }
                     } else {
+                        uploaded_rows = screen.height;
+                        let t_up = ui_perf.then(Instant::now);
                         let image = egui::ColorImage::from_rgba_premultiplied([width, screen.height], pixels);
                         self.texture = Some(ctx.load_texture("Guest display", image, egui::TextureOptions::LINEAR));
+                        if let Some(t) = t_up {
+                            upload_ms = t.elapsed().as_secs_f64() * 1000.0;
+                        }
                         if crate::display::trace_time().is_some() {
                             eprintln!("window-upload {} {}", frame.sequence, pixels.len());
                         }
                     }
                     self.uploaded_pixels = Some(pixels.clone());
+                    if let Some(t0) = ui_start {
+                        crate::perf_trace::record_ui_frame(
+                            frame.sequence,
+                            present_to_ui_ms,
+                            diff_ms,
+                            upload_ms,
+                            uploaded_rows,
+                            screen.height,
+                            t0.elapsed().as_secs_f64() * 1000.0,
+                        );
+                    }
                 }
             }
 
@@ -2918,7 +3037,7 @@ impl mq::EventHandler for Desktop {
                         )
                         .show(ctx, |u| {
                             if animated_width >= 160.0 {
-                                ScrollArea::vertical().show(u, |u| {
+                                ScrollArea::vertical().auto_shrink([false, false]).show(u, |u| {
                                     cache_action = device_panel(
                                         u,
                                         paths,

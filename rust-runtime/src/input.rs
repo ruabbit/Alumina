@@ -1,8 +1,16 @@
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 pub type Input = Arc<Mutex<VecDeque<[u8; 20]>>>;
+static INPUT_EPOCH: AtomicU64 = AtomicU64::new(0);
+#[inline]
+pub fn input_epoch() -> u64 {
+    INPUT_EPOCH.load(Ordering::Acquire)
+}
 pub fn enqueue(input: &Input, kind: u32, x: f32, y: f32) {
     if !(1..=7).contains(&kind) || !x.is_finite() || !y.is_finite() {
         return;
@@ -11,19 +19,33 @@ pub fn enqueue(input: &Input, kind: u32, x: f32, y: f32) {
     packet[..4].copy_from_slice(&kind.to_le_bytes());
     packet[4..8].copy_from_slice(&x.to_le_bytes());
     packet[8..12].copy_from_slice(&y.to_le_bytes());
-    push(input, packet);
+    push_tagged(input, packet, "mouse");
 }
 
 pub fn push(input: &Input, packet: [u8; 20]) {
+    push_tagged(input, packet, "native");
+}
+
+pub fn push_tagged(input: &Input, packet: [u8; 20], source: &str) {
     let kind = packet[0];
-    let mut queue = input.lock().unwrap();
-    // Preserve the first movement, the newest position and every button edge.
-    if matches!(kind, 2 | 9) && queue.len() >= 2 && queue[queue.len() - 2][0] == kind && queue.back().unwrap()[0] == kind {
-        *queue.back_mut().unwrap() = packet;
-    } else {
-        queue.push_back(packet);
+    let qlen = {
+        let mut queue = input.lock().unwrap();
+        // Preserve the first movement, the newest position and every button edge.
+        if matches!(kind, 2 | 9) && queue.len() >= 2 && queue[queue.len() - 2][0] == kind && queue.back().unwrap()[0] == kind {
+            *queue.back_mut().unwrap() = packet;
+        } else {
+            queue.push_back(packet);
+        }
+        let len = queue.len();
+        INPUT_EPOCH.fetch_add(1, Ordering::Release);
+        if let Some(t)=crate::display::trace_time(){eprintln!("input-queued {t:.6} {kind} {len}");}
+        len
+    };
+    if crate::perf_trace::active() && (1..=10).contains(&kind) {
+        let x = f32::from_le_bytes(packet[4..8].try_into().unwrap());
+        let y = f32::from_le_bytes(packet[8..12].try_into().unwrap());
+        crate::perf_trace::record_input("queued", source, u32::from(kind), x, y, qlen);
     }
-    if let Some(t)=crate::display::trace_time(){eprintln!("input-queued {t:.6} {kind} {}",queue.len());}
 }
 
 /// Keep a contact on the panel of the guest that reads it. The hosts queue points

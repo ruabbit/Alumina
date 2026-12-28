@@ -1009,10 +1009,11 @@ impl Machine {
                 if dir.meta[1] != "d" { err!(20); }
                 let dir = dir.meta[0].as_str().unwrap_or(&file.name);
                 let parent = dir.rsplit_once('/').map(|p| p.0).filter(|p| !p.is_empty()).unwrap_or("/");
+                let listed = self.pack.list(dir);
+                let entries_count = listed.len();
                 let entries = [(".".into(), serde_json::json!([dir, "d"])), ("..".into(), serde_json::json!([parent, "d"]))]
-                    .into_iter().chain(self.pack.list(dir));
+                    .into_iter().chain(listed);
                 let start = file.pos.get();
-                let entries_count = self.pack.list(dir).len();
                 if std::env::var_os("ALUMINA_TRACE_DIR").is_some() && self.program.ends_with("launchctl") {
                     eprintln!("getdirentries pid={} dir={dir} start={start} cap={c}", self.process.pid);
                 }

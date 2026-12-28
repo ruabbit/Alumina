@@ -3981,6 +3981,8 @@ impl Machine {
                             if changed {
                                 frame.asleep = on == 0;
                                 frame.sequence = frame.sequence.wrapping_add(1);
+                                display.set_asleep(frame.asleep);
+                                display.set_sequence(frame.sequence);
                                 if on != 0 {
                                     let next = self.world.clock.elapsed().as_nanos() as u64 + REFRESH_NS;
                                     for c in self

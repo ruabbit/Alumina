@@ -45,6 +45,7 @@ static uint32_t scalar(NSString *text, NSUInteger *index) {
 @property NSPoint anchor, finger;
 @property NSPoint wheelOrigin, wheelDelta;
 @property BOOL wheelPending, wheelHasPhase;
+@property int wheelAxis; // 0 = free 2D, 1 = horizontal lock, 2 = vertical lock
 @property CGFloat radius, angle;
 @property NSTimeInterval lastWheel;
 @property(nonatomic,strong) NSEvent *key;
@@ -107,7 +108,7 @@ static uint32_t scalar(NSString *text, NSUInteger *index) {
     if (self.scrolling) contact(3,self.finger,NSZeroPoint);
     if (self.transforming) [self transformPacket:10];
     self.scrolling=NO; self.transforming=NO; self.magnifying=NO; self.rotating=NO;
-    self.wheelPending=NO; self.wheelDelta=NSZeroPoint; self.wheelHasPhase=NO;
+    self.wheelPending=NO; self.wheelDelta=NSZeroPoint; self.wheelHasPhase=NO; self.wheelAxis=0;
 }
 - (void)clearFocus {
     [self finishGesture];
@@ -132,13 +133,25 @@ static uint32_t scalar(NSString *text, NSUInteger *index) {
     if (e.phase != NSEventPhaseNone) self.wheelHasPhase=YES;
     if (dx!=0 || dy!=0) {
         self.lastWheel=NSProcessInfo.processInfo.systemUptime;
+        if (self.scrolling) {
+            if (self.wheelAxis==1) dy=0;
+            else if (self.wheelAxis==2) dx=0;
+        }
         NSPoint next=NSMakePoint(bound(self.finger.x+dx,self.maxX),bound(self.finger.y+dy,self.maxY));
         if (self.scrolling && NSEqualPoints(next,self.finger)) {
+            if (self.wheelAxis==1) {
+                // Horizontal paging swipes stay clamped at the edge rather than
+                // lifting and starting a spurious second touch mid-swipe (which
+                // can land on Spotlight's newly raised keyboard).
+                if (e.phase & (NSEventPhaseCancelled|NSEventPhaseEnded)) [self finishGesture];
+                return;
+            }
             contact(3,self.finger,NSZeroPoint);
-            self.scrolling=NO; self.wheelPending=YES; self.wheelOrigin=NSMakePoint(self.guestSize.width/2,self.guestSize.height/2);
+            self.scrolling=NO; self.wheelPending=YES;
+            self.wheelOrigin=NSMakePoint(self.guestSize.width/2,self.guestSize.height*0.4);
         }
         if (!self.scrolling) {
-            if (!self.wheelPending) { self.wheelOrigin=p; self.wheelPending=YES; }
+            if (!self.wheelPending) { self.wheelOrigin=p; self.wheelPending=YES; self.wheelAxis=0; }
             self.wheelDelta=NSMakePoint(self.wheelDelta.x+dx,self.wheelDelta.y+dy);
             dx=self.wheelDelta.x; dy=self.wheelDelta.y;
             // A wheel gesture has no tap meaning. Start a contact only once
@@ -146,8 +159,18 @@ static uint32_t scalar(NSString *text, NSUInteger *index) {
             const CGFloat startDistance=16;
             CGFloat distance=fmax(fabs(dx),fabs(dy));
             if (distance>=startDistance) {
+                if (fabs(dx)>=fabs(dy)*2.) { self.wheelAxis=1; dy=0; }
+                else if (fabs(dy)>=fabs(dx)*2.) { self.wheelAxis=2; dx=0; }
+                else { self.wheelAxis=0; }
+                distance=fmax(fabs(dx),fabs(dy));
                 CGFloat sx=startDistance*dx/distance, sy=startDistance*dy/distance;
                 NSPoint origin=self.wheelOrigin;
+                if (self.wheelAxis==1 && self.guestSize.height>=480) {
+                    // Keep horizontal trackpad swipes above the portrait keyboard
+                    // band (216 pt) so paging out of Spotlight never hits keys.
+                    CGFloat safeY=self.guestSize.height-230;
+                    if (origin.y>safeY) origin.y=safeY;
+                }
                 origin.x=bound(origin.x+sx,self.maxX)-sx;
                 origin.y=bound(origin.y+sy,self.maxY)-sy;
                 contact(1,origin,NSZeroPoint);
@@ -225,6 +248,63 @@ void armv7_input_view(NSView *host, float x, float y, float w, float h, float gu
 void armv7_guest_point(double x, double y, double left, double top, double w, double h, double guestW, double guestH, double *out) {
     NSPoint p=guestPoint(NSMakePoint(x,y),NSMakeRect(left,top,w,h),NSMakeSize(guestW,guestH));
     out[0]=p.x; out[1]=p.y;
+}
+
+// Pure wheel state transition helper used by unit tests to verify axis locking,
+// keyboard-safe horizontal swipe origin, and edge clamping without AppKit events.
+int armv7_test_horizontal_swipe(double guestW, double guestH, double startX, double startY,
+                                const double *dxs, const double *dys, int count,
+                                uint32_t *outKinds, double *outXs, double *outYs, int cap) {
+    int n = 0;
+    BOOL scrolling = NO, pending = NO;
+    int axis = 0;
+    NSPoint origin = NSZeroPoint, delta = NSZeroPoint, finger = NSZeroPoint;
+    CGFloat maxX = guestW - 1, maxY = guestH - 1;
+    for (int i = 0; i < count; i++) {
+        CGFloat dx = dxs[i], dy = dys[i];
+        if (dx == 0 && dy == 0) continue;
+        if (scrolling) {
+            if (axis == 1) dy = 0;
+            else if (axis == 2) dx = 0;
+        }
+        NSPoint next = NSMakePoint(bound(finger.x + dx, maxX), bound(finger.y + dy, maxY));
+        if (scrolling && NSEqualPoints(next, finger)) {
+            if (axis == 1) continue;
+            if (n < cap) { outKinds[n] = 3; outXs[n] = finger.x; outYs[n] = finger.y; n++; }
+            scrolling = NO; pending = YES;
+            origin = NSMakePoint(guestW / 2, guestH * 0.4);
+        }
+        if (!scrolling) {
+            if (!pending) { origin = NSMakePoint(startX, startY); pending = YES; axis = 0; }
+            delta = NSMakePoint(delta.x + dx, delta.y + dy);
+            dx = delta.x; dy = delta.y;
+            const CGFloat startDistance = 16;
+            CGFloat distance = fmax(fabs(dx), fabs(dy));
+            if (distance >= startDistance) {
+                if (fabs(dx) >= fabs(dy) * 2.) { axis = 1; dy = 0; }
+                else if (fabs(dy) >= fabs(dx) * 2.) { axis = 2; dx = 0; }
+                else { axis = 0; }
+                distance = fmax(fabs(dx), fabs(dy));
+                CGFloat sx = startDistance * dx / distance, sy = startDistance * dy / distance;
+                NSPoint o = origin;
+                if (axis == 1 && guestH >= 480) {
+                    CGFloat safeY = guestH - 230;
+                    if (o.y > safeY) o.y = safeY;
+                }
+                o.x = bound(o.x + sx, maxX) - sx;
+                o.y = bound(o.y + sy, maxY) - sy;
+                if (n < cap) { outKinds[n] = 1; outXs[n] = o.x; outYs[n] = o.y; n++; }
+                next = NSMakePoint(bound(o.x + dx, maxX), bound(o.y + dy, maxY));
+                scrolling = YES; pending = NO; delta = NSZeroPoint;
+            }
+        }
+        if (scrolling) {
+            finger = next;
+            if (n < cap) { outKinds[n] = 2; outXs[n] = next.x; outYs[n] = next.y; n++; }
+        }
+    }
+    if (scrolling && n < cap) { outKinds[n] = 3; outXs[n] = finger.x; outYs[n] = finger.y; n++; }
+    return n;
 }
 
 void armv7_wake_event_loop(void) {

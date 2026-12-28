@@ -307,8 +307,22 @@ impl Surface {
     pub fn modified(&self){let seed=self.seed().wrapping_add(1);self.header.borrow_mut()[self.metadata+8..self.metadata+12].copy_from_slice(&seed.to_le_bytes());}
 }
 #[derive(Default)]
-pub struct Display { pub monitor:Monitor,surfaces:BTreeMap<u32,std::rc::Weak<SurfaceData>>,next_surface:u32 }
+pub struct Display {
+    pub monitor: Monitor,
+    asleep: std::sync::atomic::AtomicBool,
+    sequence: std::sync::atomic::AtomicU64,
+    surfaces: BTreeMap<u32, std::rc::Weak<SurfaceData>>,
+    next_surface: u32,
+}
 impl Display {
+    #[inline]
+    pub fn is_asleep(&self) -> bool { self.asleep.load(std::sync::atomic::Ordering::Relaxed) }
+    #[inline]
+    pub fn set_asleep(&self, asleep: bool) { self.asleep.store(asleep, std::sync::atomic::Ordering::Relaxed); }
+    #[inline]
+    pub fn sequence(&self) -> u64 { self.sequence.load(std::sync::atomic::Ordering::Relaxed) }
+    #[inline]
+    pub fn set_sequence(&self, seq: u64) { self.sequence.store(seq, std::sync::atomic::Ordering::Relaxed); }
     pub fn surface(&self,id:u32)->Option<Surface> {self.surfaces.get(&id)?.upgrade().map(Surface)}
     pub fn allocate(&mut self,w:u32,h:u32,bpp:u32,stride:Option<u32>,bytes:Option<u32>,format:u32)->Option<Surface>{
         self.allocate_elements(w,h,Element { bytes:bpp, width:1, height:1 },stride,bytes,0,format)
@@ -362,6 +376,7 @@ impl Display {
         self.surfaces.insert(s.id,Rc::downgrade(&s.0));
     }
     pub fn swap(&self,packet:&[u8], ios6:bool, screen:ScreenSize)->Option<()>{
+        let swap_t = crate::perf_trace::active().then(std::time::Instant::now);
         let ScreenSize {width,height}=screen;
         let (dest_off, mask_off, bg_off) = if packet.len() >= 216 {
             (136, 184, 192)
@@ -382,6 +397,7 @@ impl Display {
             let data=surface.data.borrow();
             let pixels = copy_opaque_frame(&data[surface.offset as usize..][..screen.frame_bytes()], surface.format == RGBA);
             self.present(pixels, screen);
+            if let Some(t) = swap_t { crate::perf_trace::record_swap_ns(t.elapsed().as_nanos() as u64); }
             return Some(());
         }
         let mut pixels=vec![0;screen.frame_bytes()];for p in pixels.chunks_exact_mut(4){p.copy_from_slice(&[(bg>>16)as u8,(bg>>8)as u8,bg as u8,255]);}
@@ -408,12 +424,14 @@ impl Display {
             }
         }
         self.present(pixels, screen);
+        if let Some(t) = swap_t { crate::perf_trace::record_swap_ns(t.elapsed().as_nanos() as u64); }
         Some(())
     }
     fn present(&self, pixels:Vec<u8>, screen:ScreenSize) {
         {
             let mut frame=self.monitor.lock().unwrap();
             frame.sequence=frame.sequence.wrapping_add(1);
+            self.sequence.store(frame.sequence, std::sync::atomic::Ordering::Relaxed);
             let now = std::time::Instant::now();
             if let Some(prev) = frame.last_present {
                 frame.perf.frame_ms = now.duration_since(prev).as_secs_f32() * 1000.0;

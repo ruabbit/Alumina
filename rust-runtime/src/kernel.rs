@@ -1413,7 +1413,7 @@ impl Machine {
                 match id {
                     269 => {self.files.close(a);}
                     273 if sem.count.get() == 32767 => err!(84),
-                    273 => sem.count.set(sem.count.get() + 1),
+                    273 => { sem.count.set(sem.count.get() + 1); crate::threads::bump_wake_epoch(); }
                     _ if sem.take() => {},
                     272 => err!(35),
                     _ => self.block_io(crate::threads::Wait::NamedSemaphore(sem)),

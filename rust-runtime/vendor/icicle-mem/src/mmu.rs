@@ -1167,6 +1167,8 @@ impl Mmu {
     }
 
     pub fn map_physical(&mut self, addr: u64, index: physical::Index) -> bool {
+        // The caller may keep other mappings of the page.
+        self.physical.get_mut(index).shared = true;
         self.map_memory_len(
             addr,
             self.page_size(),
@@ -1198,8 +1200,8 @@ impl Mmu {
         self.mapping_changed = true;
 
         let page_size = self.physical.page_size();
-        // Whole pages whose mapping disappears here. They are returned to the
-        // pool below, but only if no other mapping still refers to them.
+        // Whole pages that were ever mapped more than once. They are returned to
+        // the pool below, but only if no other mapping still refers to them.
         let mut released = std::collections::HashSet::new();
         let physical = &mut self.physical;
         let tlb = &mut self.tlb;
@@ -1212,10 +1214,17 @@ impl Mmu {
                     tlb.remove_range(start, len);
                     if len == page_size {
                         if start % page_size == 0 {
-                            released.insert(inner.index);
+                            if physical.get(inner.index).shared {
+                                released.insert(inner.index);
+                            } else {
+                                // This was its only mapping.
+                                physical.free(inner.index);
+                            }
                         }
                         return Ok(());
                     }
+                    // The rest of the page keeps its own mapping entry.
+                    physical.get_mut(inner.index).shared = true;
 
                     // Clear permissions for the unmapped region.
                     //
@@ -1478,6 +1487,7 @@ impl Mmu {
         for (_, _, entry) in self.mapping.iter() {
             if let MemoryMapping::Physical(mapping) = entry {
                 self.physical.get_mut(mapping.index).copy_on_write = true;
+                self.physical.get_mut(mapping.index).shared = true;
             }
         }
 

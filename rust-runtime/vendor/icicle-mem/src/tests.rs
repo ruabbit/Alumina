@@ -543,3 +543,49 @@ fn boundary_init() {
     let second = mmu.read::<1>(0x1001, perm::NONE).unwrap()[0];
     assert_eq!(second, 0xaa);
 }
+
+#[test]
+fn only_pages_mapped_once_are_released_without_a_scan() {
+    let mut mmu = Mmu::default();
+    mmu.map_memory_len(0x10000, 0x2000, Mapping { perm: perm::NONE, value: 0 });
+    mmu.write(0x10000, [0x5a; 4], perm::NONE).unwrap();
+    mmu.write(0x11000, [0x5b; 4], perm::NONE).unwrap();
+    let (single, aliased) =
+        (mmu.get_physical_index(0x10000).unwrap(), mmu.get_physical_index(0x11000).unwrap());
+    assert!(!mmu.get_physical(single).shared);
+    assert!(mmu.map_physical(0x30000, aliased));
+    assert!(mmu.get_physical(aliased).shared);
+
+    // Both go away in one call: the single page is free, the aliased one lives on.
+    assert!(mmu.unmap_memory_len(0x10000, 0x2000));
+    assert_eq!(mmu.free_pages(), 1);
+    assert_eq!(mmu.read::<4>(0x30000, perm::NONE).unwrap(), [0x5b; 4]);
+
+    // A recycled page starts out unshared again.
+    assert!(mmu.unmap_memory_len(0x30000, 0x1000));
+    let page = mmu.alloc_physical(1).unwrap()[0];
+    assert!(!mmu.get_physical(page).shared);
+}
+
+#[test]
+fn a_partially_unmapped_page_is_not_released_early() {
+    let mut mmu = Mmu::default();
+    mmu.map_memory_len(0x10000, 0x1000, Mapping { perm: perm::NONE, value: 0 });
+    mmu.write(0x10000, [0x5a; 4], perm::NONE).unwrap();
+    mmu.write(0x10800, [0x5b; 4], perm::NONE).unwrap();
+    assert!(mmu.unmap_memory_len(0x10000, 0x800));
+    assert_eq!(mmu.free_pages(), 0);
+    assert_eq!(mmu.read::<4>(0x10800, perm::NONE).unwrap(), [0x5b; 4]);
+}
+
+#[test]
+fn a_mapping_copy_keeps_its_pages_after_an_unmap() {
+    let mut mmu = Mmu::default();
+    mmu.map_memory_len(0x10000, 0x1000, Mapping { perm: perm::NONE, value: 0 });
+    mmu.write(0x10000, [0x5a; 4], perm::NONE).unwrap();
+    let index = mmu.get_physical_index(0x10000).unwrap();
+    let copy = mmu.snapshot_virtual_mapping();
+    assert!(mmu.get_physical(index).shared);
+    mmu.restore_virtual_mapping(copy);
+    assert_eq!(mmu.read::<4>(0x10000, perm::NONE).unwrap(), [0x5a; 4]);
+}

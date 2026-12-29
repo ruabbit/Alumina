@@ -141,6 +141,7 @@ impl Machine {
                         ..OpenFile::new("socket", 2)
                     };
                     server.pending.borrow_mut().push_back(Rc::new(peer));
+                    crate::threads::bump_wake_epoch();
                 }
                 0
             }

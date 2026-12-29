@@ -76,7 +76,8 @@ pub struct Threads {
     pub idle_seen_epoch: u64,
     pub idle_seen_mach_epoch: u64,
     pub idle_poll_at: Option<Instant>,
-    pub idle_poll_guest_ns: u64,
+    /// Guest time at which an idle process must be polled even if nothing woke it.
+    pub idle_due_guest_ns: u64,
 }
 const MACH_WAKE_RING: usize = 64;
 struct MachWakeLog {
@@ -547,7 +548,7 @@ impl Machine {
             self.threads.idle_seen_epoch = wake_epoch().wrapping_add(crate::input::input_epoch());
             self.threads.idle_seen_mach_epoch = mach_wake_epoch();
             self.threads.idle_poll_at = Some(Instant::now());
-            self.threads.idle_poll_guest_ns = self.world.clock.elapsed().as_nanos() as u64;
+            self.threads.idle_due_guest_ns = self.idle_due_ns();
             return Ok(());
         };
         if self.threads.idle || self.threads.tid != next.tid {
@@ -569,6 +570,45 @@ impl Machine {
             self.bsd_return(value, error)
         }
         Ok(())
+    }
+    /// When an idle process next needs a poll: its nearest guest deadline, or a
+    /// short interval for conditions that nothing announces through a wake epoch.
+    fn idle_due_ns(&self) -> u64 {
+        const UNANNOUNCED: u64 = 500_000;
+        const RECHECK: u64 = 4_000_000;
+        let elapsed = self.world.clock.elapsed().as_nanos() as u64;
+        let now = self.world.clock.now();
+        let mut wait = RECHECK;
+        for (_, blocked) in &self.threads.blocked {
+            let deadline = match blocked {
+                Wait::Condition(_, _, t) | Wait::MachSemaphore(_, t) | Wait::Semaphore(_, t)
+                    | Wait::Mach(_, _, _, _, t) | Wait::Events(_, _, _, t) => *t,
+                Wait::Sleep(t) | Wait::ThreadSwitch(t) | Wait::WorkIdle(t) => Some(*t),
+                Wait::Select { deadline, .. } => *deadline,
+                Wait::Input(..) | Wait::InputWake(_) | Wait::Socket(..) | Wait::Lock(..) | Wait::RecordLock(..) => {
+                    wait = wait.min(UNANNOUNCED);
+                    None
+                }
+                _ => None,
+            };
+            if let Some(t) = deadline {
+                wait = wait.min(t.saturating_duration_since(now).as_nanos() as u64);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if self.files.open.values().any(|file| file.host.borrow().is_some()) {
+            wait = wait.min(UNANNOUNCED);
+        }
+        if self.rights.devices.needs_frequent_poll() {
+            wait = wait.min(UNANNOUNCED);
+        }
+        let display_on = !self.world.display.borrow().is_asleep();
+        let due = [
+            self.rights.next_timer_ns(),
+            self.events.next_timer_ns(),
+            self.rights.devices.next_vblank_ns(elapsed, display_on).map(|left| elapsed + left),
+        ];
+        due.into_iter().flatten().fold(elapsed + wait, u64::min)
     }
     pub fn deadline(&mut self, ptr: u32, micros: bool) -> Result<Option<Instant>> {
         if ptr == 0 {
@@ -720,6 +760,7 @@ impl Machine {
                     self.usage.children.add(resources);
                     self.world.zombies.borrow_mut().remove(&id);
                     self.world.proc_events.borrow_mut().entry(id).or_default().reaped = true;
+                    bump_wake_epoch();
                     self.world.parents.borrow_mut().remove(&id);
                     (id, false)
                 } else if let Some((id, job, signal)) = {
@@ -867,5 +908,37 @@ fn mach_thread_switch_wait_observes_the_guest_deadline() -> Result<()> {
     assert!(m.poll_wait(&wait)?.is_none());
     m.world.clock.advance(Duration::from_millis(1));
     assert_eq!(m.poll_wait(&wait)?, Some((0, false)));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn an_idle_process_is_polled_at_its_nearest_deadline() -> Result<()> {
+    let mut m = Machine::empty(crate::pack::Pack::empty(), &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"), "/probe", false)?;
+    let due = |m: &Machine| m.idle_due_ns() - m.world.clock.elapsed().as_nanos() as u64;
+    // Nothing to wait for: only the periodic recheck remains.
+    assert_eq!(due(&m), 4_000_000);
+
+    // A sleep, then an earlier Mach timer, each pull the poll forward.
+    m.block_io(Wait::Sleep(m.world.clock.now() + Duration::from_millis(3)));
+    m.switch_thread()?;
+    assert!(m.threads.idle);
+    assert_eq!(due(&m), 3_000_000);
+    assert_eq!(m.threads.idle_due_guest_ns, m.idle_due_ns());
+    m.world.clock.advance(Duration::from_millis(1));
+    assert_eq!(due(&m), 2_000_000);
+
+    // A passed deadline is due at once, never in the past by wrapping.
+    m.world.clock.advance(Duration::from_millis(5));
+    assert_eq!(due(&m), 0);
+    m.switch_thread()?;
+    assert!(!m.threads.idle, "the expired sleep must run again");
+
+    // Host sockets and touch input announce nothing, so they keep the short interval.
+    m.block_io(Wait::Socket(0, [0; 6]));
+    let wait = m.threads.wait.take().unwrap();
+    let thread = Thread { tid: 99, port: 0, state: m.vm.cpu.snapshot(), tls: 0, sigmask: 0, identity: None, result: None };
+    m.threads.blocked.push_back((thread, wait));
+    assert_eq!(due(&m), 500_000);
     Ok(())
 }

@@ -1155,6 +1155,10 @@ impl Devices {
             clock.last_sample=Some(sample);
         }
     }
+    /// Audio clocks and camera frames advance with time alone.
+    pub fn needs_frequent_poll(&self) -> bool {
+        self.clients.values().any(|client| client.audio_clock.is_some() || client.cameras.iter().any(|cam| cam.streaming || !cam.returning.is_empty()))
+    }
     pub fn next_vblank_ns(&self, now: u64, display_on: bool) -> Option<u64> {
         if !display_on {
             return None;

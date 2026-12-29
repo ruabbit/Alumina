@@ -410,6 +410,10 @@ impl Ports {
         }
         false
     }
+    /// Guest time of the nearest armed Mach timer of this process.
+    pub fn next_timer_ns(&self) -> Option<u64> {
+        self.timers.values().filter(|(_, armed)| *armed).map(|(at, _)| *at).min()
+    }
     pub fn signal_semaphore(&mut self, p: u32) {
         if self.kind(p)!=Some("semaphore"){return;}
         if let Some(v) = self.counts.borrow_mut().get_mut(&p) {

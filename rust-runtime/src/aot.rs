@@ -78,6 +78,51 @@ const CORE_SHARED_LIBS: &[&str] = &[
     "libATCommandStudioDynamic.dylib",
 ];
 
+/// Libraries whose code runs the first time a user opens Safari, Spotlight or the
+/// keyboard, or lets go of the unlock slider half way. Without them the first use
+/// translates tens of thousands of blocks while the animation waits, so they are
+/// admitted before the built-in apps. Names differ slightly between iOS 5 and 6.
+const FIRST_USE_SHARED_LIBS: &[&str] = &[
+    // Slider, Spotlight, keyboard and text
+    "TelephonyUI",
+    "Search",
+    "SearchFoundation",
+    "CoreText",
+    "libicucore.A.dylib",
+    "TextInput_zh",
+    "libmecabra.dylib",
+    "AppSupport",
+    "BulletinBoard",
+    "Preferences",
+    "ManagedConfiguration",
+    // Safari
+    "WebKit",
+    "JavaScriptCore",
+    "WebUI",
+    "WebBookmarks",
+    "CFNetwork",
+    "libxml2.2.dylib",
+    "ImageIO",
+    "MobileCoreServices",
+    "Security",
+    // Shared services that wake up together with the home screen
+    "CoreData",
+    "IOKit",
+    "CoreAudio",
+    "AudioToolbox",
+    "CoreMedia",
+    "PersistentConnection",
+    "ApplePushService",
+    "libMobileGestalt.dylib",
+    "libstdc++.6.dylib",
+    "libc++.1.dylib",
+    "libc++abi.dylib",
+    // Large, with little of it executed: last, so they cannot push out the rest.
+    "TextInput",
+    "WebCore",
+];
+const FIRST_USE_PRIORITY: u32 = 60;
+
 const CHUNK_SEEDS: usize = 256;
 /// Upper bound on estimated compiled groups for offline precompilation.
 /// The native image format addresses text with u32 offsets, so the whole
@@ -208,7 +253,8 @@ struct StandaloneTarget {
     visited: VisitedBitmap,
     compiled_groups: AtomicUsize,
     /// Admission tier for the compile budget: core executables 0, core
-    /// shared libraries 10+rank, built-in apps 100, other libraries 200.
+    /// shared libraries 10+rank, first-use libraries 60+rank and Safari 60,
+    /// built-in apps 100, other libraries 200.
     priority: u32,
 }
 
@@ -633,7 +679,7 @@ fn parse_shared_cache(
         images.push((image_va, base_name, header_off, deps));
     }
     let mut allowed: HashSet<String> =
-        CORE_SHARED_LIBS.iter().map(|name| (*name).to_owned()).collect();
+        CORE_SHARED_LIBS.iter().chain(FIRST_USE_SHARED_LIBS).map(|name| (*name).to_owned()).collect();
     allowed.extend(seed_libs.iter().cloned());
     loop {
         let mut grown = false;
@@ -675,6 +721,10 @@ fn parse_shared_cache(
                 priority: core_rank
                     .get(base_name.as_str())
                     .map(|rank| 10 + *rank as u32)
+                    .or_else(|| {
+                        let rank = FIRST_USE_SHARED_LIBS.iter().position(|name| *name == base_name)?;
+                        Some(FIRST_USE_PRIORITY + rank as u32)
+                    })
                     .unwrap_or(200),
             });
         }
@@ -785,6 +835,55 @@ fn ensure_shared_pages(
         macho::copy_in(&mut vm.cpu, page as u32, bytes, perm::NONE)?;
     }
     Ok(true)
+}
+
+/// Compile what earlier runs executed and the static scan did not reach.
+fn compile_learned(
+    archive: &icicle_vm::LiftArchive,
+    scanned: &[CompiledCacheEntry],
+    template: &VmTemplate,
+    config: &icicle_vm::cpu::Config,
+    workers: usize,
+    cancel: &AtomicBool,
+    progress: &Progress,
+) -> Result<Vec<CompiledCacheEntry>> {
+    let mut known: HashMap<(u64, u64), Vec<&[u8]>> = HashMap::with_capacity(scanned.len());
+    for entry in scanned {
+        known.entry((entry.addr, entry.ctx)).or_default().push(&entry.source);
+    }
+    let next = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| -> Result<Vec<CompiledCacheEntry>> {
+                    let mut vm = template.instantiate(config)?;
+                    crate::neon::install(&mut vm);
+                    crate::armv7s::install(&mut vm);
+                    let mut out = Vec::new();
+                    loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            bail!("cancelled");
+                        }
+                        let page = next.fetch_add(1, Ordering::Relaxed);
+                        if page >= archive.page_count() {
+                            return Ok(out);
+                        }
+                        let entries = archive.compile_page(page, &mut vm, |addr, ctx, source| {
+                            known.get(&(addr, ctx)).is_some_and(|all| all.contains(&source))
+                        });
+                        progress.groups.fetch_add(entries.len(), Ordering::Relaxed);
+                        progress.native.fetch_add(entries.iter().filter(|e| e.has_native()).count(), Ordering::Relaxed);
+                        out.extend(entries);
+                    }
+                })
+            })
+            .collect();
+        let mut all = Vec::new();
+        for handle in handles {
+            all.extend(handle.join().map_err(|_| anyhow::anyhow!("AOT worker stopped unexpectedly"))??);
+        }
+        Ok(all)
+    })
 }
 
 fn compile_targets(
@@ -1063,6 +1162,15 @@ fn compile_targets(
     if cancel.load(Ordering::Relaxed) {
         bail!("cancelled");
     }
+    let vm = template.instantiate(&config)?;
+    if let Some(archive) = startup::learned_archive(&vm.cpu, spec, cache_dir, fingerprint) {
+        progress.set_stage("Compiling code used in earlier runs…");
+        let learned = compile_learned(&archive, &all_entries, &template, &config, worker_count, cancel, progress)?;
+        if trace_aot {
+            eprintln!("aot learned={} of {} saved groups", learned.len(), archive.count());
+        }
+        all_entries.extend(learned);
+    }
     let compile_secs = t_compile.elapsed().as_secs_f64();
     let compiled_groups = all_entries.len();
     let compiled_native = all_entries.iter().filter(|e| e.has_native()).count();
@@ -1087,7 +1195,6 @@ fn compile_targets(
 
     let t_write = Instant::now();
     progress.set_stage("Writing compiled cache…");
-    let vm = template.instantiate(&config)?;
     let (saved_groups, saved_native) = startup::write_precompiled_cache(
         &vm.cpu,
         spec,
@@ -1170,7 +1277,10 @@ pub fn precompile_pack(
         if let Ok(slice) = macho::arm_slice(&bytes) {
             seed_libs.extend(macho_deps(slice, 0));
         }
-        if let Some(target) = parse_standalone(stem.to_owned(), bytes) {
+        if let Some(mut target) = parse_standalone(stem.to_owned(), bytes) {
+            if stem == "MobileSafari" {
+                target.priority = FIRST_USE_PRIORITY;
+            }
             standalone.push(target);
         }
     }
@@ -1325,6 +1435,18 @@ mod tests {
         assert!(summary.saved_groups >= 3, "expected >=3 groups, got {}", summary.saved_groups);
         assert_eq!(summary.saved_native, summary.saved_groups);
 
+        // Rebuild with a scan that reaches only func_b. The groups saved before must
+        // survive with native code, as code learned from earlier runs does.
+        let mut narrow = parse_standalone("tiny".to_owned(), macho_bytes.clone()).unwrap();
+        narrow.seeds = vec![(0x1218, 0)];
+        let rebuilt = compile_targets(vec![narrow], None, &spec, &dir, "aot-test-fp", &cancel, &progress)?;
+        assert_eq!(rebuilt.saved_groups, summary.saved_groups);
+        assert_eq!(rebuilt.saved_native, rebuilt.saved_groups);
+        // Another firmware's lifts are never taken over.
+        let cpu = Machine::empty(Pack::empty(), &spec, "/sbin/launchd", true)?.vm;
+        assert!(startup::learned_archive(&cpu.cpu, &spec, &dir, "aot-test-fp").is_some());
+        assert!(startup::learned_archive(&cpu.cpu, &spec, &dir, "other-fp").is_none());
+
         let status = startup::inspect_disk_cache(&dir, "aot-test-fp");
         assert!(status.valid && status.precompiled);
         assert_eq!(status.groups, summary.saved_groups);
@@ -1352,6 +1474,17 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn first_use_libraries_rank_between_the_core_and_the_built_in_apps() {
+        let core_last = 10 + CORE_SHARED_LIBS.len() as u32;
+        let first_use_last = FIRST_USE_PRIORITY + FIRST_USE_SHARED_LIBS.len() as u32;
+        assert!(core_last <= FIRST_USE_PRIORITY && first_use_last <= 100);
+        for name in ["WebCore", "JavaScriptCore", "libicucore.A.dylib", "TextInput", "TelephonyUI"] {
+            assert!(FIRST_USE_SHARED_LIBS.contains(&name), "{name}");
+        }
+        assert!(FIRST_USE_SHARED_LIBS.iter().all(|name| !CORE_SHARED_LIBS.contains(name)));
     }
 
     #[test]

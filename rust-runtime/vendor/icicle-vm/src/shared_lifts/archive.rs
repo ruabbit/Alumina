@@ -463,6 +463,44 @@ impl LiftArchive {
         }
         Some(items)
     }
+    pub fn page_count(&self) -> usize {
+        self.pages
+    }
+    /// Native code for the recorded groups of one page, except those `known` already covers.
+    /// The records hold blocks that a real run executed, many of which no static scan can find.
+    pub fn compile_page(
+        &self,
+        index: usize,
+        vm: &mut Vm,
+        known: impl Fn(u64, u64, &[u8]) -> bool,
+    ) -> Vec<CompiledCacheEntry> {
+        let mut out = Vec::new();
+        for ((addr, ctx, _), bytes) in self.page(index).unwrap_or_default() {
+            let Some(record_bytes) = bytes.get(4..) else { continue };
+            let Ok(record) = bincode::DefaultOptions::new()
+                .with_limit(16 << 20)
+                .deserialize::<Record>(record_bytes)
+            else {
+                continue;
+            };
+            if !(1..=512).contains(&record.source.len()) || known(addr, ctx, &record.source) {
+                continue;
+            }
+            let Some(blocks) =
+                record.blocks.into_iter().map(DiskBlock::decode).collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            out.push(CompiledCacheEntry {
+                addr,
+                ctx,
+                source: record.source,
+                record_bytes: record_bytes.to_vec(),
+                native: vm.jit.prepare_code(&blocks).ok(),
+            });
+        }
+        out
+    }
     fn index(&self, page: u64) -> Option<usize> {
         let raw_bytes = self.bytes.as_slice();
         let mut lo = 0;

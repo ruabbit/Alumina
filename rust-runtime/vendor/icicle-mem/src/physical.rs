@@ -208,6 +208,10 @@ pub struct Page {
 
     /// Keeps track of whether code within this page has been lifted.
     pub executed: bool,
+
+    /// Set once more than one mapping may refer to this page. Never cleared while the page is in
+    /// use, so an unset flag proves that removing its one mapping releases it.
+    pub shared: bool,
 }
 
 impl Clone for Page {
@@ -218,6 +222,7 @@ impl Clone for Page {
             copy_on_write: self.copy_on_write,
             modified: self.modified,
             executed: self.executed,
+            shared: self.shared,
         }
     }
 }
@@ -229,6 +234,7 @@ impl Page {
             modified: false,
             copy_on_write: false,
             executed: false,
+            shared: false,
         }
     }
 
@@ -248,6 +254,7 @@ impl Page {
         self.modified = false;
         self.copy_on_write = false;
         self.executed = false;
+        self.shared = false;
     }
 
     #[inline(always)]

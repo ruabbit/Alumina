@@ -520,6 +520,7 @@ impl Machine {
             .borrow_mut()
             .insert(pid, self.process.pid);
         self.world.proc_events.borrow_mut().entry(self.process.pid).or_default().forks += 1;
+        crate::threads::bump_wake_epoch();
         self.world.records.borrow_mut().insert(pid, (child.process.clone(), child.program.clone()));
         self.siblings.push(Box::new(child));
         Ok(pid)
@@ -583,6 +584,7 @@ impl Machine {
         self.process.entitlement_blob = next.process.entitlement_blob.clone();
         self.process.image_version = image_version;
         self.world.proc_events.borrow_mut().entry(self.process.pid).or_default().execs += 1;
+        crate::threads::bump_wake_epoch();
         self.world.records.borrow_mut().insert(self.process.pid, (self.process.clone(), self.program.clone()));
         self.tls = 0;
         self.thread_registration = None;

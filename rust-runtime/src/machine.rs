@@ -1218,8 +1218,7 @@ impl Machine {
             // and no relevant IPC/signal/input/timer window has elapsed.
             // Bounded by `fast_skipped < ready.len()` so we never busy-spin if the
             // last active process just went idle on its previous slice.
-            if quiet_tasks == 0
-                && fast_skipped < ready.len()
+            if fast_skipped < ready.len()
                 && self.threads.idle
                 && !self.process.suspended()
                 && self.exit_code.is_none()
@@ -1230,10 +1229,12 @@ impl Machine {
                 let guest_now = self.world.clock.elapsed().as_nanos() as u64;
                 if cur_epoch == self.threads.idle_seen_epoch
                     && !crate::threads::mach_woke_any(self.threads.idle_seen_mach_epoch, &self.rights.owns)
-                    && guest_now.saturating_sub(self.threads.idle_poll_guest_ns) < 500_000
-                    && self.threads.idle_poll_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(2))
+                    && guest_now < self.threads.idle_due_guest_ns
+                    && self.threads.idle_poll_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(8))
                 {
                     fast_skipped += 1;
+                    // Nothing woke it, so it counts towards a fully idle round.
+                    quiet_tasks += 1;
                     if let Some(mut next) = ready.pop_front() {
                         std::mem::swap(self, &mut next);
                         ready.push_back(next);
@@ -1430,8 +1431,14 @@ impl Machine {
                 ));
                 ready.push_back(child)
             }
-            if !self.world.task_queries.borrow().is_empty() { self.answer_task_queries(&ready); }
-            if !self.world.remaps.borrow().is_empty() { self.answer_remaps(&mut ready); }
+            if !self.world.task_queries.borrow().is_empty() {
+                self.answer_task_queries(&ready);
+                crate::threads::bump_wake_epoch();
+            }
+            if !self.world.remaps.borrow().is_empty() {
+                self.answer_remaps(&mut ready);
+                crate::threads::bump_wake_epoch();
+            }
             if let Some(code) = self.exit_code {
                 if self.process.pid == root {
                     event(format!(
@@ -1440,6 +1447,7 @@ impl Machine {
                     return Ok(());
                 }
                 self.world.proc_events.borrow_mut().entry(self.process.pid).or_default().exited = true;
+                crate::threads::bump_wake_epoch();
                 self.rights.release_receive_rights(self.process.pid);
                 for file in self.files.open.values() {crate::record_locks::RecordLock::release(file,self.process.pid);}
                 let status = self.termination_signal.unwrap_or(code << 8);
@@ -1460,6 +1468,7 @@ impl Machine {
                 // its previous turn. Poll a full round before sleeping.
                 if quiet_tasks > ready.len() {
                     quiet_tasks = 0;
+                    fast_skipped = 0;
                     let stall_before = std::time::Duration::from_nanos(
                         icicle_vm::boot_profile::STALL_NS.load(Ordering::Relaxed),
                     );

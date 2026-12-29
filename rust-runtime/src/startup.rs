@@ -486,6 +486,23 @@ pub fn install_disk_cache(
 
 const PRECOMPILED_SAVE_MIN_NATIVE: usize = 512;
 
+/// The saved lifts of earlier runs of this firmware. They stay valid when an
+/// update changes the compiler, which only discards the native code.
+pub fn learned_archive(
+    cpu: &icicle_vm::cpu::Cpu,
+    spec: &std::path::Path,
+    cache_dir: &std::path::Path,
+    fingerprint: &str,
+) -> Option<icicle_vm::LiftArchive> {
+    let (_, expected) = disk_cache_meta(cpu, spec, fingerprint, true, None).ok()?;
+    let raw = std::fs::read_to_string(cache_dir.join("meta.json")).ok()?;
+    let saved = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    if !meta_ir_compatible(&saved, &expected) || saved.get("firmware") != expected.get("firmware") {
+        return None;
+    }
+    icicle_vm::LiftArchive::from_owned(std::fs::read(cache_dir.join("lifts.ir")).ok()?)
+}
+
 pub fn write_precompiled_cache(
     cpu: &icicle_vm::cpu::Cpu,
     spec: &std::path::Path,

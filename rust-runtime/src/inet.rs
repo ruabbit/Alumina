@@ -27,7 +27,7 @@ impl Machine {
         let port=u16::from_be_bytes([addr[2],addr[3]]);let Some(server)=self.world.inet.borrow().get(&(family,1,port)).and_then(std::rc::Weak::upgrade)else{return Ok(61);};
         let Some(cap)=server.backlog.get()else{return Ok(61);};if server.pending.borrow().len()>=cap{return Ok(35);}
         if s.inet.local.borrow().is_empty(){let mut src=wildcard(family);if family==2{src[4..8].copy_from_slice(&[127,0,0,1]);}else{src[23]=1;}if let Err(e)=bind(self,s,src){return Ok(e);}}
-        let(a,b)=Endpoint::pair(true);let _=s.endpoint.set(a);*s.inet.peer.borrow_mut()=addr.clone();let peer=OpenFile{socket_family:family,socket_type:1,inet:Inet{local:addr.into(),peer:s.inet.local.clone()},endpoint:OnceCell::from(b),options:server.options.clone(),..OpenFile::new("socket",2)};server.pending.borrow_mut().push_back(Rc::new(peer));Ok(0)
+        let(a,b)=Endpoint::pair(true);let _=s.endpoint.set(a);*s.inet.peer.borrow_mut()=addr.clone();let peer=OpenFile{socket_family:family,socket_type:1,inet:Inet{local:addr.into(),peer:s.inet.local.clone()},endpoint:OnceCell::from(b),options:server.options.clone(),..OpenFile::new("socket",2)};server.pending.borrow_mut().push_back(Rc::new(peer));crate::threads::bump_wake_epoch();Ok(0)
     }
     pub fn put_sockaddr(&mut self,p:u32,len:u32,addr:&[u8])->Result<()> {let cap=self.u32(len)?as usize;self.put(p,&addr[..cap.min(addr.len())])?;self.put(len,&(addr.len()as u32).to_le_bytes())}
 }

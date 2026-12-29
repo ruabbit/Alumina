@@ -3262,6 +3262,8 @@ pub fn open(paths: Paths, jit: bool, limit: u64, smoke: bool) {
             window_width: if cfg!(target_os = "macos") { 1160 } else { 780 },
             window_height: if cfg!(target_os = "macos") { 820 } else { 570 },
             high_dpi: true,
+            // miniquad's default is its own logo, which replaces the bundle icon in the Dock.
+            icon: None,
             platform: mq::conf::Platform {
                 blocking_event_loop: cfg!(target_os = "macos"),
                 ..Default::default()

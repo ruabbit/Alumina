@@ -72,6 +72,12 @@ pub struct Events {
     triggered: std::collections::BTreeSet<EventKey>,
     pub queue: BTreeMap<EventKey, Event>,
 }
+impl Events {
+    /// Guest time of the nearest `EVFILT_TIMER` of this process.
+    pub fn next_timer_ns(&self) -> Option<u64> {
+        self.timers.values().map(|&(at, _)| at).min()
+    }
+}
 impl Machine {
     pub(crate) fn close_descriptor(&mut self, fd: u32) -> bool {
         let Some(file) = self.files.open.get(&fd) else { return false; };

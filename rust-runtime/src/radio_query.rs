@@ -75,6 +75,7 @@ impl Query {
                     ..OpenFile::new("socket", 2)
                 };
                 server.pending.borrow_mut().push_back(Rc::new(peer));
+                crate::threads::bump_wake_epoch();
                 let xml = format!(
                     "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Label</key><string>radio-check</string><key>Request</key><string>GetValue</string><key>Key</key><string>{key}</string></dict></plist>"
                 );

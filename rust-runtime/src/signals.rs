@@ -56,7 +56,11 @@ pub struct ResumeCursor {
 }
 
 impl ResumeCursor {
-    fn capture(vm: &icicle_vm::Vm) -> Option<Self> {
+    fn capture(vm: &mut icicle_vm::Vm) -> Option<Self> {
+        let block_id = vm.cpu.block_id;
+        if block_id != u64::MAX {
+            vm.ensure_block_pcode(block_id as usize);
+        }
         let cpu = &vm.cpu;
         let inst = vm
             .code
@@ -245,7 +249,7 @@ impl Machine {
             return Ok(true);
         }
         let key = (self.threads.tid, uc);
-        if let Some(cursor) = ResumeCursor::capture(&self.vm) {
+        if let Some(cursor) = ResumeCursor::capture(&mut self.vm) {
             self.threads.signal_cursors.insert(key, cursor);
         } else {
             self.threads.signal_cursors.remove(&key);

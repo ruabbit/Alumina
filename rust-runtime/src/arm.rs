@@ -8,6 +8,76 @@ impl Machine {
         let bytes = self.read(pc, 4)?;
         let raw = u32::from_le_bytes(bytes.try_into().unwrap());
         let word = if thumb { raw.rotate_left(16) } else { raw };
+        // Integer NEON VMAX / VMIN (A1 / T1): 8-, 16-, and 32-bit signed/unsigned lanes.
+        let is_vmax_vmin_t1 = thumb && (word & 0xef80_0f00) == 0xef00_0600;
+        let is_vmax_vmin_a1 = !thumb && (word & 0xfe80_0f00) == 0xf200_0600;
+        if is_vmax_vmin_t1 || is_vmax_vmin_a1 {
+            let size = (word >> 20) & 3;
+            let q = (word & (1 << 6)) != 0;
+            let vd = ((word >> 12) & 15) | ((word >> 18) & 16);
+            let vn = ((word >> 16) & 15) | ((word >> 3) & 16);
+            let vm = (word & 15) | ((word >> 1) & 16);
+            if size < 3 && (!q || ((vd | vn | vm) & 1) == 0) {
+                let unsigned = if thumb { (word & (1 << 28)) != 0 } else { (word & (1 << 24)) != 0 };
+                let is_min = (word & (1 << 4)) != 0;
+                let regs = if q { 2 } else { 1 };
+                let combine = |a: u64, b: u64| -> u64 {
+                    match size {
+                        0 => {
+                            let (ab, bb) = (a.to_le_bytes(), b.to_le_bytes());
+                            let out = std::array::from_fn(|i| match (unsigned, is_min) {
+                                (true, true) => ab[i].min(bb[i]),
+                                (true, false) => ab[i].max(bb[i]),
+                                (false, true) => (ab[i] as i8).min(bb[i] as i8) as u8,
+                                (false, false) => (ab[i] as i8).max(bb[i] as i8) as u8,
+                            });
+                            u64::from_le_bytes(out)
+                        }
+                        1 => {
+                            let mut out = 0u64;
+                            for i in 0..4 {
+                                let shift = i * 16;
+                                let (la, lb) = ((a >> shift) as u16, (b >> shift) as u16);
+                                let v = match (unsigned, is_min) {
+                                    (true, true) => la.min(lb),
+                                    (true, false) => la.max(lb),
+                                    (false, true) => (la as i16).min(lb as i16) as u16,
+                                    (false, false) => (la as i16).max(lb as i16) as u16,
+                                };
+                                out |= u64::from(v) << shift;
+                            }
+                            out
+                        }
+                        _ => {
+                            let mut out = 0u64;
+                            for i in 0..2 {
+                                let shift = i * 32;
+                                let (la, lb) = ((a >> shift) as u32, (b >> shift) as u32);
+                                let v = match (unsigned, is_min) {
+                                    (true, true) => la.min(lb),
+                                    (true, false) => la.max(lb),
+                                    (false, true) => (la as i32).min(lb as i32) as u32,
+                                    (false, false) => (la as i32).max(lb as i32) as u32,
+                                };
+                                out |= u64::from(v) << shift;
+                            }
+                            out
+                        }
+                    }
+                };
+                for idx in 0..regs {
+                    let rn = self.vm.cpu.arch.sleigh.get_varnode(&format!("d{}", vn + idx)).unwrap();
+                    let rm = self.vm.cpu.arch.sleigh.get_varnode(&format!("d{}", vm + idx)).unwrap();
+                    let rd = self.vm.cpu.arch.sleigh.get_varnode(&format!("d{}", vd + idx)).unwrap();
+                    let va: u64 = self.vm.cpu.read_var(rn);
+                    let vb: u64 = self.vm.cpu.read_var(rm);
+                    self.vm.cpu.write_var(rd, combine(va, vb));
+                }
+                self.vm.cpu.exception = Default::default();
+                self.vm.cpu.write_pc(u64::from(pc.wrapping_add(4)));
+                return Ok(true);
+            }
+        }
         // Aligned A32 VLD4.32 to all lanes uses the special size=11 encoding.
         if !thumb && word & 0xffb0_0fd0 == 0xf4a0_0fd0 {
             let rn = ((word >> 16) & 15) as usize;
@@ -328,5 +398,64 @@ impl Machine {
         self.vm.cpu.exception = Default::default();
         self.vm.cpu.write_pc(next);
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::machine::Machine;
+    use crate::pack::Pack;
+    use anyhow::Result;
+    use icicle_vm::cpu::ValueSource;
+    use std::path::Path;
+
+    #[test]
+    fn neon_vmax_vmin_assist_handles_thumb_and_arm() -> Result<()> {
+        let mut m = Machine::empty(
+            Pack::empty(),
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"),
+            "/probe",
+            true,
+        )?;
+        m.vm.cpu.mem.map_memory_len(0x50000, 4096, icicle_vm::cpu::mem::Mapping { perm: 7, value: 0 });
+        // Thumb-2: vmax.s32 q10, q9, q8 (bytes [0x62, 0xef, 0xe0, 0x46])
+        m.put(0x50000, &[0x62, 0xef, 0xe0, 0x46])?;
+        m.vm.cpu.set_isa_mode(1);
+        m.vm.cpu.write_pc(0x50000);
+        let d16 = m.vm.cpu.arch.sleigh.get_varnode("d16").unwrap();
+        let d17 = m.vm.cpu.arch.sleigh.get_varnode("d17").unwrap();
+        let d18 = m.vm.cpu.arch.sleigh.get_varnode("d18").unwrap();
+        let d19 = m.vm.cpu.arch.sleigh.get_varnode("d19").unwrap();
+        let d20 = m.vm.cpu.arch.sleigh.get_varnode("d20").unwrap();
+        let d21 = m.vm.cpu.arch.sleigh.get_varnode("d21").unwrap();
+        // q8 = [-5, 100 | 0, -100], q9 = [10, -20 | -1, 50]
+        m.vm.cpu.write_var(d16, ((-5i32 as u32) as u64) | ((100u64) << 32));
+        m.vm.cpu.write_var(d17, ((-100i32 as u32) as u64) << 32);
+        m.vm.cpu.write_var(d18, 10u64 | (((-20i32 as u32) as u64) << 32));
+        m.vm.cpu.write_var(d19, ((-1i32 as u32) as u64) | ((50u64) << 32));
+        assert!(m.assist_instruction()?);
+        assert_eq!(m.vm.cpu.read_pc(), 0x50004);
+        assert_eq!(m.vm.cpu.read_var::<u64>(d20), 10u64 | ((100u64) << 32));
+        assert_eq!(m.vm.cpu.read_var::<u64>(d21), (50u64) << 32);
+
+        // ARM: vmin.u8 q1, q2, q3 (0xf3042656)
+        m.put(0x50004, &0xf304_2656u32.to_le_bytes())?;
+        m.vm.cpu.set_isa_mode(0);
+        m.vm.cpu.write_pc(0x50004);
+        let d2 = m.vm.cpu.arch.sleigh.get_varnode("d2").unwrap();
+        let d3 = m.vm.cpu.arch.sleigh.get_varnode("d3").unwrap();
+        let d4 = m.vm.cpu.arch.sleigh.get_varnode("d4").unwrap();
+        let d5 = m.vm.cpu.arch.sleigh.get_varnode("d5").unwrap();
+        let d6 = m.vm.cpu.arch.sleigh.get_varnode("d6").unwrap();
+        let d7 = m.vm.cpu.arch.sleigh.get_varnode("d7").unwrap();
+        m.vm.cpu.write_var(d4, 0xff_01_80_40_20_10_05_00u64);
+        m.vm.cpu.write_var(d5, 0x01_02_03_04_05_06_07_08u64);
+        m.vm.cpu.write_var(d6, 0xfe_02_7f_50_10_20_05_01u64);
+        m.vm.cpu.write_var(d7, 0x10_00_03_01_09_04_08_02u64);
+        assert!(m.assist_instruction()?);
+        assert_eq!(m.vm.cpu.read_pc(), 0x50008);
+        assert_eq!(m.vm.cpu.read_var::<u64>(d2), 0xfe_01_7f_40_10_10_05_00u64);
+        assert_eq!(m.vm.cpu.read_var::<u64>(d3), 0x01_00_03_01_05_04_07_02u64);
+        Ok(())
     }
 }

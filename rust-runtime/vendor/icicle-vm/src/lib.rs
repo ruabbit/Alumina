@@ -100,7 +100,7 @@ pub struct Vm {
     shared_lifts_disabled: bool,
     /// The cached group behind each block group (keyed by first block id) that was restored
     /// from, or saved to, the shared cache. Lets the JIT reuse native code across VMs.
-    shared_groups: std::collections::HashMap<usize, Rc<shared_lifts::CachedGroup>>,
+    shared_groups: std::collections::BTreeMap<usize, Rc<shared_lifts::CachedGroup>>,
     /// Number of block groups taken from the shared cache instead of being lifted.
     pub shared_lift_reuses: u64,
     /// Number of block groups that reused native code compiled by another VM.
@@ -370,6 +370,7 @@ impl Vm {
             ExceptionCode::UnimplementedOp => self.handle_unimplemented_op(),
             ExceptionCode::ShadowStackInvalid | ExceptionCode::ShadowStackOverflow => {
                 // The block offset is wrong on shadow stack errors so fix it here.
+                self.ensure_block_pcode(self.cpu.block_id as usize);
                 self.cpu.block_offset =
                     self.code.blocks[self.cpu.block_id as usize].pcode.instructions.len() as u64;
                 VmExit::UnhandledException((code, self.cpu.exception.value))
@@ -448,6 +449,7 @@ impl Vm {
     /// icicle-cpu/src/exec/helpers.rs.
     #[cold]
     fn handle_unimplemented_op(&mut self) -> VmExit {
+        self.ensure_block_pcode(self.cpu.block_id as usize);
         if let Some(stmt) = self
             .code
             .blocks
@@ -508,6 +510,9 @@ impl Vm {
             print_interpreter_enter(self, block_id, offset);
         }
         self.cpu.block_offset = 0;
+        if self.code.blocks.get(block_id as usize).is_some_and(|b| b.pcode.instructions.is_empty()) {
+            self.ensure_block_pcode(block_id as usize);
+        }
         let Some(mut block) = self.code.blocks.get(block_id as usize)
         else {
             self.corrupted_block_map(block_id);
@@ -617,6 +622,9 @@ impl Vm {
                 }
             }
 
+            if self.code.blocks.get(block_id as usize).is_some_and(|b| b.pcode.instructions.is_empty()) {
+                self.ensure_block_pcode(block_id as usize);
+            }
             block = match self.code.blocks.get(block_id as usize) {
                 Some(block) => block,
                 None => return self.corrupted_block_map(block_id),
@@ -677,9 +685,27 @@ impl Vm {
     }
 
     #[cold]
+    pub fn ensure_block_pcode(&mut self, block_id: usize) {
+        if self
+            .code
+            .blocks
+            .get(block_id)
+            .is_none_or(|b| !b.pcode.instructions.is_empty())
+        {
+            return;
+        }
+        if let Some((&first, cached)) = self.shared_groups.range(..=block_id).next_back() {
+            if block_id < first + cached.block_count() {
+                cached.materialize_into(&mut self.code, first);
+            }
+        }
+    }
+
+    #[cold]
     fn jit_exit_before_end_of_block(&mut self) {
         // Since we exited before we reached the end of a block, we need to check how many
         // instructions we executed in the block to adjust the consumed fuel.
+        self.ensure_block_pcode(self.cpu.block_id as usize);
         let block = match self.code.blocks.get(self.cpu.block_id as usize) {
             Some(block) => block,
             None => return self.corrupted_block_map(self.cpu.block_id),
@@ -755,13 +781,18 @@ impl Vm {
                 ranges.iter().find(|range| range.contains(&addr)).map(|range| (range.end, cache))
             })
             .zip(context);
+        let lazy_pcode =
+            self.enable_jit && self.injectors.is_empty() && self.code.breakpoints.is_empty();
+        let old_blocks_len = self.code.blocks.len();
         let prof = boot_profile::enabled();
         let t_restore = prof.then(std::time::Instant::now);
-        let restored = shared
-            .and_then(|((_, cache), ctx)| cache.restore(&mut self.cpu, &mut self.code, addr, ctx));
+        let restored = shared.and_then(|((_, cache), ctx)| {
+            cache.restore(&mut self.cpu, &mut self.code, addr, ctx, lazy_pcode)
+        });
         if let Some(t) = t_restore {
             boot_profile::RESTORE_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
+        let from_shared_cache = restored.is_some();
         let (group, shared_group) = match restored {
             Some((group, cached)) => {
                 self.shared_lift_reuses += 1;
@@ -802,23 +833,29 @@ impl Vm {
             injector.inject(&mut self.cpu, &group, &mut self.code);
         }
 
-        self.code.modified.extend(group.range());
+        // Cached shared groups were already validated when lifted/archived, and freshly appended
+        // block ids have never been compiled into this VM's JIT.
+        if !(from_shared_cache && self.injectors.is_empty() && group.blocks.0 == old_blocks_len) {
+            self.code.modified.extend(group.range());
+        }
 
         // Validate that all modified code is valid, and invalidate any jitted code that is now
         // modified.
-        for id in self.code.modified.drain() {
-            let block = &mut self.code.blocks[id];
-            for inst in &block.pcode.instructions {
-                if !self.cpu.validate(inst) {
-                    panic!(
-                        "block {:#x} contains invalid instruction {} ({:?})",
-                        block.start,
-                        inst.display(&self.cpu.arch.sleigh),
-                        inst,
-                    );
+        if !self.code.modified.is_empty() {
+            for id in self.code.modified.drain() {
+                let block = &mut self.code.blocks[id];
+                for inst in &block.pcode.instructions {
+                    if !self.cpu.validate(inst) {
+                        panic!(
+                            "block {:#x} contains invalid instruction {} ({:?})",
+                            block.start,
+                            inst.display(&self.cpu.arch.sleigh),
+                            inst,
+                        );
+                    }
                 }
+                self.jit.invalidate(id);
             }
-            self.jit.invalidate(id);
         }
 
         self.code.map.insert(key, group);
@@ -970,6 +1007,7 @@ impl Vm {
             return found;
         }
 
+        self.ensure_block_pcode(group.blocks.0);
         let blocks = group.range().collect::<Vec<_>>();
         let target = icicle_jit::CompilationTarget::new(&self.code.blocks, &blocks);
         if let Err(e) = self.jit.compile(&target) {

@@ -84,6 +84,87 @@ struct Record {
     blocks: Vec<DiskBlock>,
     asm: Vec<(u64, u64, String)>,
 }
+struct SkipInsts;
+impl<'de> serde::Deserialize<'de> for SkipInsts {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = SkipInsts;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("encoded pcode instructions")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<(u8, u16, Reg, Val, Val)>()?.is_some() {}
+                Ok(SkipInsts)
+            }
+        }
+        deserializer.deserialize_seq(Visitor)
+    }
+}
+#[derive(Deserialize)]
+struct LightDiskBlock {
+    entry: Option<(u64, u64)>,
+    start: u64,
+    end: u64,
+    context: u64,
+    count: u32,
+    exit: Exit,
+    tmp: i16,
+    _inst: SkipInsts,
+}
+impl LightDiskBlock {
+    fn decode_meta(self) -> Block {
+        let exit = match self.exit {
+            Exit::Jump(t) => BlockExit::Jump { target: t.into() },
+            Exit::Branch(c, t, f) => BlockExit::Branch {
+                cond: c.into(),
+                target: t.into(),
+                fallthrough: f.into(),
+            },
+            Exit::Call(t, f) => BlockExit::Call {
+                target: t.into(),
+                fallthrough: f,
+            },
+            Exit::Return(t) => BlockExit::Return { target: t.into() },
+        };
+        Block {
+            entry: self
+                .entry
+                .map(|(vaddr, isa_mode)| BlockKey { vaddr, isa_mode }),
+            start: self.start,
+            end: self.end,
+            context: self.context,
+            num_instructions: self.count,
+            breakpoints: 0,
+            exit,
+            pcode: pcode::Block {
+                instructions: Vec::new(),
+                next_tmp: self.tmp,
+            },
+        }
+    }
+}
+#[derive(Deserialize)]
+struct LightRecord {
+    source: Vec<u8>,
+    blocks: Vec<LightDiskBlock>,
+}
+#[derive(Deserialize)]
+struct FastRecord {
+    source: Vec<u8>,
+    blocks: Vec<DiskBlock>,
+}
+pub(super) fn decode_full_blocks(record_bytes: &[u8]) -> Option<Vec<Block>> {
+    let record: FastRecord = bincode::DefaultOptions::new()
+        .allow_trailing_bytes()
+        .with_limit(16 << 20)
+        .deserialize(record_bytes)
+        .ok()?;
+    record.blocks.into_iter().map(DiskBlock::decode).collect()
+}
 fn encode_op(op: Op) -> Option<(u8, u16)> {
     Some(match op {
         Op::Copy => (0, 0),
@@ -329,6 +410,15 @@ impl DiskBlock {
     }
 }
 pub(super) fn record(w: &mut impl Write, addr: u64, ctx: u64, g: &CachedGroup) {
+    if let Some((ref raw, start, end)) = g.lazy_record {
+        let data = &raw[start..end];
+        w.write_all(&addr.to_le_bytes())
+            .and_then(|_| w.write_all(&ctx.to_le_bytes()))
+            .and_then(|_| w.write_all(&(data.len() as u32).to_le_bytes()))
+            .and_then(|_| w.write_all(data))
+            .expect("write IR training stream");
+        return;
+    }
     let Some(blocks) = g
         .blocks
         .iter()
@@ -355,6 +445,9 @@ pub(super) fn record(w: &mut impl Write, addr: u64, ctx: u64, g: &CachedGroup) {
 }
 
 fn encode_record(g: &CachedGroup) -> Option<Vec<u8>> {
+    if let Some((ref raw, start, end)) = g.lazy_record {
+        return Some(raw[start..end].to_vec());
+    }
     let blocks = g
         .blocks
         .iter()
@@ -411,7 +504,15 @@ pub struct LiftArchive {
     count: usize,
     decoded: HashMap<u64, ArchivePage>,
 }
-type ArchivePage = std::collections::BTreeMap<(u64,u64,u32), Vec<u8>>;
+struct ArchivePage {
+    raw: Arc<[u8]>,
+    entries: BTreeMap<(u64, u64, u32), (usize, usize)>,
+}
+impl ArchivePage {
+    fn entry_slice(&self, range: (usize, usize)) -> &[u8] {
+        &self.raw[range.0..range.1]
+    }
+}
 fn word(bytes: &[u8], offset: usize) -> Option<usize> {
     Some(u32::from_le_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?) as usize)
 }
@@ -450,18 +551,26 @@ impl LiftArchive {
             .take(32 << 20)
             .read_to_end(&mut raw)
             .ok()?;
-        let mut items = ArchivePage::new();
-        let mut input = raw.as_slice();
-        while !input.is_empty() {
-            let addr = u64::from_le_bytes(input.get(..8)?.try_into().ok()?);
-            let ctx = u64::from_le_bytes(input.get(8..16)?.try_into().ok()?);
-            let end = 20 + word(input, 16)?;
-            let bytes = input.get(20..end)?;
-            let slot = u32::try_from(word(bytes,0)?).ok()?;
-            if items.insert((addr,ctx,slot),bytes.to_vec()).is_some() {return None;}
-            input = input.get(end..)?;
+        let mut entries = BTreeMap::new();
+        let mut pos = 0usize;
+        while pos < raw.len() {
+            let slice = raw.get(pos..)?;
+            let addr = u64::from_le_bytes(slice.get(..8)?.try_into().ok()?);
+            let ctx = u64::from_le_bytes(slice.get(8..16)?.try_into().ok()?);
+            let len = word(slice, 16)?;
+            let data_start = pos.checked_add(20)?;
+            let data_end = data_start.checked_add(len)?;
+            let bytes = raw.get(data_start..data_end)?;
+            let slot = u32::try_from(word(bytes, 0)?).ok()?;
+            if entries.insert((addr, ctx, slot), (data_start, data_end)).is_some() {
+                return None;
+            }
+            pos = data_end;
         }
-        Some(items)
+        Some(ArchivePage {
+            raw: Arc::from(raw),
+            entries,
+        })
     }
     pub fn page_count(&self) -> usize {
         self.pages
@@ -475,11 +584,16 @@ impl LiftArchive {
         known: impl Fn(u64, u64, &[u8]) -> bool,
     ) -> Vec<CompiledCacheEntry> {
         let mut out = Vec::new();
-        for ((addr, ctx, _), bytes) in self.page(index).unwrap_or_default() {
+        let Some(page) = self.page(index) else {
+            return out;
+        };
+        for (&(addr, ctx, _), &range) in &page.entries {
+            let bytes = page.entry_slice(range);
             let Some(record_bytes) = bytes.get(4..) else { continue };
             let Ok(record) = bincode::DefaultOptions::new()
+                .allow_trailing_bytes()
                 .with_limit(16 << 20)
-                .deserialize::<Record>(record_bytes)
+                .deserialize::<FastRecord>(record_bytes)
             else {
                 continue;
             };
@@ -537,32 +651,45 @@ impl LiftArchive {
             let entries = self.page(self.index(page)?)?;
             self.decoded.insert(page, entries);
         }
-        let mut candidates = self.decoded.get(&page)?.range((addr,ctx,0)..=(addr,ctx,u32::MAX));
-        let first = Self::decode(candidates.next()?.1, self.count, code.clone(), native_image, fallback_image)?;
+        let page_data = self.decoded.get(&page)?;
+        let mut candidates = page_data.entries.range((addr, ctx, 0)..=(addr, ctx, u32::MAX));
+        let first_range = *candidates.next()?.1;
+        let first = Self::decode(
+            &page_data.raw,
+            first_range,
+            self.count,
+            code.clone(),
+            native_image,
+            fallback_image,
+        )?;
         let mut versions = Versions::new(Rc::new(first));
-        for (_, bytes) in candidates {
-            versions.others.push(Rc::new(Self::decode(bytes, self.count, code.clone(), native_image, fallback_image)?));
+        for (_, &range) in candidates {
+            versions.others.push(Rc::new(Self::decode(
+                &page_data.raw,
+                range,
+                self.count,
+                code.clone(),
+                native_image,
+                fallback_image,
+            )?));
         }
         Some(versions)
     }
     fn decode(
-        bytes: &[u8],
+        page_raw: &Arc<[u8]>,
+        range: (usize, usize),
         count: usize,
         code: Rc<SharedCode>,
         native_image: Option<&icicle_jit::NativeImage>,
         fallback_image: Option<u16>,
     ) -> Option<CachedGroup> {
+        let bytes = &page_raw[range.0..range.1];
         let slot = word(bytes, 0)?;
         if slot >= count {
             return None;
         }
-        let record: Record = bincode::DefaultOptions::new()
-            .with_limit(16 << 20)
-            .deserialize(bytes.get(4..)?)
-            .ok()?;
-        if !(1..=512).contains(&record.source.len()) {
-            return None;
-        }
+        let rec_start = range.0.checked_add(4)?;
+        let rec_bytes = page_raw.get(rec_start..range.1)?;
         let has_native = native_image.is_some_and(|img| img.has_entry(slot as u32));
         let native_slot = has_native.then(|| match fallback_image {
             Some(image) => NativeSlot::Fallback {
@@ -571,6 +698,44 @@ impl LiftArchive {
             },
             None => NativeSlot::Primary(slot as u32),
         });
+        if has_native {
+            // Fast path: native machine code already lives in `native.bin`, so decode only
+            // block metadata here and defer P-code IR materialization to cold paths.
+            let record: LightRecord = bincode::DefaultOptions::new()
+                .allow_trailing_bytes()
+                .with_limit(16 << 20)
+                .deserialize(rec_bytes)
+                .ok()?;
+            if !(1..=512).contains(&record.source.len()) {
+                return None;
+            }
+            return Some(CachedGroup {
+                native_slot,
+                source: record.source,
+                blocks: record
+                    .blocks
+                    .into_iter()
+                    .map(LightDiskBlock::decode_meta)
+                    .collect(),
+                lazy_record: Some((page_raw.clone(), rec_start, range.1)),
+                materialized: RefCell::new(None),
+                disassembly: Vec::new(),
+                code,
+                native: Cell::new(None),
+                prepared: Default::default(),
+                saved_native: Default::default(),
+                async_queued: Cell::new(false),
+                compile_failed: Cell::new(false),
+            });
+        }
+        let record: FastRecord = bincode::DefaultOptions::new()
+            .allow_trailing_bytes()
+            .with_limit(16 << 20)
+            .deserialize(rec_bytes)
+            .ok()?;
+        if !(1..=512).contains(&record.source.len()) {
+            return None;
+        }
         Some(CachedGroup {
             native_slot,
             source: record.source,
@@ -579,11 +744,9 @@ impl LiftArchive {
                 .into_iter()
                 .map(DiskBlock::decode)
                 .collect::<Option<_>>()?,
-            disassembly: record
-                .asm
-                .into_iter()
-                .map(|(vaddr, isa_mode, text)| (BlockKey { vaddr, isa_mode }, text))
-                .collect(),
+            lazy_record: None,
+            materialized: RefCell::new(None),
+            disassembly: Vec::new(),
             code,
             native: Cell::new(None),
             prepared: Default::default(),
@@ -601,10 +764,11 @@ impl LiftArchive {
         let mut count = 0u32;
         let mut seen = 0;
         for index in 0..self.pages {
-            let entries = self.page(index).context("invalid portable cache page")?;
+            let page_data = self.page(index).context("invalid portable cache page")?;
             let mut page = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(2));
             let page_number = word(self.bytes.as_slice(), 12 + index * 12).unwrap() as u32;
-            for ((addr, context, _), bytes) in entries {
+            for (&(addr, context, _), &range) in &page_data.entries {
+                let bytes = page_data.entry_slice(range);
                 let old: Record = bincode::DefaultOptions::new().with_limit(16 << 20).deserialize(&bytes[4..])?;
                 let source = old.source;
                 ensure!((1..=512).contains(&source.len()) && addr >> 12 == u64::from(page_number), "invalid recorded instruction range");
@@ -679,10 +843,10 @@ impl LiftArchive {
                             if index >= self.pages {
                                 break;
                             }
-                            for (_, bytes) in
-                                self.page(index).context("invalid compiled IR page")?
-                            {
-                                let slot = word(&bytes, 0).context("missing cache slot")?;
+                            let page_data = self.page(index).context("invalid compiled IR page")?;
+                            for (_, &range) in &page_data.entries {
+                                let bytes = page_data.entry_slice(range);
+                                let slot = word(bytes, 0).context("missing cache slot")?;
                                 let record: Record = bincode::DefaultOptions::new()
                                     .with_limit(16 << 20)
                                     .deserialize(&bytes[4..])?;
@@ -838,8 +1002,13 @@ pub(super) fn export_merged(
         let page_no = u32::try_from(addr >> 12).context("address page overflow")?;
         let seen = resident_sources.entry((addr, ctx)).or_default();
         for g in versions.iter() {
-            let Some(record_bytes) = encode_record(g) else {
-                continue;
+            let record_bytes = if let Some((ref raw, start, end)) = g.lazy_record {
+                raw[start..end].to_vec()
+            } else {
+                let Some(bytes) = encode_record(g) else {
+                    continue;
+                };
+                bytes
             };
             seen.push(g.source.clone());
             let native = if let Some(code) = g.saved_native.borrow().as_ref().cloned() {
@@ -881,7 +1050,8 @@ pub(super) fn export_merged(
                 decoded_owned = decoded;
                 &decoded_owned
             };
-            for (&(addr, ctx, old_slot), bytes) in page_entries {
+            for (&(addr, ctx, old_slot), &range) in &page_entries.entries {
+                let bytes = page_entries.entry_slice(range);
                 let Some(rec_slice) = bytes.get(4..) else {
                     continue;
                 };
@@ -958,7 +1128,8 @@ pub(super) fn export_precompiled(
             let Some(page_entries) = arch.page(page_index) else {
                 continue;
             };
-            for (&(addr, ctx, old_slot), bytes) in &page_entries {
+            for (&(addr, ctx, old_slot), &range) in &page_entries.entries {
+                let bytes = page_entries.entry_slice(range);
                 let Some(rec_slice) = bytes.get(4..) else {
                     continue;
                 };

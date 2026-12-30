@@ -188,7 +188,10 @@ pub(crate) struct CachedGroup {
     native_slot: Option<NativeSlot>,
     source: Vec<u8>,
     /// The blocks of the group, with internal jump targets relative to the first block.
+    /// When `lazy_record` is `Some`, `pcode.instructions` is empty until materialized on demand.
     blocks: Vec<Block>,
+    lazy_record: Option<(Arc<[u8]>, usize, usize)>,
+    materialized: RefCell<Option<Vec<Block>>>,
     disassembly: Vec<(BlockKey, String)>,
     code: Rc<SharedCode>,
     native: Cell<Option<icicle_jit::JitFunction>>,
@@ -236,6 +239,41 @@ fn same_exit(vm: &BlockExit, shared: &BlockExit, first: usize) -> bool {
 }
 
 impl CachedGroup {
+    /// Materialize full P-code instructions into `table.blocks[first..first + len]` if
+    /// this group was restored lazily without P-code instructions.
+    pub(super) fn materialize_into(&self, table: &mut BlockTable, first: usize) {
+        let len = self.blocks.len();
+        let Some(dst_blocks) = table.blocks.get_mut(first..first + len) else {
+            return;
+        };
+        if dst_blocks.iter().all(|b| !b.pcode.instructions.is_empty()) {
+            return;
+        }
+        if let Some((ref raw, start, end)) = self.lazy_record {
+            let mut cache = self.materialized.borrow_mut();
+            let full = cache.get_or_insert_with(|| {
+                archive::decode_full_blocks(&raw[start..end]).unwrap_or_default()
+            });
+            if full.len() == len {
+                for (dst, src) in dst_blocks.iter_mut().zip(full.iter()) {
+                    if dst.pcode.instructions.is_empty() {
+                        dst.pcode = src.pcode.clone();
+                    }
+                }
+            }
+        } else {
+            for (dst, src) in dst_blocks.iter_mut().zip(self.blocks.iter()) {
+                if dst.pcode.instructions.is_empty() {
+                    dst.pcode = src.pcode.clone();
+                }
+            }
+        }
+    }
+
+    pub(super) fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
     /// Whether `blocks`, a group in a VM whose first block has id `first`, would be translated to
     /// the same code as this group. This covers everything the JIT reads from a block, so native
     /// code is never reused for a group that was patched after it was lifted.
@@ -247,7 +285,8 @@ impl CachedGroup {
                     && vm.start == shared.start
                     && vm.end == shared.end
                     && vm.num_instructions == shared.num_instructions
-                    && vm.pcode.instructions == shared.pcode.instructions
+                    && (vm.pcode.instructions == shared.pcode.instructions
+                        || (self.lazy_record.is_some() && shared.pcode.instructions.is_empty()))
                     && same_exit(&vm.exit, &shared.exit, first)
             })
     }
@@ -263,7 +302,8 @@ impl CachedGroup {
                     && vm.start == shared.start
                     && vm.end == shared.end
                     && vm.num_instructions == shared.num_instructions
-                    && vm.pcode.instructions.len() == shared.pcode.instructions.len()
+                    && (vm.pcode.instructions.len() == shared.pcode.instructions.len()
+                        || (vm.pcode.instructions.is_empty() && self.native_slot.is_some()))
                     && same_exit(&vm.exit, &shared.exit, first)
             })
     }
@@ -333,7 +373,20 @@ impl CachedGroup {
             return None;
         } else if persist {
             self.code.sync_compiles.set(self.code.sync_compiles.get() + 1);
-            match jit.prepare_code(&self.blocks) {
+            let mat_guard = self.lazy_record.as_ref().map(|(raw, start, end)| {
+                let mut cache = self.materialized.borrow_mut();
+                cache.get_or_insert_with(|| {
+                    archive::decode_full_blocks(&raw[*start..*end]).unwrap_or_default()
+                });
+                drop(cache);
+                self.materialized.borrow()
+            });
+            let compile_blocks = mat_guard
+                .as_ref()
+                .and_then(|g| g.as_deref())
+                .filter(|b| b.len() == self.blocks.len())
+                .unwrap_or(&self.blocks);
+            match jit.prepare_code(compile_blocks) {
                 Ok(code) => {
                     *self.saved_native.borrow_mut() = Some(code.clone());
                     self.code.dirty_native.set(self.code.dirty_native.get() + 1);
@@ -343,7 +396,20 @@ impl CachedGroup {
             }
         } else {
             self.code.sync_compiles.set(self.code.sync_compiles.get() + 1);
-            jit.compile_shared(&self.blocks)
+            let mat_guard = self.lazy_record.as_ref().map(|(raw, start, end)| {
+                let mut cache = self.materialized.borrow_mut();
+                cache.get_or_insert_with(|| {
+                    archive::decode_full_blocks(&raw[*start..*end]).unwrap_or_default()
+                });
+                drop(cache);
+                self.materialized.borrow()
+            });
+            let compile_blocks = mat_guard
+                .as_ref()
+                .and_then(|g| g.as_deref())
+                .filter(|b| b.len() == self.blocks.len())
+                .unwrap_or(&self.blocks);
+            jit.compile_shared(compile_blocks)
         };
         match compiled {
             Ok(func) => {
@@ -411,7 +477,7 @@ impl SharedLifts {
                 }
             }
             Entry::Vacant(slot) => {
-                slot.insert(Versions::new(Rc::new(CachedGroup { native_slot:None, source:item.source, blocks:item.blocks, disassembly:item.disassembly, code:self.0.code.clone(), native:Cell::new(None), prepared:RefCell::new(item.native), saved_native:Default::default(), async_queued:Cell::new(false), compile_failed:Cell::new(false) })));
+                slot.insert(Versions::new(Rc::new(CachedGroup { native_slot:None, source:item.source, blocks:item.blocks, lazy_record:None, materialized:RefCell::new(None), disassembly:item.disassembly, code:self.0.code.clone(), native:Cell::new(None), prepared:RefCell::new(item.native), saved_native:Default::default(), async_queued:Cell::new(false), compile_failed:Cell::new(false) })));
                 self.0.resident.set(self.0.resident.get()+1);
             }
         }
@@ -580,6 +646,7 @@ impl SharedLifts {
         table: &mut BlockTable,
         addr: u64,
         context: u64,
+        lazy_pcode: bool,
     ) -> Option<(BlockGroup, Rc<CachedGroup>)> {
         let key = (addr, context);
         let mut groups = self.0.groups.borrow_mut();
@@ -677,9 +744,33 @@ impl SharedLifts {
         let len = cached.source.len();
         let start = table.blocks.len();
         table.blocks.reserve(cached.blocks.len());
-        for mut block in cached.blocks.iter().cloned() {
-            map_internal_targets(&mut block.exit, |id| start + id);
-            table.blocks.push(block);
+        let defer_pcode = lazy_pcode && cached.native_slot.is_some();
+        if defer_pcode {
+            for src in &cached.blocks {
+                let mut exit = src.exit;
+                map_internal_targets(&mut exit, |id| start + id);
+                table.blocks.push(Block {
+                    entry: src.entry,
+                    start: src.start,
+                    end: src.end,
+                    context: src.context,
+                    num_instructions: src.num_instructions,
+                    breakpoints: 0,
+                    exit,
+                    pcode: pcode::Block {
+                        instructions: Vec::new(),
+                        next_tmp: src.pcode.next_tmp,
+                    },
+                });
+            }
+        } else {
+            for mut block in cached.blocks.iter().cloned() {
+                map_internal_targets(&mut block.exit, |id| start + id);
+                table.blocks.push(block);
+            }
+            if cached.lazy_record.is_some() {
+                cached.materialize_into(table, start);
+            }
         }
         if !cached.disassembly.is_empty() {
             table.disasm.extend(cached.disassembly.iter().cloned());
@@ -746,6 +837,8 @@ impl SharedLifts {
             native_slot:None,
             source,
             blocks,
+            lazy_record: None,
+            materialized: RefCell::new(None),
             disassembly,
             code: self.0.code.clone(),
             native: Cell::new(None),

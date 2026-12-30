@@ -572,20 +572,42 @@ impl Machine {
         Ok(())
     }
     /// When an idle process next needs a poll: its nearest guest deadline, or a
-    /// short interval for conditions that nothing announces through a wake epoch.
+    /// bounded interval for conditions that nothing announces through a wake epoch.
     fn idle_due_ns(&self) -> u64 {
         const UNANNOUNCED: u64 = 500_000;
-        const RECHECK: u64 = 4_000_000;
+        const HOST_IO_RECHECK: u64 = 8_000_000;
+        const RECHECK: u64 = 16_000_000;
         let elapsed = self.world.clock.elapsed().as_nanos() as u64;
         let now = self.world.clock.now();
         let mut wait = RECHECK;
+        let mut has_io_wait = false;
         for (_, blocked) in &self.threads.blocked {
             let deadline = match blocked {
                 Wait::Condition(_, _, t) | Wait::MachSemaphore(_, t) | Wait::Semaphore(_, t)
-                    | Wait::Mach(_, _, _, _, t) | Wait::Events(_, _, _, t) => *t,
+                    | Wait::Mach(_, _, _, _, t) => *t,
+                Wait::Events(_, _, _, t) => {
+                    has_io_wait = true;
+                    *t
+                }
                 Wait::Sleep(t) | Wait::ThreadSwitch(t) | Wait::WorkIdle(t) => Some(*t),
-                Wait::Select { deadline, .. } => *deadline,
-                Wait::Input(..) | Wait::InputWake(_) | Wait::Socket(..) | Wait::Lock(..) | Wait::RecordLock(..) => {
+                Wait::Select { deadline, .. } => {
+                    has_io_wait = true;
+                    *deadline
+                }
+                Wait::Socket(..) => {
+                    has_io_wait = true;
+                    wait = wait.min(HOST_IO_RECHECK);
+                    None
+                }
+                Wait::Input(..) | Wait::InputWake(_) => {
+                    // Empty input queues wake immediately via `input_epoch()`;
+                    // only poll rapidly while a queued packet is waiting on pacing.
+                    if !self.world.input.lock().unwrap().is_empty() {
+                        wait = wait.min(UNANNOUNCED);
+                    }
+                    None
+                }
+                Wait::Lock(..) | Wait::RecordLock(..) => {
                     wait = wait.min(UNANNOUNCED);
                     None
                 }
@@ -596,8 +618,8 @@ impl Machine {
             }
         }
         #[cfg(target_os = "macos")]
-        if self.files.open.values().any(|file| file.host.borrow().is_some()) {
-            wait = wait.min(UNANNOUNCED);
+        if has_io_wait && self.files.open.values().any(|file| file.host.borrow().is_some()) {
+            wait = wait.min(HOST_IO_RECHECK);
         }
         if self.rights.devices.needs_frequent_poll() {
             wait = wait.min(UNANNOUNCED);
@@ -917,7 +939,7 @@ fn an_idle_process_is_polled_at_its_nearest_deadline() -> Result<()> {
     let mut m = Machine::empty(crate::pack::Pack::empty(), &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"), "/probe", false)?;
     let due = |m: &Machine| m.idle_due_ns() - m.world.clock.elapsed().as_nanos() as u64;
     // Nothing to wait for: only the periodic recheck remains.
-    assert_eq!(due(&m), 4_000_000);
+    assert_eq!(due(&m), 16_000_000);
 
     // A sleep, then an earlier Mach timer, each pull the poll forward.
     m.block_io(Wait::Sleep(m.world.clock.now() + Duration::from_millis(3)));
@@ -934,10 +956,16 @@ fn an_idle_process_is_polled_at_its_nearest_deadline() -> Result<()> {
     m.switch_thread()?;
     assert!(!m.threads.idle, "the expired sleep must run again");
 
-    // Host sockets and touch input announce nothing, so they keep the short interval.
+    // Host sockets poll at the 8 ms sub-frame cadence; locks / pending input keep 500 us.
     m.block_io(Wait::Socket(0, [0; 6]));
     let wait = m.threads.wait.take().unwrap();
     let thread = Thread { tid: 99, port: 0, state: m.vm.cpu.snapshot(), tls: 0, sigmask: 0, identity: None, result: None };
+    m.threads.blocked.push_back((thread, wait));
+    assert_eq!(due(&m), 8_000_000);
+    m.threads.blocked.clear();
+    m.block_io(Wait::Lock(3, 1));
+    let wait = m.threads.wait.take().unwrap();
+    let thread = Thread { tid: 100, port: 0, state: m.vm.cpu.snapshot(), tls: 0, sigmask: 0, identity: None, result: None };
     m.threads.blocked.push_back((thread, wait));
     assert_eq!(due(&m), 500_000);
     Ok(())

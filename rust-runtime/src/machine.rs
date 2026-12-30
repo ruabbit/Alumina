@@ -1295,7 +1295,7 @@ impl Machine {
                 if cur_epoch == self.threads.idle_seen_epoch
                     && !crate::threads::mach_woke_any(self.threads.idle_seen_mach_epoch, &self.rights.owns)
                     && guest_now < self.threads.idle_due_guest_ns
-                    && self.threads.idle_poll_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(8))
+                    && self.threads.idle_poll_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(16))
                 {
                     fast_skipped += 1;
                     // Nothing woke it, so it counts towards a fully idle round.

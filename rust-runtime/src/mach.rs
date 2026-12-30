@@ -92,6 +92,7 @@ pub struct Ports {
     pub(crate) owner_pid: std::cell::Cell<u32>,
     owner_tid: std::cell::Cell<u32>,
     pointer_hint: Rc<std::cell::Cell<Option<PointerHint>>>,
+    rpc_boost: Rc<std::cell::Cell<[(u32, Option<std::time::Instant>); 4]>>,
     notify: BTreeMap<(u32, u32), u32>,
     backups: Rc<RefCell<BTreeMap<u32, u32>>>,
     dead_credits: Rc<RefCell<BTreeMap<(u32,u32),u32>>>,
@@ -125,48 +126,107 @@ fn ready_order() -> u64 {
     ORDER.with(|n| { let next=n.get()+1; n.set(next); next })
 }
 const POINTER_BOOST_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
-// UIKit handles a received pointer on a later run-loop turn. Keep its receiver
-// scheduled through that short animation, subject to the original safety deadline.
-const POINTER_BOOST_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
-#[derive(Clone, Copy)]
-struct PointerHint {
+// UIKit handles a received pointer on a later run-loop turn and runs bounce-back
+// / scroll animations across multiple frames. Keep foreground UI scheduled through
+// that animation window, subject to the original safety deadline.
+const POINTER_BOOST_GRACE: std::time::Duration = std::time::Duration::from_millis(2000);
+// Short Mach priority-inheritance window when a boosted UI process sends a
+// synchronous RPC (or message carrying a reply/port right) to a helper daemon.
+const RPC_BOOST_TTL: std::time::Duration = std::time::Duration::from_millis(50);
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PointerHint {
     dest: u32,
+    forwarded: Option<u32>,
     pid: u32,
     since: std::time::Instant,
     grace_until: Option<std::time::Instant>,
 }
 impl Ports {
-    pub(crate) fn defer_for_pointer_event(&self) -> bool {
-        let Some(mut hint) = self.pointer_hint.get() else {
-            return false;
-        };
+    #[inline]
+    pub(crate) fn peek_pointer_hint(&self) -> Option<PointerHint> {
+        self.pointer_hint.get()
+    }
+    pub(crate) fn active_pointer_hint(&self) -> Option<PointerHint> {
+        let mut hint = self.pointer_hint.get()?;
         let now = std::time::Instant::now();
+        let destroyed = self.destroyed.borrow();
         if now.saturating_duration_since(hint.since) >= POINTER_BOOST_WINDOW
-            || self.destroyed.borrow().contains(&hint.dest)
+            || destroyed.contains(&hint.dest)
         {
+            drop(destroyed);
             self.pointer_hint.set(None);
-            return false;
+            return None;
         }
-        let queued = self.queues.borrow().get(&hint.dest).is_some_and(|queue| {
+        if hint.forwarded.is_some_and(|fwd| destroyed.contains(&fwd)) {
+            hint.forwarded = None;
+            self.pointer_hint.set(Some(hint));
+        }
+        drop(destroyed);
+        let queues = self.queues.borrow();
+        let queued_primary = queues.get(&hint.dest).is_some_and(|queue| {
             queue.iter().any(|env| crate::input::TouchDelivery::is_device_event(env, hint.pid))
         });
-        if queued {
+        let queued_forwarded = hint.forwarded.is_some_and(|fwd| {
+            queues.get(&fwd).is_some_and(|queue| {
+                queue.iter().any(|env| env.bytes.get(20..24) == Some(&123u32.to_le_bytes()))
+            })
+        });
+        drop(queues);
+        if queued_primary || queued_forwarded {
             if hint.grace_until.is_some() {
                 hint.grace_until = None;
                 self.pointer_hint.set(Some(hint));
             }
-            return !self.owns.contains(&hint.dest);
+            return Some(hint);
         }
         if let Some(deadline) = hint.grace_until {
             if now >= deadline {
                 self.pointer_hint.set(None);
-                return false;
+                return None;
             }
         } else {
             hint.grace_until = Some((now + POINTER_BOOST_GRACE).min(hint.since + POINTER_BOOST_WINDOW));
             self.pointer_hint.set(Some(hint));
         }
-        !self.owns.contains(&hint.dest)
+        Some(hint)
+    }
+    pub(crate) fn owns_pointer_target(&self, hint: &PointerHint, pid: u32, now: std::time::Instant) -> bool {
+        if self.owns.contains(&hint.dest)
+            || hint.forwarded.is_some_and(|fwd| self.owns.contains(&fwd))
+            || (pid != 0 && pid == hint.pid)
+        {
+            return true;
+        }
+        self.rpc_boost
+            .get()
+            .into_iter()
+            .any(|(port, until)| until.is_some_and(|u| now < u) && self.owns.contains(&port))
+    }
+    pub(crate) fn is_pointer_boosted(&self, pid: u32) -> bool {
+        let Some(hint) = self.active_pointer_hint() else {
+            return false;
+        };
+        self.owns_pointer_target(&hint, pid, std::time::Instant::now())
+    }
+    pub(crate) fn grant_rpc_boost(&self, dest: u32, now: std::time::Instant) {
+        let deadline = now + RPC_BOOST_TTL;
+        let mut slots = self.rpc_boost.get();
+        if let Some(slot) = slots.iter_mut().find(|(p, _)| *p == dest) {
+            slot.1 = Some(deadline);
+        } else if let Some(slot) = slots.iter_mut().find(|(_, u)| u.is_none_or(|t| now >= t)) {
+            *slot = (dest, Some(deadline));
+        } else {
+            slots.rotate_left(1);
+            slots[slots.len() - 1] = (dest, Some(deadline));
+        }
+        self.rpc_boost.set(slots);
+    }
+    #[cfg(test)]
+    pub(crate) fn defer_for_pointer_event(&self) -> bool {
+        let Some(hint) = self.active_pointer_hint() else {
+            return false;
+        };
+        !self.owns_pointer_target(&hint, self.owner_pid.get(), std::time::Instant::now())
     }
 }
 #[derive(Default)]
@@ -340,6 +400,7 @@ impl Ports {
             destroyed: self.destroyed.clone(),
             queues: self.queues.clone(),
             pointer_hint: self.pointer_hint.clone(),
+            rpc_boost: self.rpc_boost.clone(),
             next: self.next.clone(),
             limits: self.limits.clone(),
             send_rights: self.send_rights.clone(),
@@ -1456,28 +1517,57 @@ impl Machine {
                 let pointer_event =
                     self.threads.touch_delivery.sent_device_event(&env, self.process.pid);
                 self.threads.touch_delivery.sent(dest,&env,self.process.pid);
+                let is_gsevent_forward = !pointer_event
+                    && env.bytes.get(20..24) == Some(&123u32.to_le_bytes())
+                    && env.bytes.get(24..28).is_some_and(|b| {
+                        matches!(
+                            u32::from_le_bytes(b.try_into().unwrap()),
+                            0x20bb9 | 3001 | 10 | 11 | 1000 | 1001 | 1010 | 1011
+                        )
+                    });
+                let has_rpc_reply = opts & 2 != 0 || local != 0 || env._sends.is_some();
                 let mut queues = self.rights.queues.borrow_mut();
                 let queue = queues.entry(dest).or_default();
-                let had_pointer = pointer_event
+                let _had_pointer = pointer_event
                     && queue
                         .iter()
                         .any(|queued| crate::input::TouchDelivery::is_device_event(queued, self.process.pid));
                 queue.push_back(env);
                 crate::threads::record_mach_wake(dest);
                 drop(queues);
+                let dest_destroyed = self.rights.destroyed.borrow().contains(&dest);
                 if pointer_event {
-                    if self.rights.destroyed.borrow().contains(&dest) {
+                    if dest_destroyed {
                         if matches!(self.rights.pointer_hint.get(), Some(hint) if hint.dest == dest)
                         {
                             self.rights.pointer_hint.set(None);
                         }
-                    } else if !had_pointer {
+                    } else {
+                        // Preserve the forwarded foreground app port across consecutive touches
+                        // to the same router port (backboardd on iOS 6) and refresh the burst clock.
+                        let prev_forwarded = self.rights.pointer_hint.get().and_then(|prev| {
+                            (prev.dest == dest)
+                                .then_some(prev.forwarded)
+                                .flatten()
+                                .filter(|fwd| !self.rights.destroyed.borrow().contains(fwd))
+                        });
                         self.rights.pointer_hint.set(Some(PointerHint {
                             dest,
+                            forwarded: prev_forwarded,
                             pid: self.process.pid,
                             since: std::time::Instant::now(),
                             grace_until: None,
                         }));
+                    }
+                } else if !dest_destroyed && !self.rights.owns.contains(&dest) {
+                    if let Some(mut hint) = self.rights.pointer_hint.get() {
+                        if is_gsevent_forward && self.rights.owns.contains(&hint.dest) && dest != hint.dest {
+                            hint.forwarded = Some(dest);
+                            hint.grace_until = None;
+                            self.rights.pointer_hint.set(Some(hint));
+                        } else if has_rpc_reply && self.is_pointer_boosted_task() {
+                            self.rights.grant_rpc_boost(dest, std::time::Instant::now());
+                        }
                     }
                 }
             }
@@ -2962,7 +3052,7 @@ mod touch_tests {
         let peer = receiver.forked(12);
         let sender = 10;
         let now = std::time::Instant::now();
-        let hint = PointerHint { dest: port, pid: sender, since: now, grace_until: None };
+        let hint = PointerHint { dest: port, forwarded: None, pid: sender, since: now, grace_until: None };
         receiver.enqueue_kernel(port, vec![0, 28, 0, port, 0, 123, 0x20bb9]);
         assert!(!crate::input::TouchDelivery::is_device_event(&receiver.queues.borrow()[&port][0], sender));
         receiver.queues.borrow_mut().get_mut(&port).unwrap().messages[0].audit[5] = sender;
@@ -2986,6 +3076,47 @@ mod touch_tests {
         receiver.port_died(port);
         assert!(!peer.defer_for_pointer_event());
         assert!(receiver.pointer_hint.get().is_none());
+    }
+
+    #[test]
+    fn pointer_boost_includes_forwarded_ui_target_inputd_and_rpc_inheritance() {
+        let mut router = Ports::default(); // backboardd on iOS 6
+        let router_port = router.alloc("receive");
+        let mut foreground = router.forked(131); // SpringBoard / foreground app
+        let fg_port = foreground.alloc("receive");
+        let mut helper = router.forked(140); // synchronous Mach RPC target
+        let helper_port = helper.alloc("receive");
+        let background = router.forked(143); // background daemon (e.g. MobileMail)
+        let inputd = router.forked(120);
+        let now = std::time::Instant::now();
+        let hint = PointerHint {
+            dest: router_port,
+            forwarded: Some(fg_port),
+            pid: 120,
+            since: now,
+            grace_until: None,
+        };
+        router.pointer_hint.set(Some(hint));
+        assert!(router.is_pointer_boosted(107));
+        assert!(foreground.is_pointer_boosted(131));
+        assert!(inputd.is_pointer_boosted(120));
+        assert!(!background.is_pointer_boosted(143));
+        assert!(!helper.is_pointer_boosted(140));
+        assert!(background.defer_for_pointer_event());
+        assert!(!foreground.defer_for_pointer_event());
+        assert!(!inputd.defer_for_pointer_event());
+        // Synchronous RPC priority inheritance boosts helper for RPC_BOOST_TTL, then expires.
+        foreground.grant_rpc_boost(helper_port, now);
+        assert!(helper.is_pointer_boosted(140));
+        assert!(!helper.defer_for_pointer_event());
+        assert!(background.defer_for_pointer_event());
+        foreground.grant_rpc_boost(helper_port, now - RPC_BOOST_TTL);
+        assert!(!helper.is_pointer_boosted(140));
+        assert!(helper.defer_for_pointer_event());
+        // Destroying forwarded port clears only `forwarded`, keeping router boosted.
+        foreground.port_died(fg_port);
+        assert!(router.is_pointer_boosted(107));
+        assert!(router.pointer_hint.get().unwrap().forwarded.is_none());
     }
 
     fn send_graphics_event(rights: &mut Ports, delivery: &mut TouchDelivery, port: u32, pid: u32) {

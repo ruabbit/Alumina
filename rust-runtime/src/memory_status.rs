@@ -6,6 +6,11 @@ pub(crate) struct JetsamProperties {
     high_water_mark: i32,
     user_data: u64,
 }
+impl JetsamProperties {
+    pub(crate) fn priority(&self) -> i32 {
+        self.priority
+    }
+}
 impl Default for JetsamProperties {
     fn default() -> Self { Self { priority: -100, high_water_mark: -1, user_data: 0 } }
 }

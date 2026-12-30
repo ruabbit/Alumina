@@ -1163,6 +1163,30 @@ impl Machine {
         eprintln!("pid={} guest stack={callers:x?}", self.process.pid);
     }
 
+    /// Processes that drive active touch handling, UI rendering, or user-launched
+    /// foreground apps. Only consulted when `pointer_boost` is active during
+    /// interactive mode (never during boot).
+    /// In iOS 6 `memorystatus_control` (observed directly on 10B329), foreground
+    /// apps (Jetsam band 6, e.g. MobileSafari) receive priority 0, background apps
+    /// (band 3, e.g. MobileMail) receive priority 50, and unset daemons stay at -100.
+    fn is_foreground_ui_task(&self) -> bool {
+        let prio = self.process.jetsam.get().priority();
+        self.process.pid == 1
+            || self.program.ends_with("/SpringBoard")
+            || self.program.ends_with("/backboardd")
+            || ((0..50).contains(&prio)
+                && !self.process.background.get()
+                && (self.program.starts_with("/Applications/")
+                    || self.program.starts_with("/var/mobile/Applications/")))
+    }
+    pub(crate) fn is_pointer_boosted_task(&self) -> bool {
+        self.is_foreground_ui_task() || self.rights.is_pointer_boosted(self.process.pid)
+    }
+    #[inline]
+    fn is_pointer_boosted_with_hint(&self, hint: &crate::mach::PointerHint, now: Instant) -> bool {
+        self.is_foreground_ui_task() || self.rights.owns_pointer_target(hint, self.process.pid, now)
+    }
+
     pub fn run(
         self: &mut Box<Self>,
         limit: u64,
@@ -1175,6 +1199,12 @@ impl Machine {
         let mut total = 0;
         let mut quiet_tasks = 0;
         let mut fast_skipped = 0usize;
+        let mut bg_defer_skip = 0u32;
+        let mut boosted_quiet = 0usize;
+        let mut bg_vblank_slices = 0u32;
+        let mut cached_hint: Option<(crate::mach::PointerHint, Instant)> = None;
+        let mut last_frame_seq = self.world.display.borrow().sequence();
+        let mut last_frame_at: Option<Instant> = None;
         let mut calls = 0;
         let trace = std::env::var_os("ARMV7_TRACE_STATE").is_some();
         let mut next_dump = Instant::now() + std::time::Duration::from_secs(30);
@@ -1214,6 +1244,41 @@ impl Machine {
                 bprof.emit("stop", total, calls, ready.len() + 1, &self.world.lifts);
                 bail!("stopped")
             }
+            // Fast 1-ns check via Cell::get(); refresh full pointer_hint validation
+            // only when a hint is present and either it changed or >= 2 ms elapsed.
+            let active_hint = if self.world.clock.interactive.get() {
+                if let Some(raw) = self.rights.peek_pointer_hint() {
+                    let reuse = cached_hint.and_then(|(h, at)| {
+                        (h == raw && at.elapsed() < std::time::Duration::from_millis(2))
+                            .then_some((h, at))
+                    });
+                    if let Some(pair) = reuse {
+                        Some(pair)
+                    } else if let Some(valid) = self.rights.active_pointer_hint() {
+                        let pair = (valid, Instant::now());
+                        cached_hint = Some(pair);
+                        Some(pair)
+                    } else {
+                        cached_hint = None;
+                        None
+                    }
+                } else {
+                    cached_hint = None;
+                    None
+                }
+            } else {
+                cached_hint = None;
+                None
+            };
+            let pointer_boost = active_hint.is_some();
+            let boosted = if let Some((ref hint, hint_now)) = active_hint {
+                self.is_pointer_boosted_with_hint(hint, hint_now)
+            } else {
+                bg_defer_skip = 0;
+                boosted_quiet = 0;
+                bg_vblank_slices = 0;
+                true
+            };
             // Fast-skip already-idle daemons while another process is actively running
             // and no relevant IPC/signal/input/timer window has elapsed.
             // Bounded by `fast_skipped < ready.len()` so we never busy-spin if the
@@ -1235,6 +1300,9 @@ impl Machine {
                     fast_skipped += 1;
                     // Nothing woke it, so it counts towards a fully idle round.
                     quiet_tasks += 1;
+                    if pointer_boost && boosted {
+                        boosted_quiet += 1;
+                    }
                     if let Some(mut next) = ready.pop_front() {
                         std::mem::swap(self, &mut next);
                         ready.push_back(next);
@@ -1242,8 +1310,113 @@ impl Machine {
                     continue;
                 }
             }
+            if let Some((ref hint, hint_now)) = active_hint {
+                if !boosted && !ready.is_empty() {
+                    let all_boosted_idle = boosted_quiet >= 2 && {
+                        let boosted_total = ready
+                            .iter()
+                            .filter(|m| m.is_pointer_boosted_with_hint(hint, hint_now))
+                            .count();
+                        boosted_total > 0 && boosted_quiet >= boosted_total
+                    };
+                    if all_boosted_idle {
+                        let display_on = !self.world.display.borrow().is_asleep();
+                        let guest_now = self.world.clock.elapsed().as_nanos() as u64;
+                        let until_vblank = self
+                            .rights
+                            .devices
+                            .next_vblank_ns(guest_now, display_on)
+                            .into_iter()
+                            .chain(ready.iter().filter_map(|m| {
+                                m.rights.devices.next_vblank_ns(guest_now, display_on)
+                            }))
+                            .min();
+                        let input_pending = !self.world.input.lock().unwrap().is_empty();
+                        let active_animation = until_vblank.is_some_and(|ns| ns <= 25_000_000)
+                            || input_pending
+                            || last_frame_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(60));
+                        if display_on && active_animation && bg_vblank_slices >= 1 {
+                            let stall_before = std::time::Duration::from_nanos(
+                                icicle_vm::boot_profile::STALL_NS.load(Ordering::Relaxed),
+                            );
+                            self.world
+                                .clock
+                                .reconcile_interactive_frame(Instant::now(), stall_before);
+                            let guest_after = self.world.clock.elapsed().as_nanos() as u64;
+                            let rem_vblank = self
+                                .rights
+                                .devices
+                                .next_vblank_ns(guest_after, display_on)
+                                .into_iter()
+                                .chain(ready.iter().filter_map(|m| {
+                                    m.rights.devices.next_vblank_ns(guest_after, display_on)
+                                }))
+                                .min();
+                            let sleep_dur = match rem_vblank {
+                                Some(0) => std::time::Duration::ZERO,
+                                Some(ns) => std::time::Duration::from_nanos(ns)
+                                    .min(std::time::Duration::from_millis(1)),
+                                None => std::time::Duration::from_millis(1),
+                            };
+                            if !sleep_dur.is_zero() {
+                                let idle = Instant::now();
+                                std::thread::sleep(sleep_dur);
+                                let slept = idle.elapsed();
+                                if bprof.enabled {
+                                    let slept_ns = slept.as_nanos() as u64;
+                                    bprof.idle_ns += slept_ns;
+                                    if bprof.env_enabled {
+                                        loop_marks[3] += slept_ns;
+                                    }
+                                    if crate::perf_trace::active() {
+                                        tracker.record_idle(slept_ns);
+                                    }
+                                }
+                                self.world
+                                    .clock
+                                    .idle(slept, std::time::Duration::from_millis(250));
+                                let stall_after = std::time::Duration::from_nanos(
+                                    icicle_vm::boot_profile::STALL_NS.load(Ordering::Relaxed),
+                                );
+                                self.world
+                                    .clock
+                                    .mark_frame_anchor(Instant::now(), stall_after);
+                                boosted_quiet = 0;
+                                fast_skipped = 0;
+                                quiet_tasks = 0;
+                                if let Some(mut next) = ready.pop_front() {
+                                    self.clear_reservation();
+                                    std::mem::swap(self, &mut next);
+                                    ready.push_back(next);
+                                }
+                                loop_t = Instant::now();
+                                continue;
+                            } else if bg_defer_skip < 15 {
+                                bg_defer_skip += 1;
+                                boosted_quiet = 0;
+                                fast_skipped = 0;
+                                if let Some(mut next) = ready.pop_front() {
+                                    self.clear_reservation();
+                                    std::mem::swap(self, &mut next);
+                                    ready.push_back(next);
+                                }
+                                loop_t = Instant::now();
+                                continue;
+                            }
+                        }
+                    } else if bg_defer_skip < 15 {
+                        bg_defer_skip += 1;
+                        if let Some(mut next) = ready.pop_front() {
+                            self.clear_reservation();
+                            std::mem::swap(self, &mut next);
+                            ready.push_back(next);
+                        }
+                        continue;
+                    }
+                }
+            }
             let count = self.vm.cpu.icount;
-            let quantum = if self.rights.defer_for_pointer_event() { 4096 } else { 32768 };
+            let quantum = if pointer_boost && !boosted { 2048 } else { 32768 };
             let quota = (limit - total).min(quantum);
             let perf_active = crate::perf_trace::active();
             bprof.enabled = bprof.env_enabled || perf_active;
@@ -1267,12 +1440,35 @@ impl Machine {
             if used > 0 {
                 fast_skipped = 0;
             }
+            if pointer_boost {
+                if boosted {
+                    if used > 0 {
+                        boosted_quiet = 0;
+                        bg_vblank_slices = 0;
+                    } else if (self.threads.idle || self.process.suspended())
+                        && self.exit_code.is_none()
+                        && self.siblings.is_empty()
+                    {
+                        boosted_quiet += 1;
+                    } else {
+                        boosted_quiet = 0;
+                    }
+                } else if used > 0 {
+                    bg_defer_skip = 0;
+                    bg_vblank_slices = bg_vblank_slices.saturating_add(1);
+                }
+            }
             if used == 0 && (self.threads.idle || self.process.suspended()) && self.exit_code.is_none() && self.siblings.is_empty() {
                 quiet_tasks += 1;
             } else {
                 quiet_tasks = 0;
             }
-            if !self.world.clock.interactive.get() && self.world.display.borrow().sequence() != 0 {
+            let cur_seq = self.world.display.borrow().sequence();
+            if cur_seq != last_frame_seq {
+                last_frame_seq = cur_seq;
+                last_frame_at = Some(Instant::now());
+            }
+            if !self.world.clock.interactive.get() && cur_seq != 0 {
                 self.world.clock.interactive.set(true);
                 if !bprof.first_frame_logged {
                     bprof.first_frame_logged = true;
@@ -3950,6 +4146,38 @@ mod tests {
                 assert_eq!(reg(&m.vm.cpu, 0), expected_r0, "jit={jit} a={a:#x} b={b:#x}");
             }
         }
+        Ok(())
+    }
+    #[test]
+    fn foreground_ui_classification_separates_foreground_apps_from_background_daemons() -> Result<()> {
+        let mut m = fixture()?;
+        m.process.pid = 131;
+        m.program = "/System/Library/CoreServices/SpringBoard.app/SpringBoard".into();
+        assert!(m.is_foreground_ui_task());
+        m.program = "/usr/libexec/backboardd".into();
+        assert!(m.is_foreground_ui_task());
+        // Background-launched MobileMail (Jetsam band 3 = priority 50 on iOS 6) is NOT boosted.
+        m.process.pid = 143;
+        m.program = "/Applications/MobileMail.app/MobileMail".into();
+        m.world.records.borrow_mut().insert(143, (m.process.clone(), m.program.clone()));
+        assert_eq!(m.jetsam_change(143, 50)?, 0);
+        assert!(!m.is_foreground_ui_task());
+        // User-launched foreground MobileSafari (Jetsam band 6 = priority 0 on iOS 6) IS boosted unless marked PRIO_DARWIN_BG.
+        m.process.pid = 147;
+        m.program = "/Applications/MobileSafari.app/MobileSafari".into();
+        m.world.records.borrow_mut().insert(147, (m.process.clone(), m.program.clone()));
+        assert_eq!(m.jetsam_change(147, 0)?, 0);
+        assert!(m.is_foreground_ui_task());
+        m.process.background.set(true);
+        assert!(!m.is_foreground_ui_task());
+        // Unset app/daemon (default priority -100) is NOT boosted.
+        m.process.background.set(false);
+        assert_eq!(m.jetsam_change(147, -100)?, 0);
+        assert!(!m.is_foreground_ui_task());
+        // Background daemons are never classified as foreground UI.
+        m.process.background.set(false);
+        m.program = "/System/Library/Frameworks/EventKit.framework/Support/calaccessd".into();
+        assert!(!m.is_foreground_ui_task());
         Ok(())
     }
 }

@@ -155,6 +155,11 @@ impl Machine {
                 }
                 #[cfg(target_os="macos")]
                 -1|-2 if file.is_some_and(|f| f.host.borrow().is_some()) => file?.host.borrow().as_ref()?.ready(filter == -2),
+                -1 if file.is_some_and(|f| f.pty.is_some()) => {
+                    let pty = file?.pty.as_ref()?;
+                    pty.readable().then(|| pty.available() as u32)
+                }
+                -2 if file.is_some_and(|f| f.pty.is_some()) => Some(1),
                 -1 if file.is_some_and(|f| f.backlog.get().is_some()) => file
                     .map(|f| f.pending.borrow().len() as u32)
                     .filter(|n| *n != 0),

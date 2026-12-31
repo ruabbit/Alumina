@@ -86,6 +86,10 @@ def package(target, binary, pack, dest, angle=None, host_runtime=None):
                     NSLocationUsageDescription='Show nearby Wi-Fi network names in the simulated iPhone when access is allowed.')
         (contents / 'Info.plist').write_bytes(plistlib.dumps(info))
     shutil.copy2(binary, executable)
+    mcp_src = binary.with_name('alumina-mcp.exe' if target == 'windows-x64' else 'alumina-mcp')
+    mcp_dst = executable.with_name(mcp_src.name)
+    if mcp_src.is_file():
+        shutil.copy2(mcp_src, mcp_dst)
     copy_tree(project / 'resources', resources / 'resources')
     if target == 'macos-arm64':
         icon = project / 'resources' / 'Alumina.icns'
@@ -94,6 +98,8 @@ def package(target, binary, pack, dest, angle=None, host_runtime=None):
         copy_tree(project / 'firmware-tools', resources / 'firmware-tools')
         helper = resources / 'firmware-tools' / 'dmg'
         subprocess.run(['codesign', '--force', '--sign', identity, helper], check=True)
+        if mcp_dst.is_file():
+            subprocess.run(['codesign', '--force', '--sign', identity, mcp_dst], check=True)
     else:
         copy_tree(pack, resources / 'pack')
         packaged = resources / 'pack'

@@ -4005,6 +4005,21 @@ impl Machine {
                             drop(frame);
                             drop(display);
                             if changed {
+                                let guest_ms = self.world.clock.elapsed().as_secs_f64() * 1000.0;
+                                crate::perf_trace::record_display(
+                                    on == 0,
+                                    guest_ms,
+                                    self.process.pid,
+                                    &self.program,
+                                );
+                                if std::env::var_os("ALUMINA_TRACE_DISPLAY").is_some() {
+                                    eprintln!(
+                                        "display-power guest_ms={guest_ms:.2} pid={} program={} asleep={}",
+                                        self.process.pid,
+                                        self.program,
+                                        on == 0
+                                    );
+                                }
                                 crate::ui::request_redraw();
                             }
                         }

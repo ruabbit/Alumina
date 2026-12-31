@@ -224,13 +224,16 @@ impl Machine {
             118 => {
                 let cap = self.u32(e)? as usize;
                 let value = match (b,c) {
+                    (0, 1) => Vec::new(), // IPPROTO_IP, IP_OPTIONS: no IP options present
                     (0xffff, 0x1100) => u32::from(sock.defunct_allowed()).to_le_bytes().to_vec(),
                     (0xffff, 0x1101) => u32::from(sock.defunct.get()).to_le_bytes().to_vec(),
                     (0xffff, 0x1007) => sock.socket_error.replace(0).to_le_bytes().to_vec(),
                     _ => sock.options.borrow().get(&(b,c)).cloned().unwrap_or_else(|| vec![0;4]),
                 };
                 let n = cap.min(value.len());
-                self.put(d, &value[..n])?;
+                if n > 0 {
+                    self.put(d, &value[..n])?;
+                }
                 self.put(e, &(n as u32).to_le_bytes())?;
                 0
             }

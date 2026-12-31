@@ -40,6 +40,283 @@ pub mod boot_profile {
     }
 }
 
+pub mod diag_hotspots {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use icicle_cpu::lifter::{BlockExit, BlockKey, Target};
+
+    static OUT_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    static RECORDING: AtomicBool = AtomicBool::new(false);
+
+    thread_local! {
+        static COUNTS: RefCell<HashMap<BlockKey, u64>> = RefCell::new(HashMap::new());
+        static TOTAL_DISPATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        static START_ICOUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    pub fn enabled() -> bool {
+        OUT_PATH
+            .get_or_init(|| std::env::var_os("ALUMINA_DIAG_HOTSPOTS").map(PathBuf::from))
+            .is_some()
+    }
+
+    #[inline(always)]
+    pub fn recording() -> bool {
+        RECORDING.load(Ordering::Relaxed)
+    }
+
+    pub fn start_recording(icount: u64) {
+        if enabled() {
+            START_ICOUNT.with(|c| c.set(icount));
+            RECORDING.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn record(key: BlockKey) {
+        TOTAL_DISPATCHES.with(|c| c.set(c.get() + 1));
+        COUNTS.with(|m| *m.borrow_mut().entry(key).or_insert(0) += 1);
+    }
+
+    fn classify_aarch64(bytes: &[u8]) -> (u64, u64, u64) {
+        let mut insns = 0u64;
+        let mut mem = 0u64;
+        let mut stack = 0u64;
+        for chunk in bytes.chunks_exact(4) {
+            let w = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if w == 0 {
+                continue;
+            }
+            insns += 1;
+            if ((w >> 25) & 0x5) == 0x4 {
+                mem += 1;
+                // Exclude LDR (literal) which has no base register Rn.
+                if (w & 0x3b00_0000) != 0x1800_0000 {
+                    let rn = (w >> 5) & 31;
+                    if rn == 31 || rn == 29 {
+                        stack += 1;
+                    }
+                }
+            }
+        }
+        (insns, mem, stack)
+    }
+
+    pub fn dump(cpu: &icicle_cpu::Cpu, lifts: &crate::SharedLifts, total_icount: u64) {
+        let Some(path) = OUT_PATH
+            .get_or_init(|| std::env::var_os("ALUMINA_DIAG_HOTSPOTS").map(PathBuf::from))
+            .as_ref()
+        else {
+            return;
+        };
+        RECORDING.store(false, Ordering::Relaxed);
+        let start_ic = START_ICOUNT.with(|c| c.get());
+        let icount = total_icount.saturating_sub(start_ic);
+        let total_dispatches = TOTAL_DISPATCHES.with(|c| c.get());
+        let mut entries: Vec<(BlockKey, u64)> =
+            COUNTS.with(|m| m.borrow().iter().map(|(&k, &v)| (k, v)).collect());
+        entries.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+
+        let mut cum = 0u64;
+        let mut cov_50 = 0usize;
+        let mut cov_80 = 0usize;
+        let mut cov_90 = 0usize;
+        let mut cov_95 = 0usize;
+        let mut cov_99 = 0usize;
+        for (i, &(_, c)) in entries.iter().enumerate() {
+            cum += c;
+            let pct = cum as f64 / total_dispatches.max(1) as f64;
+            if cov_50 == 0 && pct >= 0.50 { cov_50 = i + 1; }
+            if cov_80 == 0 && pct >= 0.80 { cov_80 = i + 1; }
+            if cov_90 == 0 && pct >= 0.90 { cov_90 = i + 1; }
+            if cov_95 == 0 && pct >= 0.95 { cov_95 = i + 1; }
+            if cov_99 == 0 && pct >= 0.99 { cov_99 = i + 1; }
+        }
+
+        // Classify dynamic exits and gather Top-2000 materialized block groups from SharedLifts.
+        let mut exit_jump_same_page = 0u64;
+        let mut exit_jump_cross_page = 0u64;
+        let mut exit_jump_indirect = 0u64;
+        let mut exit_branch_same_page = 0u64;
+        let mut exit_branch_cross_page = 0u64;
+        let mut exit_call = 0u64;
+        let mut exit_ret = 0u64;
+        let mut exit_other = 0u64;
+        let mut matched_dispatches = 0u64;
+        let mut weighted_guest_insns = 0u64;
+        let mut top_groups: Vec<(BlockKey, u64, Vec<icicle_cpu::lifter::Block>)> = Vec::new();
+
+        for &(key, count) in &entries {
+            let Some(&ctx) = cpu.arch.isa_mode_context.get(key.isa_mode as usize) else {
+                continue;
+            };
+            let Some(blocks) = lifts.lookup_full_blocks(key.vaddr, ctx) else {
+                continue;
+            };
+            matched_dispatches += count;
+            let group_insns: u64 = blocks.iter().map(|b| u64::from(b.num_instructions)).sum();
+            weighted_guest_insns += count * group_insns;
+            let page = key.vaddr >> 12;
+            // Classify exits of blocks in the group (external exits).
+            let mut classified = false;
+            for b in &blocks {
+                match b.exit {
+                    BlockExit::Jump { target: Target::External(pcode::Value::Const(t, _)) } => {
+                        if (t >> 12) == page { exit_jump_same_page += count; } else { exit_jump_cross_page += count; }
+                        classified = true;
+                        break;
+                    }
+                    BlockExit::Jump { target: Target::External(_) } => {
+                        exit_jump_indirect += count;
+                        classified = true;
+                        break;
+                    }
+                    BlockExit::Branch { target, fallthrough, .. } => {
+                        let same = |t: Target| match t {
+                            Target::External(pcode::Value::Const(a, _)) => (a >> 12) == page,
+                            Target::Internal(_) => true,
+                            _ => false,
+                        };
+                        if matches!(target, Target::External(_)) || matches!(fallthrough, Target::External(_)) {
+                            if same(target) && same(fallthrough) {
+                                exit_branch_same_page += count;
+                            } else {
+                                exit_branch_cross_page += count;
+                            }
+                            classified = true;
+                            break;
+                        }
+                    }
+                    BlockExit::Call { .. } => {
+                        exit_call += count;
+                        classified = true;
+                        break;
+                    }
+                    BlockExit::Return { .. } => {
+                        exit_ret += count;
+                        classified = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if !classified {
+                exit_other += count;
+            }
+            if top_groups.len() < 2000 {
+                top_groups.push((key, count, blocks));
+            }
+        }
+
+        let mut report = String::new();
+        use std::fmt::Write;
+        let _ = writeln!(report, "=== DYNAMIC DISPATCH & HOTSPOT PROFILE ===");
+        let _ = writeln!(
+            report,
+            "interactive_icount={icount} total_dispatches={total_dispatches} avg_guest_insns_per_dispatch={:.2} unique_blocks={}",
+            icount as f64 / total_dispatches.max(1) as f64,
+            entries.len()
+        );
+        let _ = writeln!(
+            report,
+            "coverage_blocks: 50%={cov_50} 80%={cov_80} 90%={cov_90} 95%={cov_95} 99%={cov_99}"
+        );
+        let md = matched_dispatches.max(1) as f64;
+        let _ = writeln!(
+            report,
+            "matched_shared_dispatches={matched_dispatches} ({:.1}%) avg_group_insns_weighted={:.2}",
+            matched_dispatches as f64 * 100.0 / total_dispatches.max(1) as f64,
+            weighted_guest_insns as f64 / md
+        );
+        let _ = writeln!(
+            report,
+            "dynamic_exits: jump_same_page={:.1}% jump_cross_page={:.1}% jump_indirect={:.1}% branch_same_page={:.1}% branch_cross_page={:.1}% call={:.1}% ret={:.1}% other={:.1}%",
+            exit_jump_same_page as f64 * 100.0 / md,
+            exit_jump_cross_page as f64 * 100.0 / md,
+            exit_jump_indirect as f64 * 100.0 / md,
+            exit_branch_same_page as f64 * 100.0 / md,
+            exit_branch_cross_page as f64 * 100.0 / md,
+            exit_call as f64 * 100.0 / md,
+            exit_ret as f64 * 100.0 / md,
+            exit_other as f64 * 100.0 / md,
+        );
+
+        let top_dispatches: u64 = top_groups.iter().map(|(_, c, _)| *c).sum();
+        let top_guest_insns: u64 = top_groups
+            .iter()
+            .map(|(_, c, bs)| *c * bs.iter().map(|b| u64::from(b.num_instructions)).sum::<u64>())
+            .sum();
+        let _ = writeln!(
+            report,
+            "\n=== TOP-{} HOT BLOCKS CRANELIFT OPT MATRIX (covers {:.1}% dispatches) ===",
+            top_groups.len(),
+            top_dispatches as f64 * 100.0 / total_dispatches.max(1) as f64
+        );
+        let configs = [
+            ("none+single_pass", "none", "single_pass", true),
+            ("speed+single_pass", "speed", "single_pass", true),
+            ("none+backtracking", "none", "backtracking", true),
+            ("speed+backtracking", "speed", "backtracking", true),
+            ("speed_and_size+backtracking", "speed_and_size", "backtracking", true),
+        ];
+        for (label, opt, alloc, egraphs) in configs {
+            let mut jit = icicle_jit::JIT::new_with_options(cpu, opt, alloc, egraphs, false);
+            let t0 = std::time::Instant::now();
+            let mut total_bytes = 0u64;
+            let mut w_insns = 0u128;
+            let mut w_mem = 0u128;
+            let mut w_stack = 0u128;
+            let mut ok = 0usize;
+            for (_, count, blocks) in &top_groups {
+                if let Ok(code) = jit.prepare_code(blocks) {
+                    ok += 1;
+                    total_bytes += code.bytes().len() as u64;
+                    let (insns, mem, stack) = classify_aarch64(code.bytes());
+                    w_insns += u128::from(*count) * u128::from(insns);
+                    w_mem += u128::from(*count) * u128::from(mem);
+                    w_stack += u128::from(*count) * u128::from(stack);
+                }
+            }
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            unsafe { jit.free() };
+            let td = top_dispatches.max(1) as f64;
+            let tg = top_guest_insns.max(1) as f64;
+            let _ = writeln!(
+                report,
+                "{label:28} | ok={ok:4} | compile={elapsed_ms:7.1}ms ({:.2}ms/blk) | size={:7.1}KB | w_host_insns/blk={:6.1} | w_host/guest={:5.2} | w_mem={:4.1}% | w_sp_x29={:4.1}%",
+                elapsed_ms / ok.max(1) as f64,
+                total_bytes as f64 / 1024.0,
+                w_insns as f64 / td,
+                w_insns as f64 / tg,
+                w_mem as f64 * 100.0 / w_insns.max(1) as f64,
+                w_stack as f64 * 100.0 / w_insns.max(1) as f64,
+            );
+        }
+
+        let _ = writeln!(report, "\n=== TOP-25 HOTTEST BLOCKS ===");
+        for (i, (key, count, blocks)) in top_groups.iter().take(25).enumerate() {
+            let gi: u32 = blocks.iter().map(|b| b.num_instructions).sum();
+            let _ = writeln!(
+                report,
+                "#{:02} pc={:#010x} thumb={} dispatches={:8} ({:5.2}%) guest_insns={:2} blks={}",
+                i + 1,
+                key.vaddr,
+                key.isa_mode,
+                count,
+                *count as f64 * 100.0 / total_dispatches.max(1) as f64,
+                gi,
+                blocks.len()
+            );
+        }
+
+        let _ = std::fs::write(path, &report);
+        eprintln!("{report}");
+    }
+}
+
 pub use shared_lifts::{CompiledCacheEntry,LiftArchive,PreparedLift,SharedLifts};
 pub mod debug;
 pub mod elf_dump;
@@ -76,8 +353,28 @@ use pcode::PcodeDisplay;
 use crate::{cpu::EnvironmentAny, injector::CodeInjectorAny};
 
 const TRACE_EXEC: bool = false;
+static NEXT_VM_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn tier1_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("ALUMINA_DISABLE_TIER1").is_none())
+}
+
+pub fn superblock_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("ALUMINA_ENABLE_SUPERBLOCK")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    })
+}
 
 pub struct Vm {
+    vm_id: u64,
+    code_generation: u64,
+    tier1_cursor: usize,
+    superblock_queued: HashSet<BlockKey>,
+    superblock_count: usize,
     pub cpu: Box<Cpu>,
     pub env: Box<dyn EnvironmentAny>,
     pub lifter: lifter::BlockLifter,
@@ -123,6 +420,9 @@ pub struct Vm {
 
 impl Drop for Vm {
     fn drop(&mut self) {
+        if let Some((_, lifts)) = &self.shared_text {
+            lifts.drop_vm_superblocks(self.vm_id);
+        }
         // Safety: After the Vm instance is destroyed there is no way to access the JIT code.
         unsafe { self.jit.reset() }
     }
@@ -132,6 +432,11 @@ impl Vm {
     pub fn new(cpu: Box<Cpu>, lifter: lifter::BlockLifter) -> Self {
         let jit = icicle_jit::JIT::new(&cpu);
         Self {
+            vm_id: NEXT_VM_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            code_generation: 0,
+            tier1_cursor: 0,
+            superblock_queued: HashSet::new(),
+            superblock_count: 0,
             cpu,
             env: Box::new(()),
             lifter,
@@ -158,6 +463,22 @@ impl Vm {
             recompile_offset: 0,
             snapshots: BTreeMap::new(),
         }
+    }
+
+    /// Replace this VM's local JIT backend with an optimizing Cranelift configuration
+    /// (`speed` + `backtracking`, without redundant pre-memory register flushes),
+    /// intended for offline precompilation workers.
+    pub fn use_optimizing_jit(&mut self) {
+        let mut new_jit = icicle_jit::JIT::new_with_translator_options(
+            &self.cpu,
+            "speed",
+            "backtracking",
+            true,
+            false,
+            false,
+        );
+        std::mem::swap(&mut self.jit, &mut new_jit);
+        unsafe { new_jit.free() };
     }
 
     /// Marks `range` as text that other VMs using `lifts` map at the same addresses, so lifted
@@ -655,16 +976,26 @@ impl Vm {
 
         self.cpu.update_jit_context();
 
+        self.apply_async_tiers();
+
         let mut next_addr = self.cpu.read_pc();
         if TRACE_EXEC {
             print_jit_enter(self, next_addr);
         }
+        let record_hot = diag_hotspots::recording();
         while self.cpu.exception.code == ExceptionCode::None as u32 {
+            let key = self.get_block_key(next_addr);
+            if record_hot {
+                diag_hotspots::record(key);
+            }
             let (jit_func, block_base) =
-                match self.jit.lookup_fast(self.get_block_key(next_addr)) {
-                    Some(found) => {
+                match self.jit.lookup_fast(key) {
+                    Some((func, base, promote)) => {
                         self.jit.jit_hit += 1;
-                        found
+                        if promote != 0 {
+                            self.promote_hot_block(key, promote);
+                        }
+                        (func, base)
                     }
                     None => self.get_or_compile_jit_block(next_addr),
                 };
@@ -681,6 +1012,191 @@ impl Vm {
 
         if TRACE_EXEC {
             print_jit_exit(self, next_addr);
+        }
+    }
+
+    fn apply_async_tiers(&mut self) {
+        if !self.injectors.is_empty() || !self.code.breakpoints.is_empty() || self.shared_lifts_disabled {
+            return;
+        }
+        let Some((_, lifts)) = self.shared_text.clone() else {
+            return;
+        };
+        let next_tier = if superblock_enabled() { 1 } else { 2 };
+        lifts.drain_tier1_updates(&mut self.tier1_cursor, |key, cached, func| {
+            if let Some(group) = self.code.map.get(&key)
+                && let Some(local_cached) = self.shared_groups.get(&group.blocks.0)
+                && Rc::ptr_eq(local_cached, cached)
+                && let Ok(base) = u32::try_from(group.blocks.0)
+            {
+                self.jit.upgrade_shared_entry(key, func, base, next_tier);
+            }
+        });
+        let superblocks: Vec<_> = lifts
+            .take_superblocks(self.vm_id)
+            .into_iter()
+            .filter(|sb| sb.code_gen == self.code_generation)
+            .collect();
+        if !superblocks.is_empty() {
+            let mut codes = Vec::with_capacity(superblocks.len());
+            let mut metas = Vec::with_capacity(superblocks.len());
+            for sb in superblocks {
+                codes.push(sb.code);
+                metas.push((sb.entries, sb.block_ids));
+            }
+            let funcs = self.jit.link_prepared_batch(codes);
+            for ((entries, block_ids), maybe_func) in metas.into_iter().zip(funcs) {
+                if let Some(func) = maybe_func {
+                    self.jit.install_superblock(&entries, &block_ids, func);
+                }
+            }
+        }
+    }
+
+    #[cold]
+    fn promote_hot_block(&mut self, key: BlockKey, target_tier: u8) {
+        if !self.injectors.is_empty() || !self.code.breakpoints.is_empty() || self.shared_lifts_disabled {
+            return;
+        }
+        if target_tier == 1 && tier1_enabled() {
+            let Some((_, lifts)) = self.shared_text.as_ref() else {
+                return;
+            };
+            let Some(group) = self.code.map.get(&key) else {
+                return;
+            };
+            let Some(cached) = self.shared_groups.get(&group.blocks.0) else {
+                return;
+            };
+            let Some(&ctx) = self.cpu.arch.isa_mode_context.get(key.isa_mode as usize) else {
+                return;
+            };
+            if cached.is_tier1() {
+                if let Some(func) = cached.native(&self.cpu, &self.code.blocks[group.range()], group.blocks.0, false, true)
+                    && let Ok(base) = u32::try_from(group.blocks.0)
+                {
+                    let next_tier = if superblock_enabled() { 1 } else { 2 };
+                    self.jit.upgrade_shared_entry(key, func, base, next_tier);
+                }
+            } else {
+                lifts.enqueue_tier1(key, ctx, cached);
+            }
+        } else if target_tier == 2 && superblock_enabled() {
+            self.enqueue_superblock_for(key);
+        }
+    }
+
+    #[cold]
+    fn enqueue_superblock_for(&mut self, root_key: BlockKey) {
+        const MAX_SUPERBLOCK_GROUPS: usize = 12;
+        const MAX_SUPERBLOCK_BLOCKS: usize = 40;
+        const MAX_VM_SUPERBLOCKS: usize = 2048;
+
+        if self.superblock_count >= MAX_VM_SUPERBLOCKS || self.superblock_queued.contains(&root_key) {
+            return;
+        }
+        let Some((_, lifts)) = self.shared_text.clone() else {
+            return;
+        };
+        if lifts.native_override(root_key).is_some() {
+            return;
+        }
+        let Some(&root_group) = self.code.map.get(&root_key) else {
+            return;
+        };
+        let Some(root_block) = self.code.blocks.get(root_group.blocks.0) else {
+            return;
+        };
+        let root_ctx = root_block.context;
+        let page = root_key.vaddr >> 12;
+
+        let mut visited: HashSet<BlockKey> = HashSet::new();
+        let mut queue: std::collections::VecDeque<BlockKey> = std::collections::VecDeque::new();
+        let mut ordered_groups: Vec<(BlockKey, lifter::BlockGroup)> = Vec::new();
+        let mut total_blocks = 0usize;
+        let mut has_cycle = false;
+
+        visited.insert(root_key);
+        queue.push_back(root_key);
+
+        while let Some(cur_key) = queue.pop_front() {
+            if ordered_groups.len() >= MAX_SUPERBLOCK_GROUPS {
+                break;
+            }
+            if lifts.native_override(cur_key).is_some() {
+                continue;
+            }
+            let Some(&group) = self.code.map.get(&cur_key) else {
+                continue;
+            };
+            let group_len = group.blocks.1.saturating_sub(group.blocks.0);
+            if group_len == 0 || total_blocks + group_len > MAX_SUPERBLOCK_BLOCKS {
+                continue;
+            }
+            let Some(first_block) = self.code.blocks.get(group.blocks.0) else {
+                continue;
+            };
+            if first_block.entry != Some(cur_key) || first_block.context != root_ctx {
+                continue;
+            }
+            if self.code.blocks[group.range()].iter().any(|b| b.breakpoints > 0) {
+                continue;
+            }
+            ordered_groups.push((cur_key, group));
+            total_blocks += group_len;
+
+            for block in &self.code.blocks[group.range()] {
+                let mut push_ext = |t: &lifter::Target| {
+                    if let &Target::External(pcode::Value::Const(vaddr, _)) = t {
+                        if (vaddr >> 12) == page {
+                            let next_key = BlockKey { vaddr, isa_mode: root_key.isa_mode };
+                            if visited.insert(next_key) {
+                                queue.push_back(next_key);
+                            } else {
+                                has_cycle = true;
+                            }
+                        }
+                    }
+                };
+                match &block.exit {
+                    lifter::BlockExit::Jump { target } => push_ext(target),
+                    lifter::BlockExit::Branch { target, fallthrough, .. } => {
+                        push_ext(target);
+                        push_ext(fallthrough);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let allow_acyclic = std::env::var_os("ALUMINA_SB_ACYCLIC").is_some();
+        if ordered_groups.len() < 2 || (!has_cycle && !allow_acyclic) {
+            return;
+        }
+
+        let mut entries = Vec::with_capacity(ordered_groups.len());
+        let mut block_ids = Vec::with_capacity(total_blocks);
+        let mut blocks = Vec::with_capacity(total_blocks);
+        for (entry_key, group) in &ordered_groups {
+            entries.push(*entry_key);
+            for id in group.range() {
+                self.ensure_block_pcode(id);
+                block_ids.push(id);
+                blocks.push((id, self.code.blocks[id].clone()));
+            }
+        }
+
+        if lifts.enqueue_superblock(
+            self.vm_id,
+            self.code_generation,
+            entries.clone(),
+            block_ids,
+            blocks,
+        ) {
+            self.superblock_count += 1;
+            for entry in entries {
+                self.superblock_queued.insert(entry);
+            }
         }
     }
 
@@ -750,6 +1266,9 @@ impl Vm {
         // A compiled group may chain to another group on the same page. Clear
         // local native entries and keep ids unique for suspended CPU snapshots.
         self.jit.clear();
+        self.code_generation = self.code_generation.wrapping_add(1);
+        self.superblock_queued.clear();
+        self.superblock_count = 0;
     }
 
     pub fn reset(&mut self) {
@@ -762,6 +1281,9 @@ impl Vm {
         self.jit.clear();
         self.shared_groups.clear();
         self.prev_isa_mode = u8::MAX;
+        self.code_generation = self.code_generation.wrapping_add(1);
+        self.superblock_queued.clear();
+        self.superblock_count = 0;
     }
 
     pub fn get_block_info(&self, addr: u64) -> Option<cpu::lifter::BlockInfoRef<'_>> {
@@ -1046,8 +1568,17 @@ impl Vm {
         if !compile {
             self.shared_jit_reuses += 1;
         }
+        let tier = if cached.is_tier1() {
+            if superblock_enabled() { 1 } else { 2 }
+        } else if tier1_enabled() {
+            0
+        } else if superblock_enabled() {
+            1
+        } else {
+            2
+        };
         // `shared_groups` retains the code owner until the local JIT entries are cleared.
-        unsafe { self.jit.install_shared(key, func, base, group.range()) };
+        unsafe { self.jit.install_shared_tiered(key, func, base, group.range(), tier) };
         Some((func, u64::from(base)))
     }
 
@@ -1061,7 +1592,7 @@ impl Vm {
         let Some(&ctx) = self.cpu.arch.isa_mode_context.get(key.isa_mode as usize) else {
             return;
         };
-        lifts.enqueue_async(key.vaddr, ctx, cached);
+        lifts.enqueue_async(key, ctx, cached);
     }
 
     pub fn should_recompile(&self) -> bool {

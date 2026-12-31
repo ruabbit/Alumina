@@ -726,6 +726,8 @@ impl LiftArchive {
                 saved_native: Default::default(),
                 async_queued: Cell::new(false),
                 compile_failed: Cell::new(false),
+                tier1: Cell::new(false),
+                tier1_queued: Cell::new(false),
             });
         }
         let record: FastRecord = bincode::DefaultOptions::new()
@@ -753,6 +755,8 @@ impl LiftArchive {
             saved_native: Default::default(),
             async_queued: Cell::new(false),
             compile_failed: Cell::new(false),
+            tier1: Cell::new(false),
+            tier1_queued: Cell::new(false),
         })
     }
     /// Rebuild portable translations using only the recorded instruction bytes,

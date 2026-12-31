@@ -51,22 +51,63 @@ pub(crate) struct RuntimeFunctions {
     pub hook_signature: Signature,
 }
 
+enum TargetSource<'a> {
+    Indexed {
+        blocks: &'a [IcicleBlock],
+        targets: &'a [usize],
+    },
+    Explicit(&'a [(usize, IcicleBlock)]),
+}
+
 pub struct CompilationTarget<'a> {
-    pub blocks: &'a [IcicleBlock],
-    pub targets: &'a [usize],
+    source: TargetSource<'a>,
+}
+
+pub(crate) struct TargetIter<'a> {
+    source: &'a TargetSource<'a>,
+    idx: usize,
+}
+
+impl<'a> Iterator for TargetIter<'a> {
+    type Item = (usize, &'a IcicleBlock);
+    fn next(&mut self) -> Option<Self::Item> {
+        let out = match self.source {
+            TargetSource::Indexed { blocks, targets } => {
+                let id = *targets.get(self.idx)?;
+                (id, &blocks[id])
+            }
+            TargetSource::Explicit(pairs) => {
+                let (id, block) = pairs.get(self.idx)?;
+                (*id, block)
+            }
+        };
+        self.idx += 1;
+        Some(out)
+    }
 }
 
 impl<'a> CompilationTarget<'a> {
     pub fn new(blocks: &'a [IcicleBlock], targets: &'a [usize]) -> Self {
-        Self { blocks, targets }
+        Self {
+            source: TargetSource::Indexed { blocks, targets },
+        }
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, &IcicleBlock)> {
-        self.targets.iter().copied().map(|id| (id, &self.blocks[id]))
+    pub fn from_pairs(pairs: &'a [(usize, IcicleBlock)]) -> Self {
+        Self {
+            source: TargetSource::Explicit(pairs),
+        }
     }
 
-    pub(crate) fn entry_points(&self) -> impl Iterator<Item = BlockKey> + '_ {
-        self.targets.iter().copied().filter_map(|id| self.blocks[id].entry)
+    pub(crate) fn iter(&'a self) -> TargetIter<'a> {
+        TargetIter {
+            source: &self.source,
+            idx: 0,
+        }
+    }
+
+    pub(crate) fn entry_points(&'a self) -> impl Iterator<Item = BlockKey> + 'a {
+        self.iter().filter_map(|(_, b)| b.entry)
     }
 }
 
@@ -80,6 +121,12 @@ pub struct PreparedCode {
     bytes: Vec<u8>,
     alignment: u64,
     relocs: Vec<cranelift_module::ModuleReloc>,
+}
+
+impl PreparedCode {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 pub struct JIT {
@@ -122,10 +169,12 @@ pub struct JIT {
     /// compiled by this JIT are absent and use a base of zero.
     entry_base: HashMap<BlockKey, u32>,
 
-    /// The JIT functions (with generation and block-id base) for each address that are currently
-    /// active.
-    active: Box<[(BlockKey, JitFunction, u32, u32); FAST_LOOKUP_TABLE_SIZE]>,
-    generation:u32,
+    /// Optimization tier for entries in [entry_points]: 0=Tier-0, 1=Tier-1 shared, 2=Tier-2/terminal.
+    entry_tier: HashMap<BlockKey, u8>,
+
+    /// Direct-mapped fast lookup table for JIT functions (32 bytes per entry).
+    active: Box<[FastEntry; FAST_LOOKUP_TABLE_SIZE]>,
+    generation: u32,
 
     /// Keeps track of the guest entry points of all code compiled by the JIT.
     compiled: Vec<Vec<BlockKey>>,
@@ -143,20 +192,73 @@ pub struct JIT {
 /// Default address to fill the fast lookup table with which does not match any valid address (this
 /// will normally be in a `hole' in memory). The bottom bits are randomized to catch bugs.
 const INVALID_JUMP_TARGET: u64 = 0x8fff_ffff_45a3_6277;
+const TIER1_PROMOTE_HITS: u16 = 12;
+const TIER2_PROMOTE_HITS: u16 = 128;
 
-const INITIAL_LOOKUP_TABLE_VALUE: (BlockKey, JitFunction, u32, u32) =
-    (BlockKey{vaddr:INVALID_JUMP_TARGET,isa_mode:0},runtime::bad_lookup_error,0,0);
+#[derive(Clone, Copy)]
+struct FastEntry {
+    vaddr: u64,
+    entry: JitFunction,
+    generation: u32,
+    base: u32,
+    isa_mode: u8,
+    tier: u8,
+    hits: u16,
+}
+
+const INITIAL_LOOKUP_TABLE_VALUE: FastEntry = FastEntry {
+    vaddr: INVALID_JUMP_TARGET,
+    entry: runtime::bad_lookup_error,
+    generation: 0,
+    base: 0,
+    isa_mode: 0,
+    tier: 2,
+    hits: 0,
+};
 
 impl JIT {
     pub fn new(cpu: &icicle_cpu::Cpu) -> Self { Self::new_for_image(cpu, false) }
     pub fn new_for_image(cpu: &icicle_cpu::Cpu, portable: bool) -> Self {
+        let opt_level = if portable {
+            "speed".to_owned()
+        } else {
+            std::env::var("OPT_LEVEL").unwrap_or_else(|_| "none".to_string())
+        };
+        let allocator = if portable { "backtracking" } else { "single_pass" };
+        let use_egraphs = std::env::var("CRANELIFT_USE_EGRAPHS")
+            .ok()
+            .map_or(true, |v| v != "false" && v != "0");
+        Self::new_with_options(cpu, &opt_level, allocator, use_egraphs, portable)
+    }
+    pub fn new_with_options(
+        cpu: &icicle_cpu::Cpu,
+        opt_level: &str,
+        allocator: &str,
+        use_egraphs: bool,
+        portable: bool,
+    ) -> Self {
+        Self::new_with_translator_options(cpu, opt_level, allocator, use_egraphs, portable, true)
+    }
+
+    pub fn new_with_translator_options(
+        cpu: &icicle_cpu::Cpu,
+        opt_level: &str,
+        allocator: &str,
+        use_egraphs: bool,
+        portable: bool,
+        flush_before_mem: bool,
+    ) -> Self {
         let endianness = match cpu.arch.sleigh.big_endian {
             false => Endianness::Little,
             true => Endianness::Big,
         };
 
-        let (module, functions) = init_module(endianness, portable);
+        let (module, functions) =
+            init_module_with_options(endianness, opt_level, allocator, use_egraphs, portable);
         let mut translator_ctx = TranslatorCtx::new(&cpu);
+        if !flush_before_mem {
+            translator_ctx.flags.remove(TranslatorFlags::FLUSH_BEFORE_MEM);
+        }
         if std::env::var_os("ICICLE_ALWAYS_FLUSH_VARS").is_some() {
             translator_ctx.flags.set(TranslatorFlags::ALWAYS_FLUSH_VARS, true);
         }
@@ -193,6 +295,7 @@ impl JIT {
             compiled: vec![],
             entry_points: HashMap::new(),
             entry_base: HashMap::new(),
+            entry_tier: HashMap::new(),
             block_mapping: HashMap::new(),
             dead: 0,
             declared_functions: vec![],
@@ -207,6 +310,7 @@ impl JIT {
         self.compiled.clear();
         self.entry_points.clear();
         self.entry_base.clear();
+        self.entry_tier.clear();
         self.block_mapping.clear();
         self.dead = 0;
         self.declared_functions.clear();
@@ -254,6 +358,7 @@ impl JIT {
                 self.active[Self::lookup_key(entry.vaddr)] = INITIAL_LOOKUP_TABLE_VALUE;
                 self.entry_points.remove(&entry);
                 self.entry_base.remove(&entry);
+                self.entry_tier.remove(&entry);
                 self.dead += 1;
             }
         }
@@ -265,9 +370,24 @@ impl JIT {
     }
 
     #[inline(always)]
-    pub fn lookup_fast(&self, key: BlockKey) -> Option<(JitFunction, u64)> {
-        let (cached, entry, generation, base) = self.active[Self::lookup_key(key.vaddr)];
-        if generation==self.generation && cached==key { Some((entry, base as u64)) } else { None }
+    pub fn lookup_fast(&mut self, key: BlockKey) -> Option<(JitFunction, u64, u8)> {
+        let slot = &mut self.active[Self::lookup_key(key.vaddr)];
+        if slot.generation == self.generation && slot.vaddr == key.vaddr && u64::from(slot.isa_mode) == key.isa_mode {
+            let entry = slot.entry;
+            let base = slot.base as u64;
+            if slot.tier >= 2 {
+                return Some((entry, base, 0));
+            }
+            if slot.hits > 1 {
+                slot.hits -= 1;
+                return Some((entry, base, 0));
+            }
+            let promote = slot.tier + 1;
+            slot.tier = 2;
+            slot.hits = 0;
+            return Some((entry, base, promote));
+        }
+        None
     }
 
     /// The block-id base that must be passed when calling the entry point registered for `key`.
@@ -275,9 +395,31 @@ impl JIT {
         self.entry_base.get(&key).map_or(0, |base| *base as u64)
     }
 
+    pub fn entry_tier(&self, key: BlockKey) -> u8 {
+        self.entry_tier.get(&key).copied().unwrap_or(2)
+    }
+
     pub fn add_fast_lookup(&mut self, key: BlockKey, entry: JitFunction) {
+        let tier = self.entry_tier(key);
+        self.add_fast_lookup_tiered(key, entry, tier);
+    }
+
+    pub fn add_fast_lookup_tiered(&mut self, key: BlockKey, entry: JitFunction, tier: u8) {
         let base = self.entry_base.get(&key).copied().unwrap_or(0);
-        self.active[Self::lookup_key(key.vaddr)] = (key, entry, self.generation, base);
+        let hits = match tier {
+            0 => TIER1_PROMOTE_HITS,
+            1 => TIER2_PROMOTE_HITS,
+            _ => 0,
+        };
+        self.active[Self::lookup_key(key.vaddr)] = FastEntry {
+            vaddr: key.vaddr,
+            entry,
+            generation: self.generation,
+            base,
+            isa_mode: key.isa_mode as u8,
+            tier,
+            hits,
+        };
     }
 
     pub fn remove_fast_lookup(&mut self, addr: u64) {
@@ -300,12 +442,13 @@ impl JIT {
             }
             // Code compiled here embeds this VM's block ids.
             self.entry_base.remove(&entry);
-            self.add_fast_lookup(entry,jit_fn);
+            self.entry_tier.insert(entry, 2);
+            self.add_fast_lookup_tiered(entry, jit_fn, 2);
         }
         let group_id = self.compiled.len();
         self.compiled.push(target.entry_points().collect());
 
-        for &block_id in target.targets {
+        for (block_id, _) in target.iter() {
             self.block_mapping.insert(block_id, group_id);
         }
 
@@ -341,15 +484,57 @@ impl JIT {
         base: u32,
         blocks: std::ops::Range<usize>,
     ) {
+        unsafe { self.install_shared_tiered(entry, func, base, blocks, 2) };
+    }
+
+    pub unsafe fn install_shared_tiered(
+        &mut self,
+        entry: BlockKey,
+        func: JitFunction,
+        base: u32,
+        blocks: std::ops::Range<usize>,
+        tier: u8,
+    ) {
         if self.entry_points.insert(entry, func).is_some() {
             self.dead += 1;
         }
         self.entry_base.insert(entry, base);
-        self.add_fast_lookup(entry, func);
+        self.entry_tier.insert(entry, tier);
+        self.add_fast_lookup_tiered(entry, func, tier);
 
         let group_id = self.compiled.len();
         self.compiled.push(vec![entry]);
         for block_id in blocks {
+            self.block_mapping.insert(block_id, group_id);
+        }
+    }
+
+    /// Upgrade an already-installed shared entry from a lower tier (e.g. Tier-0 -> Tier-1)
+    /// without overwriting a Tier-2 superblock.
+    pub fn upgrade_shared_entry(&mut self, entry: BlockKey, func: JitFunction, base: u32, tier: u8) {
+        let Some(&cur_tier) = self.entry_tier.get(&entry) else {
+            return;
+        };
+        if cur_tier >= tier {
+            return;
+        }
+        self.entry_points.insert(entry, func);
+        self.entry_base.insert(entry, base);
+        self.entry_tier.insert(entry, tier);
+        self.add_fast_lookup_tiered(entry, func, tier);
+    }
+
+    /// Install a VM-local superblock (block_base = 0) covering multiple entry points and block IDs.
+    pub fn install_superblock(&mut self, entries: &[BlockKey], block_ids: &[usize], func: JitFunction) {
+        let group_id = self.compiled.len();
+        self.compiled.push(entries.to_vec());
+        for &entry in entries {
+            self.entry_points.insert(entry, func);
+            self.entry_base.remove(&entry);
+            self.entry_tier.insert(entry, 2);
+            self.add_fast_lookup_tiered(entry, func, 2);
+        }
+        for &block_id in block_ids {
             self.block_mapping.insert(block_id, group_id);
         }
     }
@@ -411,7 +596,15 @@ impl JIT {
 
     pub fn prepare_code(&mut self, blocks: &[IcicleBlock]) -> ModuleResult<PreparedCode> {
         let ids: Vec<_> = (0..blocks.len()).collect();
-        self.translate_target(&CompilationTarget::new(blocks, &ids), false);
+        self.prepare_target(&CompilationTarget::new(blocks, &ids))
+    }
+
+    pub fn prepare_superblock(&mut self, blocks: &[(usize, IcicleBlock)]) -> ModuleResult<PreparedCode> {
+        self.prepare_target(&CompilationTarget::from_pairs(blocks))
+    }
+
+    fn prepare_target(&mut self, target: &CompilationTarget) -> ModuleResult<PreparedCode> {
+        self.translate_target(target, false);
         self.code_ctx.compile(self.module.isa(), &mut Default::default())?;
         let compiled = self.code_ctx.compiled_code().unwrap();
         let func = &self.code_ctx.func;
@@ -427,6 +620,41 @@ impl JIT {
         self.module.define_function_bytes(func, code.alignment, &code.bytes, &code.relocs)?;
         self.module.finalize_definitions()?;
         Ok(self.get_jit_func(func))
+    }
+
+    /// Link a batch of prepared functions with a single `finalize_definitions()` call,
+    /// amortizing `mprotect` / `icache_invalidate` overhead on Apple Silicon.
+    pub fn link_prepared_batch(&mut self, codes: Vec<PreparedCode>) -> Vec<Option<JitFunction>> {
+        let mut func_ids = Vec::with_capacity(codes.len());
+        let mut any = false;
+        for mut code in codes {
+            let defined = self.module.declare_anonymous_function(&code.signature).and_then(|func| {
+                for r in &mut code.relocs {
+                    if let cranelift_module::ModuleRelocTarget::FunctionOffset(id, _) = &mut r.name {
+                        *id = func;
+                    }
+                }
+                self.module.define_function_bytes(func, code.alignment, &code.bytes, &code.relocs)?;
+                Ok(func)
+            });
+            match defined {
+                Ok(id) => {
+                    any = true;
+                    func_ids.push(Some(id));
+                }
+                Err(_) => func_ids.push(None),
+            }
+        }
+        if !any {
+            return vec![None; func_ids.len()];
+        }
+        if self.module.finalize_definitions().is_err() {
+            return vec![None; func_ids.len()];
+        }
+        func_ids
+            .into_iter()
+            .map(|id| id.map(|f| self.get_jit_func(f)))
+            .collect()
     }
 
     /// Translate the pending blocks to Cranelift IR function, and define it in the module.
@@ -525,6 +753,25 @@ impl JIT {
 }
 
 fn init_module(endianness: Endianness, portable: bool) -> (JITModule, RuntimeFunctions) {
+    let opt_level = if portable {
+        "speed".to_owned()
+    } else {
+        std::env::var("OPT_LEVEL").unwrap_or_else(|_| "none".to_string())
+    };
+    let allocator = if portable { "backtracking" } else { "single_pass" };
+    let use_egraphs = std::env::var("CRANELIFT_USE_EGRAPHS")
+        .ok()
+        .map_or(true, |v| v != "false" && v != "0");
+    init_module_with_options(endianness, &opt_level, allocator, use_egraphs, portable)
+}
+
+fn init_module_with_options(
+    endianness: Endianness,
+    opt_level: &str,
+    allocator: &str,
+    use_egraphs: bool,
+    portable: bool,
+) -> (JITModule, RuntimeFunctions) {
     let mut flag_builder = cranelift_codegen::settings::builder();
 
     // We will never relocate the JITed code, so we don't use position-independent-code to avoid
@@ -542,17 +789,10 @@ fn init_module(endianness: Endianness, portable: bool) -> (JITModule, RuntimeFun
         flag_builder.set("enable_verifier", "false").unwrap();
     }
 
-    let opt_level = if portable { "speed".to_owned() } else { std::env::var("OPT_LEVEL").unwrap_or_else(|_| "none".to_string()) };
-    flag_builder.set("opt_level", &opt_level).unwrap();
-    // Offline compilation can spend time reducing register spills in frequently reused native code.
-    let allocator = if portable { "backtracking" } else { "single_pass" };
+    flag_builder.set("opt_level", opt_level).unwrap();
     flag_builder.set("regalloc_algorithm", allocator).unwrap();
-
-    // Enable e-graph optimizations in Cranelift
-    //
-    // Note: default is true.
-    if let Ok(value) = std::env::var("CRANELIFT_USE_EGRAPHS") {
-        flag_builder.set("use_egraphs", &value).unwrap();
+    if !use_egraphs {
+        let _ = flag_builder.set("use_egraphs", "false");
     }
 
     let flags = settings::Flags::new(flag_builder);

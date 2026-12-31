@@ -257,6 +257,18 @@ impl EguiMq {
         });
     }
 
+    /// Forward pixel/point-unit scroll deltas (e.g. macOS `scrollingDeltaX/Y`).
+    pub fn mouse_wheel_points(&mut self, dx: f32, dy: f32) {
+        let delta = egui::vec2(dx, dy);
+        let modifiers = self.egui_input.modifiers;
+
+        self.egui_input.events.push(egui::Event::MouseWheel {
+            modifiers,
+            unit: egui::MouseWheelUnit::Point,
+            delta,
+        });
+    }
+
     /// Call from your [`miniquad::EventHandler`].
     pub fn mouse_button_down_event(&mut self, mb: mq::MouseButton, x: f32, y: f32) {
         let pos = egui::pos2(

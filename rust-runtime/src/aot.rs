@@ -857,6 +857,7 @@ fn compile_learned(
             .map(|_| {
                 scope.spawn(|| -> Result<Vec<CompiledCacheEntry>> {
                     let mut vm = template.instantiate(config)?;
+                    vm.use_optimizing_jit();
                     crate::neon::install(&mut vm);
                     crate::armv7s::install(&mut vm);
                     let mut out = Vec::new();
@@ -1013,6 +1014,7 @@ fn compile_targets(
                                 let needs_init = bin_vm.as_ref().is_none_or(|(id, _, _)| *id != *target);
                                 if needs_init {
                                     let mut vm = template.instantiate(&config)?;
+                                    vm.use_optimizing_jit();
                                     crate::neon::install(&mut vm);
                                     crate::armv7s::install(&mut vm);
                                     let lifts = SharedLifts::default();
@@ -1082,6 +1084,7 @@ fn compile_targets(
                                 let t = &targets[*target];
                                 if shared_vm.is_none() {
                                     let mut vm = template.instantiate(&config)?;
+                                    vm.use_optimizing_jit();
                                     crate::neon::install(&mut vm);
                                     crate::armv7s::install(&mut vm);
                                     vm.cpu.mem.set_capacity(65536);

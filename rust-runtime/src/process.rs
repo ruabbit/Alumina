@@ -45,6 +45,7 @@ pub struct ProcessFields {
     pub nice: std::rc::Rc<std::cell::Cell<i32>>,
     pub background: std::rc::Rc<std::cell::Cell<bool>>,
     pub dirty: std::rc::Rc<std::cell::Cell<u32>>,
+    pub controlling_tty: Option<u32>,
 }
 impl Process {
     pub fn new(init: bool) -> Self {
@@ -79,6 +80,7 @@ impl Process {
             nice: Default::default(),
             background: Default::default(),
             dirty: Default::default(),
+            controlling_tty: None,
         }))
     }
 }
@@ -95,6 +97,7 @@ impl ProcessFields {
         }
         self.group = self.pid;
         self.session = self.pid;
+        self.controlling_tty = None;
         Ok(self.pid)
     }
     pub fn suspended(&self) -> bool {
@@ -374,6 +377,10 @@ pub struct World {
     pub modem_pri: std::cell::Cell<Option<(u8, u8, u16)>>,
     pub n94_boot:bool,
     pub inet:RefCell<BTreeMap<(u32,u32,u16),std::rc::Weak<crate::files::OpenFile>>>,
+    pub port_forwards: RefCell<crate::port_forward::PortForwarder>,
+    pub gdb_enabled: Cell<bool>,
+    pub gdb: RefCell<Option<crate::gdb_rsp::GdbStub>>,
+    pub ptys: RefCell<crate::pty::PtyTable>,
     pub gl_exports:std::cell::OnceCell<Vec<crate::gli::ExportSite>>,
     pub native_accel: std::cell::OnceCell<Vec<(icicle_vm::cpu::lifter::BlockKey, icicle_vm::JitFunction)>>,
     pub display: std::cell::RefCell<crate::display::Display>,
@@ -433,6 +440,10 @@ impl Default for World {
             calendar_notifications: Default::default(),
             package_extensions: Default::default(), missing_calls:Default::default(),
             next_pid: Cell::new(100),n94_boot:false,inet:Default::default(),
+            port_forwards: Default::default(),
+            gdb_enabled: Cell::new(false),
+            gdb: RefCell::new(None),
+            ptys: Default::default(),
             gl_exports:Default::default(),
             native_accel: Default::default(),
             display: Default::default(),
@@ -451,6 +462,15 @@ impl Default for World {
             records: Default::default(),
             exits: Default::default(),
         }
+    }
+}
+impl World {
+    pub fn poll_port_forwards(&self) -> usize {
+        let forwards = self.port_forwards.borrow();
+        if forwards.is_empty() {
+            return 0;
+        }
+        forwards.poll(&self.inet.borrow())
     }
 }
 impl Machine {
@@ -549,6 +569,38 @@ impl Machine {
         args: &[String],
         env: &[String],
     ) -> anyhow::Result<()> {
+        // Support POSIX `#!interpreter [optional-arg]` scripts (e.g. `#!/bin/sh`).
+        let mut exec_path = path.to_owned();
+        let mut exec_args: Vec<String> = args.to_vec();
+        if let Ok(raw) = self.pack.file(&exec_path)
+            && raw.starts_with(b"#!")
+        {
+            let first_line = raw[2..]
+                .split(|&b| b == b'\n')
+                .next()
+                .unwrap_or_default();
+            let line = std::str::from_utf8(&first_line[..first_line.len().min(256)])
+                .unwrap_or("")
+                .trim_end_matches('\r')
+                .trim();
+            let mut parts = line.split_whitespace();
+            if let Some(interp) = parts.next() {
+                let resolved = self.pack.resolve(interp)?;
+                let mut new_args = vec![interp.to_owned()];
+                let rest = line[interp.len()..].trim();
+                if !rest.is_empty() {
+                    new_args.push(rest.to_owned());
+                }
+                new_args.push(exec_path.clone());
+                if exec_args.len() > 1 {
+                    new_args.extend_from_slice(&exec_args[1..]);
+                }
+                exec_path = resolved;
+                exec_args = new_args;
+            }
+        }
+        let path = exec_path.as_str();
+        let args = exec_args.as_slice();
         let image_version = self.process.image_version.checked_add(1).context("process image version overflow")?;
         let mut next = Self::from_template(
             self.pack.clone(),

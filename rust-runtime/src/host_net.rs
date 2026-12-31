@@ -44,6 +44,47 @@ pub struct Socket {
     next_poll: [Cell<Option<Instant>>; 2],
 }
 impl Socket {
+    pub(crate) fn from_accepted(stream: std::net::TcpStream) -> std::result::Result<Self, u32> {
+        let fd: OwnedFd = stream.into();
+        let raw = fd.as_raw_fd();
+        unsafe {
+            zero(libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC))?;
+            zero(libc::fcntl(raw, libc::F_SETFL, libc::O_NONBLOCK))?;
+            let on = 1i32;
+            zero(libc::setsockopt(
+                raw,
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&on as *const i32).cast(),
+                4,
+            ))?;
+            let _ = libc::setsockopt(
+                raw,
+                libc::IPPROTO_TCP,
+                libc::TCP_NODELAY,
+                (&on as *const i32).cast(),
+                4,
+            );
+        }
+        Ok(Self {
+            fd,
+            connecting: false.into(),
+            next_poll: Default::default(),
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn raw_fd(&self) -> std::os::fd::RawFd {
+        self.fd.as_raw_fd()
+    }
+    pub(crate) fn poll_revents(&self, events: i16) -> i16 {
+        let mut p = libc::pollfd {
+            fd: self.fd.as_raw_fd(),
+            events,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut p, 1, 0) };
+        if rc > 0 { p.revents } else { 0 }
+    }
     fn open(family: u32, kind: u32) -> std::result::Result<Self, u32> {
         unsafe {
             let fd = libc::socket(family as i32, kind as i32, 0);
@@ -284,6 +325,25 @@ impl Machine {
             s.options.borrow_mut().insert((b, c), value);
             return Ok(Some(success(0)));
         }
+        if id == 105 && s.host.borrow().is_some() {
+            if e > 4096 {
+                return Ok(Some(fail(22)));
+            }
+            let Ok(value) = self.read(d, e as usize) else {
+                return Ok(Some(fail(14)));
+            };
+            // Forward safe TCP/socket tuning options (SO_KEEPALIVE, SO_REUSEADDR, TCP_NODELAY) to host.
+            let forward = matches!(
+                (b as i32, c as i32),
+                (libc::SOL_SOCKET, libc::SO_KEEPALIVE | libc::SO_REUSEADDR | libc::SO_SNDBUF | libc::SO_RCVBUF)
+                    | (libc::IPPROTO_TCP, libc::TCP_NODELAY)
+            );
+            if forward && let Some(h) = s.host.borrow().as_ref() {
+                let _ = h.configure(b, c, &value);
+            }
+            s.options.borrow_mut().insert((b, c), value);
+            return Ok(Some(success(0)));
+        }
         if s.host.borrow().is_none() {
             if ptr == 0 || !(connecting || (send && s.socket_type == 2)) {
                 return Ok(None);
@@ -346,6 +406,15 @@ impl Machine {
                 }
             };
             if rc < 0 {
+                let fallback = if id == 31 {
+                    s.inet.peer.borrow().clone()
+                } else {
+                    s.inet.local.borrow().clone()
+                };
+                if !fallback.is_empty() {
+                    self.put_sockaddr(b, c, &fallback)?;
+                    return Ok(Some(success(0)));
+                }
                 return Ok(Some(fail(error())));
             }
             if id == 32 && name[1] == 2 && name[4..8] != [0; 4] {

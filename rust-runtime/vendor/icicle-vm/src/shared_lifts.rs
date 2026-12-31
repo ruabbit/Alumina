@@ -36,20 +36,53 @@ struct Inner {
     fallback_hits: Cell<u64>,
     native_overrides: RefCell<HashMap<BlockKey, icicle_jit::JitFunction>>,
     async_pool: RefCell<Option<AsyncCompilePool>>,
+    pending_tier1: RefCell<Vec<(BlockKey, Rc<CachedGroup>, icicle_jit::PreparedCode)>>,
+    last_tier1_link: Cell<Option<std::time::Instant>>,
+    tier1_updates: RefCell<Vec<(BlockKey, Rc<CachedGroup>, icicle_jit::JitFunction)>>,
+    superblock_results: RefCell<HashMap<u64, Vec<SuperblockCompiled>>>,
+    tier1_compiled: Cell<usize>,
+    superblocks_compiled: Cell<usize>,
 }
 
-struct CompileJob {
-    addr: u64,
-    ctx: u64,
-    source: Vec<u8>,
-    blocks: Vec<Block>,
+pub(crate) struct SuperblockCompiled {
+    pub code_gen: u64,
+    pub entries: Vec<BlockKey>,
+    pub block_ids: Vec<usize>,
+    pub code: icicle_jit::PreparedCode,
 }
 
-struct CompileResult {
-    addr: u64,
-    ctx: u64,
-    source: Vec<u8>,
-    code: icicle_jit::PreparedCode,
+enum CompileJob {
+    SharedGroup {
+        key: BlockKey,
+        ctx: u64,
+        source: Vec<u8>,
+        blocks: Vec<Block>,
+        is_tier1: bool,
+    },
+    Superblock {
+        vm_id: u64,
+        code_gen: u64,
+        entries: Vec<BlockKey>,
+        block_ids: Vec<usize>,
+        blocks: Vec<(usize, Block)>,
+    },
+}
+
+enum CompileResult {
+    SharedGroup {
+        key: BlockKey,
+        ctx: u64,
+        source: Vec<u8>,
+        code: icicle_jit::PreparedCode,
+        is_tier1: bool,
+    },
+    Superblock {
+        vm_id: u64,
+        code_gen: u64,
+        entries: Vec<BlockKey>,
+        block_ids: Vec<usize>,
+        code: icicle_jit::PreparedCode,
+    },
 }
 
 struct AsyncCompilePool {
@@ -61,10 +94,11 @@ struct AsyncCompilePool {
 impl AsyncCompilePool {
     fn start(template: Arc<VmTemplate>, config: cpu::Config) -> Self {
         let n = thread::available_parallelism()
-            .map_or(1, usize::from)
+            .map_or(2, usize::from)
             .saturating_sub(2)
-            .clamp(1, 4);
-        let (tx, job_rx) = mpsc::sync_channel::<CompileJob>(1024);
+            .clamp(2, 12);
+        let flush_before_mem = std::env::var_os("ALUMINA_KEEP_FLUSH_BEFORE_MEM").is_some();
+        let (tx, job_rx) = mpsc::sync_channel::<CompileJob>(8192);
         let (res_tx, rx) = mpsc::channel::<CompileResult>();
         let job_rx = Arc::new(Mutex::new(job_rx));
         let config = Arc::new(config);
@@ -80,7 +114,14 @@ impl AsyncCompilePool {
                     let Ok(vm) = template.instantiate(&config) else {
                         return;
                     };
-                    let mut jit = icicle_jit::JIT::new_for_image(&vm.cpu, false);
+                    let mut jit = icicle_jit::JIT::new_with_translator_options(
+                        &vm.cpu,
+                        "speed",
+                        "backtracking",
+                        true,
+                        false,
+                        flush_before_mem,
+                    );
                     drop(vm);
                     loop {
                         let job = {
@@ -92,18 +133,28 @@ impl AsyncCompilePool {
                         let Ok(job) = job else {
                             break;
                         };
-                        if let Ok(code) = jit.prepare_code(&job.blocks) {
-                            if res_tx
-                                .send(CompileResult {
-                                    addr: job.addr,
-                                    ctx: job.ctx,
-                                    source: job.source,
+                        let result = match job {
+                            CompileJob::SharedGroup { key, ctx, source, blocks, is_tier1 } => {
+                                jit.prepare_code(&blocks).ok().map(|code| CompileResult::SharedGroup {
+                                    key,
+                                    ctx,
+                                    source,
+                                    code,
+                                    is_tier1,
+                                })
+                            }
+                            CompileJob::Superblock { vm_id, code_gen, entries, block_ids, blocks } => {
+                                jit.prepare_superblock(&blocks).ok().map(|code| CompileResult::Superblock {
+                                    vm_id,
+                                    code_gen,
+                                    entries,
+                                    block_ids,
                                     code,
                                 })
-                                .is_err()
-                            {
-                                break;
                             }
+                        };
+                        if let Some(res) = result && res_tx.send(res).is_err() {
+                            break;
                         }
                     }
                     unsafe { jit.free() };
@@ -199,6 +250,8 @@ pub(crate) struct CachedGroup {
     saved_native: RefCell<Option<icicle_jit::PreparedCode>>,
     async_queued: Cell<bool>,
     compile_failed: Cell<bool>,
+    tier1: Cell<bool>,
+    tier1_queued: Cell<bool>,
 }
 
 fn map_internal_targets(exit: &mut BlockExit, f: impl Fn(usize) -> usize) {
@@ -268,6 +321,23 @@ impl CachedGroup {
                 }
             }
         }
+    }
+
+    pub(super) fn materialize_full_blocks(&self) -> Vec<Block> {
+        if let Some((ref raw, start, end)) = self.lazy_record {
+            let mut cache = self.materialized.borrow_mut();
+            let full = cache.get_or_insert_with(|| {
+                archive::decode_full_blocks(&raw[start..end]).unwrap_or_default()
+            });
+            if full.len() == self.blocks.len() {
+                return full.clone();
+            }
+        }
+        self.blocks.clone()
+    }
+
+    pub(super) fn is_tier1(&self) -> bool {
+        self.tier1.get()
     }
 
     pub(super) fn block_count(&self) -> usize {
@@ -368,6 +438,7 @@ impl CachedGroup {
                 *self.saved_native.borrow_mut() = Some(code.clone());
                 self.code.dirty_native.set(self.code.dirty_native.get() + 1);
             }
+            self.tier1.set(true);
             jit.link_prepared(code)
         } else if !compile {
             return None;
@@ -477,7 +548,7 @@ impl SharedLifts {
                 }
             }
             Entry::Vacant(slot) => {
-                slot.insert(Versions::new(Rc::new(CachedGroup { native_slot:None, source:item.source, blocks:item.blocks, lazy_record:None, materialized:RefCell::new(None), disassembly:item.disassembly, code:self.0.code.clone(), native:Cell::new(None), prepared:RefCell::new(item.native), saved_native:Default::default(), async_queued:Cell::new(false), compile_failed:Cell::new(false) })));
+                slot.insert(Versions::new(Rc::new(CachedGroup { native_slot:None, source:item.source, blocks:item.blocks, lazy_record:None, materialized:RefCell::new(None), disassembly:item.disassembly, code:self.0.code.clone(), native:Cell::new(None), prepared:RefCell::new(item.native), saved_native:Default::default(), async_queued:Cell::new(false), compile_failed:Cell::new(false), tier1:Cell::new(false), tier1_queued:Cell::new(false) })));
                 self.0.resident.set(self.0.resident.get()+1);
             }
         }
@@ -550,7 +621,7 @@ impl SharedLifts {
         native_path: &Path,
         identity: [u8; 32],
     ) -> anyhow::Result<(usize, usize)> {
-        self.collect_async_compiled_limit(usize::MAX);
+        self.collect_async_compiled_limit(usize::MAX, true);
         let archive = self.0.archive.borrow();
         let old_image = self.0.code.native_image.borrow();
         let fallback_images = self.0.code.fallback_images.borrow();
@@ -594,7 +665,7 @@ impl SharedLifts {
             *slot = Some(AsyncCompilePool::start(template, config));
         }
     }
-    pub(super) fn enqueue_async(&self, addr: u64, ctx: u64, group: &CachedGroup) {
+    pub(super) fn enqueue_async(&self, key: BlockKey, ctx: u64, group: &CachedGroup) {
         if group.async_queued.get()
             || group.native.get().is_some()
             || group.native_slot.is_some()
@@ -607,37 +678,171 @@ impl SharedLifts {
         let Some(tx) = pool.as_ref().and_then(|p| p.tx.as_ref()) else {
             return;
         };
-        let job = CompileJob {
-            addr,
+        let job = CompileJob::SharedGroup {
+            key,
             ctx,
             source: group.source.clone(),
-            blocks: group.blocks.clone(),
+            blocks: group.materialize_full_blocks(),
+            is_tier1: false,
         };
         if tx.try_send(job).is_ok() {
             group.async_queued.set(true);
+            group.tier1_queued.set(true);
         }
     }
-    pub fn collect_async_compiled(&self) {
-        self.collect_async_compiled_limit(128);
+    pub(super) fn enqueue_tier1(&self, key: BlockKey, ctx: u64, group: &CachedGroup) {
+        if group.tier1.get() || group.tier1_queued.get() || group.compile_failed.get() {
+            return;
+        }
+        let pool = self.0.async_pool.borrow();
+        let Some(tx) = pool.as_ref().and_then(|p| p.tx.as_ref()) else {
+            return;
+        };
+        let blocks = group.materialize_full_blocks();
+        if blocks.is_empty() {
+            return;
+        }
+        let job = CompileJob::SharedGroup {
+            key,
+            ctx,
+            source: group.source.clone(),
+            blocks,
+            is_tier1: true,
+        };
+        if tx.try_send(job).is_ok() {
+            group.tier1_queued.set(true);
+        }
     }
-    fn collect_async_compiled_limit(&self, limit: usize) {
+    pub(super) fn enqueue_superblock(
+        &self,
+        vm_id: u64,
+        code_gen: u64,
+        entries: Vec<BlockKey>,
+        block_ids: Vec<usize>,
+        blocks: Vec<(usize, Block)>,
+    ) -> bool {
+        let pool = self.0.async_pool.borrow();
+        let Some(tx) = pool.as_ref().and_then(|p| p.tx.as_ref()) else {
+            return false;
+        };
+        tx.try_send(CompileJob::Superblock {
+            vm_id,
+            code_gen,
+            entries,
+            block_ids,
+            blocks,
+        })
+        .is_ok()
+    }
+    pub fn collect_async_compiled(&self) {
+        self.collect_async_compiled_limit(512, false);
+    }
+    fn collect_async_compiled_limit(&self, limit: usize, flush_all: bool) {
         let pool = self.0.async_pool.borrow();
         let Some(pool) = pool.as_ref() else {
             return;
         };
         let groups = self.0.groups.borrow();
+        let mut pending = self.0.pending_tier1.borrow_mut();
         for res in pool.rx.try_iter().take(limit) {
-            if let Some(versions) = groups.get(&(res.addr, res.ctx)) {
-                if let Some(g) = versions.iter().find(|g| g.source == res.source) {
-                    if g.native.get().is_none() && g.prepared.borrow().is_none() {
-                        g.prepared.replace(Some(res.code));
-                        if self.0.code.persist.get() {
+            match res {
+                CompileResult::SharedGroup { key, ctx, source, code, is_tier1 } => {
+                    if let Some(versions) = groups.get(&(key.vaddr, ctx)) {
+                        if let Some(g) = versions.iter().find(|g| g.source == source) {
+                            if is_tier1 {
+                                if !g.tier1.get() {
+                                    pending.push((key, g.clone(), code));
+                                }
+                            } else if g.native.get().is_none() && g.prepared.borrow().is_none() {
+                                g.prepared.replace(Some(code));
+                                if self.0.code.persist.get() {
+                                    self.0.code.dirty_native.set(self.0.code.dirty_native.get() + 1);
+                                }
+                            }
+                        }
+                    }
+                }
+                CompileResult::Superblock { vm_id, code_gen, entries, block_ids, code } => {
+                    self.0.superblocks_compiled.set(self.0.superblocks_compiled.get() + 1);
+                    self.0
+                        .superblock_results
+                        .borrow_mut()
+                        .entry(vm_id)
+                        .or_default()
+                        .push(SuperblockCompiled {
+                            code_gen,
+                            entries,
+                            block_ids,
+                            code,
+                        });
+                }
+            }
+        }
+        drop(groups);
+        let should_link = !pending.is_empty()
+            && (flush_all
+                || pending.len() >= 128
+                || self
+                    .0
+                    .last_tier1_link
+                    .get()
+                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(25)));
+        if should_link {
+            let tier1_pending = std::mem::take(&mut *pending);
+            drop(pending);
+            self.0.last_tier1_link.set(Some(std::time::Instant::now()));
+            let persist = self.0.code.persist.get();
+            let codes: Vec<_> = tier1_pending.iter().map(|(_, _, c)| c.clone()).collect();
+            let linked = {
+                let mut jit_guard = self.0.code.jit.borrow_mut();
+                jit_guard.as_mut().map(|jit| jit.link_prepared_batch(codes))
+            };
+            if let Some(funcs) = linked {
+                let mut updates = self.0.tier1_updates.borrow_mut();
+                for ((key, g, code), maybe_func) in tier1_pending.into_iter().zip(funcs) {
+                    if let Some(func) = maybe_func {
+                        g.native.set(Some(func));
+                        g.tier1.set(true);
+                        if persist {
+                            *g.saved_native.borrow_mut() = Some(code);
                             self.0.code.dirty_native.set(self.0.code.dirty_native.get() + 1);
                         }
+                        self.0.tier1_compiled.set(self.0.tier1_compiled.get() + 1);
+                        updates.push((key, g, func));
+                    }
+                }
+            } else {
+                for (_, g, code) in tier1_pending {
+                    if g.native.get().is_none() && g.prepared.borrow().is_none() {
+                        g.prepared.replace(Some(code));
                     }
                 }
             }
         }
+    }
+    pub(super) fn drain_tier1_updates(
+        &self,
+        cursor: &mut usize,
+        mut apply: impl FnMut(BlockKey, &Rc<CachedGroup>, icicle_jit::JitFunction),
+    ) {
+        let updates = self.0.tier1_updates.borrow();
+        if *cursor >= updates.len() {
+            return;
+        }
+        for (key, group, func) in &updates[*cursor..] {
+            apply(*key, group, *func);
+        }
+        *cursor = updates.len();
+    }
+    pub(super) fn take_superblocks(&self, vm_id: u64) -> Vec<SuperblockCompiled> {
+        let mut map = self.0.superblock_results.borrow_mut();
+        map.remove(&vm_id).unwrap_or_default()
+    }
+    pub(super) fn drop_vm_superblocks(&self, vm_id: u64) {
+        self.0.superblock_results.borrow_mut().remove(&vm_id);
+    }
+    pub fn tier_stats(&self) -> (usize, usize) {
+        (self.0.tier1_compiled.get(), self.0.superblocks_compiled.get())
     }
     pub fn record_to(&self, file: std::fs::File) { *self.0.recording.borrow_mut() = Some(std::io::BufWriter::new(file)); }
     pub(super) fn restore(
@@ -846,6 +1051,8 @@ impl SharedLifts {
             saved_native: Default::default(),
             async_queued: Cell::new(false),
             compile_failed: Cell::new(false),
+            tier1: Cell::new(false),
+            tier1_queued: Cell::new(false),
         });
         use std::collections::hash_map::Entry;
         match cache.entry((key.vaddr, context)) {
@@ -861,5 +1068,11 @@ impl SharedLifts {
         self.0.dirty_lifts.set(self.0.dirty_lifts.get()+1);
         if let Some(file)=self.0.recording.borrow_mut().as_mut(){archive::record(file,key.vaddr,context,&cached);}
         Some(cached)
+    }
+
+    pub fn lookup_full_blocks(&self, vaddr: u64, context: u64) -> Option<Vec<Block>> {
+        let groups = self.0.groups.borrow();
+        let versions = groups.get(&(vaddr, context))?;
+        Some(versions.first.materialize_full_blocks())
     }
 }

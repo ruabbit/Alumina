@@ -13,6 +13,24 @@ impl Machine {
     fn trace_modem_files(&self) -> bool {
         self.program.ends_with("/CommCenter") && std::env::var_os("ALUMINA_TRACE_BB_OPEN").is_some()
     }
+    fn signal_process_group(&self, pgrp: u32, sig: u32) {
+        if pgrp == 0 || sig == 0 {
+            return;
+        }
+        let targets: Vec<u32> = self
+            .world
+            .records
+            .borrow()
+            .iter()
+            .filter_map(|(&pid, (proc, _))| (proc.group == pgrp).then_some(pid))
+            .collect();
+        let mut signals = self.world.signals.borrow_mut();
+        for pid in targets {
+            signals.entry(pid).or_default().push((0, sig));
+        }
+        drop(signals);
+        crate::threads::bump_wake_epoch();
+    }
     pub(crate) fn bsd_return(&mut self, value: u32, error: bool) {
         let cpu = &mut self.vm.cpu;
         cpu.write_var(cpu.arch.sleigh.get_varnode("CY").unwrap(), u8::from(error));
@@ -411,6 +429,12 @@ impl Machine {
                 let args = self.exec_args(argv)?;
                 let env = self.exec_args(environ)?;
                 if id == 59 {
+                    if let Ok(raw) = self.pack.file(&path)
+                        && !raw.starts_with(b"#!")
+                        && crate::macho::arm_slice(&raw).is_err()
+                    {
+                        err!(8) // ENOEXEC
+                    }
                     self.exec_guest(&path, &args, &env)?;
                     return Ok(());
                 }
@@ -596,6 +620,17 @@ impl Machine {
                         &self.world.modem_pri,
                     );
                     if !reply.is_empty() && let Err(e) = modem.write(&reply) { err!(e) }
+                } else if let Some(pty) = &file.pty {
+                    match pty {
+                        crate::pty::PtyEnd::Master(p) => {
+                            if let Some((pgrp, sig)) = p.write_master(&bytes) {
+                                self.signal_process_group(pgrp, sig);
+                            }
+                        }
+                        crate::pty::PtyEnd::Slave(p) => {
+                            p.write_slave(&bytes);
+                        }
+                    }
                 } else if let Some(ep) = file.endpoint.get() {
                     if let Err(e) = ep.write(&bytes) {
                         err!(e)
@@ -642,9 +677,15 @@ impl Machine {
                 let ice3_dev = modem == Some(crate::pack::ModemNode::Ice3);
                 let phoenix_dev = modem == Some(crate::pack::ModemNode::Phoenix);
                 let uart_dev = modem == Some(crate::pack::ModemNode::Mdm9615Uart);
+                let pty_master = path == "/dev/ptmx";
+                let pty_tty = path == "/dev/tty";
+                let pty_slave = self.world.ptys.borrow().slave_exists(&path);
                 let device = ice3_dev
                     || phoenix_dev
                     || uart_dev
+                    || pty_master
+                    || pty_tty
+                    || pty_slave
                     || matches!(
                         path.as_str(),
                         "/dev/urandom" | "/dev/random" | "/dev/null" | "/dev/console" | "/dev/tlinput"
@@ -654,7 +695,22 @@ impl Machine {
                 }
                 let mut file = OpenFile::new(&path, b);
                 file.guard = guard;
-                if ice3_dev {
+                if pty_master {
+                    file.pty = Some(self.world.ptys.borrow_mut().open_master());
+                } else if pty_tty {
+                    let Some(tty_id) = self.process.controlling_tty else {
+                        err!(6) // ENXIO
+                    };
+                    let Some(pty) = self.world.ptys.borrow().get(tty_id) else {
+                        err!(6)
+                    };
+                    file.pty = Some(crate::pty::PtyEnd::slave(pty));
+                } else if pty_slave {
+                    let Some(end) = self.world.ptys.borrow().open_slave_by_path(&path) else {
+                        err!(2)
+                    };
+                    file.pty = Some(end);
+                } else if ice3_dev {
                     let (user, peer) = crate::files::Endpoint::pair(true);
                     let _ = file.endpoint.set(user);
                     file.ice3_channel = Some(crate::modem_ice3::Ice3Channel::new(&path, peer, self.pack.build));
@@ -750,7 +806,18 @@ impl Machine {
                 #[cfg(target_os="macos")]
                 if file.host.borrow().is_some() {return self.host_file_io(29,[a,b,c,0,0,0]);}
                 let pos = file.pos.get();
-                let data = if let Some(ep) = file.endpoint.get() {
+                let data = if let Some(pty) = &file.pty {
+                    if c == 0 {
+                        vec![]
+                    } else if let Some(bytes) = pty.read(c as usize) {
+                        bytes
+                    } else if file.flags.get() & 4 != 0 {
+                        err!(35)
+                    } else {
+                        self.block_io(crate::threads::Wait::Read(a, b, c));
+                        return Ok(());
+                    }
+                } else if let Some(ep) = file.endpoint.get() {
                     if !ep.readable {
                         err!(9)
                     }
@@ -841,6 +908,17 @@ impl Machine {
                     }
                 }
             }
+            9 => {
+                let old = self.string(a)?;
+                let new = self.string(b)?;
+                if let Err(e) = self
+                    .pack
+                    .hard_link(&self.process.path(&old), &self.process.path(&new))
+                {
+                    err!(e)
+                }
+                0
+            }
             10 | 137 => {
                 let name = self.string(a)?;
                 if let Err(e) = self.pack.unlink(&self.process.path(&name), id == 137) {
@@ -860,6 +938,21 @@ impl Machine {
                 0
             }
             15 | 16 | 34 | 35 | 123 | 124 | 138 | 139 | 364 => {
+                if matches!(id, 35 | 123 | 124 | 139) {
+                    if self.files.open.get(&a).is_some_and(|f| f.pty.is_some()) {
+                        self.bsd_return(0, false);
+                        return Ok(());
+                    }
+                } else {
+                    let name = self.string(a)?;
+                    let path = self.process.path(&name);
+                    if self.world.ptys.borrow().slave_exists(&path)
+                        || matches!(path.as_str(), "/dev/ptmx" | "/dev/tty")
+                    {
+                        self.bsd_return(0, false);
+                        return Ok(());
+                    }
+                }
                 let node = if matches!(id, 35 | 123 | 124 | 139) {
                     let Some(file) = self.files.open.get(&a) else {
                         err!(9)
@@ -943,7 +1036,24 @@ impl Machine {
                 }
                 0
             }
-            243 => {
+            79 => {
+                // getgroups(gidsetsize, grouplist)
+                let count = self.process.groups.len() as u32;
+                if a == 0 {
+                    count
+                } else if a < count {
+                    err!(22)
+                } else {
+                    let groups = self.process.groups.clone();
+                    for (i, g) in groups.into_iter().enumerate() {
+                        if self.put(b + 4 * i as u32, &g.to_le_bytes()).is_err() {
+                            err!(14)
+                        }
+                    }
+                    count
+                }
+            }
+            80 | 243 => {
                 if uid != 0 {
                     err!(1)
                 }
@@ -956,6 +1066,19 @@ impl Machine {
                     groups.push(self.u32(b + 4 * i)?)
                 }
                 self.process.groups = groups;
+                0
+            }
+            83 => {
+                // setitimer(which, value, ovalue)
+                if a > 2 { err!(22) }
+                if b != 0 && self.read(b, 16).is_err() { err!(14) }
+                if c != 0 && self.put(c, &[0; 16]).is_err() { err!(14) }
+                0
+            }
+            86 => {
+                // getitimer(which, value)
+                if a > 2 { err!(22) }
+                if b != 0 && self.put(b, &[0; 16]).is_err() { err!(14) }
                 0
             }
             75 => {
@@ -1009,7 +1132,15 @@ impl Machine {
                 if dir.meta[1] != "d" { err!(20); }
                 let dir = dir.meta[0].as_str().unwrap_or(&file.name);
                 let parent = dir.rsplit_once('/').map(|p| p.0).filter(|p| !p.is_empty()).unwrap_or("/");
-                let listed = self.pack.list(dir);
+                let mut listed = self.pack.list(dir);
+                if dir == "/dev" {
+                    for slave in self.world.ptys.borrow().active_slave_names() {
+                        let full = format!("/dev/{slave}");
+                        if !listed.iter().any(|(n, _)| n == &slave) {
+                            listed.push((slave, serde_json::json!([full, "c", 0o620, 0, 0])));
+                        }
+                    }
+                }
                 let entries_count = listed.len();
                 let entries = [(".".into(), serde_json::json!([dir, "d"])), ("..".into(), serde_json::json!([parent, "d"]))]
                     .into_iter().chain(listed);
@@ -1031,13 +1162,17 @@ impl Machine {
                     let id = match name.as_str() {
                         "." => node.borrow().inode,
                         ".." => self.pack.file_id(parent).unwrap_or(2),
-                        _ => self.pack.file_id(&format!("{}/{}", dir.trim_end_matches('/'), name)).context("directory entry lost its vnode")?,
+                        _ => {
+                            let full = format!("{}/{}", dir.trim_end_matches('/'), name);
+                            self.pack.file_id(&full).unwrap_or_else(|| inode(&full))
+                        }
                     };
                     entry[..8].copy_from_slice(&id.to_le_bytes());
                     entry[8..16].copy_from_slice(&((i + 1) as u64).to_le_bytes());
                     entry[16..18].copy_from_slice(&(n as u16).to_le_bytes());
                     entry[18..20].copy_from_slice(&(name.len() as u16).to_le_bytes());
                     entry[20] = match meta[1].as_str() {
+                        Some("c") => 2,
                         Some("d") => 4,
                         Some("l") => 10,
                         Some("f") => 8,
@@ -1060,6 +1195,38 @@ impl Machine {
             20 => self.process.pid,
             39 => self.process.parent,
             81 => self.process.group,
+            82 => {
+                // setpgid(pid, pgid)
+                let target = if a == 0 { self.process.pid } else { a };
+                let pgid = if b == 0 { target } else { b };
+                if target == self.process.pid {
+                    self.process.group = pgid;
+                    if let Some((proc, _)) = self.world.records.borrow_mut().get_mut(&target) {
+                        proc.group = pgid;
+                    }
+                    0
+                } else {
+                    let found = if let Some((proc, _)) = self.world.records.borrow_mut().get_mut(&target) {
+                        proc.group = pgid;
+                        true
+                    } else {
+                        false
+                    };
+                    if found { 0 } else { err!(3) }
+                }
+            }
+            151 => {
+                // getpgid(pid)
+                if a == 0 || a == self.process.pid {
+                    self.process.group
+                } else {
+                    let pg = self.world.records.borrow().get(&a).map(|(p, _)| p.group);
+                    match pg {
+                        Some(g) => g,
+                        None => err!(3),
+                    }
+                }
+            }
             310 => {
                 if a != 0 && a != self.process.pid {
                     err!(3)
@@ -1750,6 +1917,87 @@ impl Machine {
                     0
                 }
             }
+            230 | 417 => {
+                let timeout_ms = c as i32;
+                let deadline = if timeout_ms < 0 {
+                    None
+                } else {
+                    Some(self.world.clock.now() + std::time::Duration::from_millis(timeout_ms as u64))
+                };
+                let wait = crate::threads::Wait::Poll {
+                    fds: a,
+                    nfds: b,
+                    deadline,
+                };
+                if let Some((v, err)) = self.poll_wait(&wait)? {
+                    error = err;
+                    v
+                } else {
+                    self.block_io(wait);
+                    0
+                }
+            }
+            120 | 411 => {
+                // readv / readv_nocancel
+                let Some(file) = self.files.open.get(&a).cloned() else { err!(9) };
+                if file.flags.get() & 3 == 1 { err!(9) }
+                if file.defunct.get() { err!(57) }
+                if !(1..=1024).contains(&c) { err!(22) }
+                let Ok(table) = self.read(b, c as usize * 8) else { err!(14) };
+                let mut iovs = Vec::with_capacity(c as usize);
+                let mut total = 0usize;
+                for entry in table.chunks_exact(8) {
+                    let base = u32::from_le_bytes(entry[..4].try_into().unwrap());
+                    let len = u32::from_le_bytes(entry[4..].try_into().unwrap()) as usize;
+                    if total.saturating_add(len) > i32::MAX as usize { err!(22) }
+                    total += len;
+                    iovs.push((base, len));
+                }
+                if total == 0 {
+                    0
+                } else {
+                    let data = if let Some(pty) = &file.pty {
+                        if let Some(bytes) = pty.read(total) {
+                            bytes
+                        } else if file.flags.get() & 4 != 0 {
+                            err!(35)
+                        } else {
+                            // Fall back to blocking on first non-empty iov via Read
+                            let (first_base, first_len) = iovs.iter().copied().find(|&(_, l)| l > 0).unwrap();
+                            self.block_io(crate::threads::Wait::Read(a, first_base, first_len as u32));
+                            return Ok(());
+                        }
+                    } else if let Some(ep) = file.endpoint.get() {
+                        if !ep.readable { err!(9) }
+                        if ep.available() == 0 && !ep.closed() {
+                            if file.flags.get() & 4 != 0 { err!(35) }
+                            let (first_base, first_len) = iovs.iter().copied().find(|&(_, l)| l > 0).unwrap();
+                            self.block_io(crate::threads::Wait::Read(a, first_base, first_len as u32));
+                            return Ok(());
+                        }
+                        let bytes = ep.peek(total);
+                        ep.consume(bytes.len());
+                        bytes
+                    } else if let Some(node) = &file.node {
+                        if node.borrow().meta[1] == "d" { err!(21) }
+                        let pos = file.pos.get();
+                        let bytes = self.pack.read_node(node, pos, total)?;
+                        file.pos.set(pos + bytes.len());
+                        bytes
+                    } else {
+                        err!(9)
+                    };
+                    let mut rest = data.as_slice();
+                    for (base, len) in iovs {
+                        let take = rest.len().min(len);
+                        if take > 0 {
+                            if self.put(base, &rest[..take]).is_err() { err!(14) }
+                            rest = &rest[take..];
+                        }
+                    }
+                    data.len() as u32
+                }
+            }
             334 | 423 => {
                 if !self.rights.is_semaphore(a) || b != 0 && !self.rights.is_semaphore(b) {
                     err!(22)
@@ -2284,13 +2532,32 @@ impl Machine {
                     .and_then(|f| f.shm.as_ref())
                 {
                     (0o100000, shm.mode as u16, shm.len.get() as u64, [0; 4])
-                } else if (matches!(
-                    path.as_str(),
-                    "/dev/console" | "/dev/null" | "/dev/random" | "/dev/urandom" | "/dev/tlinput"
-                ) || self.pack.device.modem_node(&path, crate::modem_usb::enabled()).is_some())
-                    && node.is_none()
+                } else if by_fd
+                    && self
+                        .files
+                        .open
+                        .get(&a)
+                        .is_some_and(|f| f.socket_family != 0)
+                {
+                    (0o140000, 0o777, 0, [0; 4])
+                } else if (by_fd && self.files.open.get(&a).is_some_and(|f| f.pty.is_some()))
+                    || ((matches!(
+                        path.as_str(),
+                        "/dev/console" | "/dev/null" | "/dev/random" | "/dev/urandom" | "/dev/tlinput" | "/dev/ptmx" | "/dev/tty"
+                    ) || self.world.ptys.borrow().slave_exists(&path)
+                        || self.pack.device.modem_node(&path, crate::modem_usb::enabled()).is_some())
+                        && node.is_none())
                 {
                     (0o020000, 0o666, 0, [0; 4])
+                } else if by_fd
+                    && node.is_none()
+                    && self
+                        .files
+                        .open
+                        .get(&a)
+                        .is_some_and(|f| f.endpoint.get().is_some())
+                {
+                    (0o010000, 0o600, 0, [0; 4])
                 } else if let Some(n) = &node {
                     let vnode = n.borrow();
                     let s = &vnode.meta;
@@ -2329,6 +2596,18 @@ impl Machine {
                     }
                     let inode_number = node.as_ref().map_or_else(|| inode(&path), |node| node.borrow().inode);
                     out[8..16].copy_from_slice(&inode_number.to_le_bytes());
+                    if by_fd {
+                        if let Some(pty) = self.files.open.get(&a).and_then(|f| f.pty.as_ref()) {
+                            let rdev = if pty.is_master() {
+                                crate::pty::rdev_master(pty.pty().id)
+                            } else {
+                                crate::pty::rdev_slave(pty.pty().id)
+                            };
+                            out[24..28].copy_from_slice(&rdev.to_le_bytes());
+                        }
+                    } else if let Some(id) = crate::pty::parse_slave_path(&path) {
+                        out[24..28].copy_from_slice(&crate::pty::rdev_slave(id).to_le_bytes());
+                    }
                     for (p, t) in [28, 36, 44, 52].into_iter().zip(time) {
                         out[p..p + 8].copy_from_slice(&t.to_le_bytes())
                     }
@@ -2424,8 +2703,12 @@ impl Machine {
                     }
                     return Ok(());
                 }
-                if b == 0x4004667f && (file.socket_family != 0 || file.endpoint.get().is_some()) {
-                    let bytes = file.endpoint.get().map_or(0, |ep| ep.available() as u32);
+                if b == 0x4004667f && (file.socket_family != 0 || file.endpoint.get().is_some() || file.pty.is_some()) {
+                    let bytes = if let Some(pty) = &file.pty {
+                        pty.available() as u32
+                    } else {
+                        file.endpoint.get().map_or(0, |ep| ep.available() as u32)
+                    };
                     #[cfg(target_os = "macos")]
                     let bytes = file.host.borrow().as_ref().map_or(bytes, |host| host.ready(false).unwrap_or(0));
                     self.put(c, &bytes.to_le_bytes())?;
@@ -2435,10 +2718,87 @@ impl Machine {
                 if b == 0x8004667e
                     && (file.socket_family != 0
                         || file.endpoint.get().is_some()
+                        || file.pty.is_some()
                         || self.pack.device.modem_node(&file.name, crate::modem_usb::enabled()).is_some())
                 {
                     let flags = file.flags.get() & !4;
                     file.flags.set(flags | if self.u32(c)? != 0 { 4 } else { 0 });
+                    self.bsd_return(0, false);
+                    return Ok(());
+                }
+                if let Some(pty_end) = &file.pty {
+                    let pty = pty_end.pty();
+                    match b {
+                        crate::pty::TIOCPTYGRANT => {
+                            if !pty_end.is_master() { err!(25); }
+                            pty.granted.set(true);
+                        }
+                        crate::pty::TIOCPTYUNLK => {
+                            if !pty_end.is_master() { err!(25); }
+                            pty.unlocked.set(true);
+                        }
+                        crate::pty::TIOCPTYGNAME => {
+                            if !pty_end.is_master() { err!(25); }
+                            let mut buf = [0u8; 128];
+                            let name = pty.slave_name.as_bytes();
+                            let n = name.len().min(127);
+                            buf[..n].copy_from_slice(&name[..n]);
+                            if self.put(c, &buf).is_err() { err!(14); }
+                        }
+                        crate::pty::TIOCGETA => {
+                            let raw = pty.termios.borrow().encode();
+                            if self.put(c, &raw).is_err() { err!(14); }
+                        }
+                        crate::pty::TIOCSETA | crate::pty::TIOCSETAW | crate::pty::TIOCSETAF => {
+                            let Ok(raw) = self.read(c, 44) else { err!(14); };
+                            let Some(t) = crate::pty::DarwinTermios::decode(&raw) else { err!(22); };
+                            *pty.termios.borrow_mut() = t;
+                            if b == crate::pty::TIOCSETAF {
+                                pty.flush(1);
+                            }
+                        }
+                        crate::pty::TIOCGWINSZ => {
+                            let raw = pty.winsize.get().encode();
+                            if self.put(c, &raw).is_err() { err!(14); }
+                        }
+                        crate::pty::TIOCSWINSZ => {
+                            let Ok(raw) = self.read(c, 8) else { err!(14); };
+                            let Some(ws) = crate::pty::Winsize::decode(&raw) else { err!(22); };
+                            pty.winsize.set(ws);
+                            let pgrp = pty.fg_pgrp.get();
+                            if pgrp != 0 {
+                                self.signal_process_group(pgrp, 28); // SIGWINCH
+                            }
+                        }
+                        crate::pty::TIOCGPGRP => {
+                            let pgrp = pty.fg_pgrp.get();
+                            if self.put(c, &pgrp.to_le_bytes()).is_err() { err!(14); }
+                        }
+                        crate::pty::TIOCSPGRP => {
+                            let Ok(pgrp) = self.u32(c) else { err!(14); };
+                            pty.fg_pgrp.set(pgrp);
+                        }
+                        crate::pty::TIOCSCTTY => {
+                            self.process.controlling_tty = Some(pty.id);
+                            pty.session.set(self.process.session);
+                            pty.fg_pgrp.set(self.process.group);
+                        }
+                        crate::pty::TIOCNOTTY => {
+                            if self.process.controlling_tty == Some(pty.id) {
+                                self.process.controlling_tty = None;
+                            }
+                        }
+                        crate::pty::TIOCFLUSH => {
+                            let which = if c != 0 { self.u32(c).unwrap_or(0) } else { 0 };
+                            pty.flush(which);
+                        }
+                        crate::pty::TIOCOUTQ => {
+                            let outq = pty_end.available() as u32;
+                            if self.put(c, &outq.to_le_bytes()).is_err() { err!(14); }
+                        }
+                        crate::pty::TIOCSTART | crate::pty::TIOCSTOP | crate::pty::TIOCDRAIN => {}
+                        _ => err!(25),
+                    }
                     self.bsd_return(0, false);
                     return Ok(());
                 }
@@ -3054,5 +3414,44 @@ fn the_iphone5_uart_opens_and_stats_only_while_its_modem_is_enabled() -> Result<
         assert_eq!(call(&mut m, 3, [fd, buf + 128, 64])?, (5, false));
         assert_eq!(m.read(buf + 128, 5)?, ping);
     }
+    Ok(())
+}
+
+#[test]
+fn fstat64_reports_fifo_and_socket_modes() -> Result<()> {
+    use crate::machine::{reg, set};
+    let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+    let mut m = Machine::empty(crate::pack::Pack::empty(), &resources, "/probe", false)?;
+    let buf = 0x2000u32;
+    crate::macho::map(&mut m.vm.cpu, buf.into(), 4096, 3)?;
+    let cy = m.vm.cpu.arch.sleigh.get_varnode("CY").unwrap();
+
+    // pipe() -> fstat64 on read and write ends reports S_IFIFO (0o010000).
+    m.syscall(42)?;
+    assert_eq!(m.vm.cpu.read_var::<u8>(cy), 0);
+    let rfd = reg(&m.vm.cpu, 0);
+    let wfd = reg(&m.vm.cpu, 1);
+    for fd in [rfd, wfd] {
+        set(&mut m.vm.cpu, 0, fd);
+        set(&mut m.vm.cpu, 1, buf);
+        m.syscall(339)?;
+        assert_eq!(m.vm.cpu.read_var::<u8>(cy), 0);
+        let st = m.read(buf, 108)?;
+        assert_eq!(u16::from_le_bytes([st[4], st[5]]) & 0o170000, 0o010000);
+    }
+
+    // socket(AF_UNIX, SOCK_STREAM, 0) -> fstat64 reports S_IFSOCK (0o140000).
+    set(&mut m.vm.cpu, 0, 1);
+    set(&mut m.vm.cpu, 1, 1);
+    set(&mut m.vm.cpu, 2, 0);
+    m.syscall(97)?;
+    assert_eq!(m.vm.cpu.read_var::<u8>(cy), 0);
+    let sfd = reg(&m.vm.cpu, 0);
+    set(&mut m.vm.cpu, 0, sfd);
+    set(&mut m.vm.cpu, 1, buf + 256);
+    m.syscall(339)?;
+    assert_eq!(m.vm.cpu.read_var::<u8>(cy), 0);
+    let st = m.read(buf + 256, 108)?;
+    assert_eq!(u16::from_le_bytes([st[4], st[5]]) & 0o170000, 0o140000);
     Ok(())
 }

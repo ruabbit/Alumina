@@ -659,6 +659,7 @@ impl BootProfile {
         let (resident, _ih, _ah, _sc) = lifts.stats();
         let (lift_hits, lift_misses, image_hits, async_hits, sync_compiles) = lifts.cache_hit_stats();
         let (fb_sources, fb_hits, fb_lookups, fb_native) = lifts.fallback_stats();
+        let (tier1_compiled, superblocks_compiled) = lifts.tier_stats();
         let lift_total = lift_hits + lift_misses;
         let lift_hit_pct = if lift_total > 0 { lift_hits as f64 * 100.0 / lift_total as f64 } else { 0.0 };
         let jit_cached = image_hits + async_hits;
@@ -666,7 +667,7 @@ impl BootProfile {
         let jit_hit_pct = if jit_total > 0 { jit_cached as f64 * 100.0 / jit_total as f64 } else { 0.0 };
         let fb_hit_pct = if fb_lookups > 0 { fb_hits as f64 * 100.0 / fb_lookups as f64 } else { 0.0 };
         eprintln!(
-            "boot-profile phase={phase} wall_ms={wall_ms:.1} mips={mips:.1} icount={d_icount} calls={d_calls} procs={procs} lift_ms={d_lift:.1} restore_ms={d_restore:.1} jit_compile_ms={d_jit_compile:.1} jit_link_ms={d_jit_link:.1} guest_exec_ms={d_guest_exec:.1} mach_ms={d_mach:.1} exec_fork_ms={d_exec:.1} bsd_ms={d_bsd:.1} idle_ms={d_idle:.1} other_ms={d_other:.1} resident={resident} image_hits={image_hits} async_hits={async_hits} sync_compiles={sync_compiles} lift_hits={lift_hits} lift_misses={lift_misses} lift_hit_pct={lift_hit_pct:.1} jit_hit_pct={jit_hit_pct:.1} fb_sources={fb_sources} fb_hits={fb_hits} fb_lookups={fb_lookups} fb_hit_pct={fb_hit_pct:.1} fb_native={fb_native}"
+            "boot-profile phase={phase} wall_ms={wall_ms:.1} mips={mips:.1} icount={d_icount} calls={d_calls} procs={procs} lift_ms={d_lift:.1} restore_ms={d_restore:.1} jit_compile_ms={d_jit_compile:.1} jit_link_ms={d_jit_link:.1} guest_exec_ms={d_guest_exec:.1} mach_ms={d_mach:.1} exec_fork_ms={d_exec:.1} bsd_ms={d_bsd:.1} idle_ms={d_idle:.1} other_ms={d_other:.1} resident={resident} image_hits={image_hits} async_hits={async_hits} sync_compiles={sync_compiles} lift_hits={lift_hits} lift_misses={lift_misses} lift_hit_pct={lift_hit_pct:.1} jit_hit_pct={jit_hit_pct:.1} fb_sources={fb_sources} fb_hits={fb_hits} fb_lookups={fb_lookups} fb_hit_pct={fb_hit_pct:.1} fb_native={fb_native} tier1={tier1_compiled} superblocks={superblocks_compiled}"
         );
         self.last_phase_wall = Some(now);
         self.last_phase_icount = total;
@@ -1160,7 +1161,16 @@ impl Machine {
             }
             fp = next;
         }
-        eprintln!("pid={} guest stack={callers:x?}", self.process.pid);
+        let regs: [u32; 16] = std::array::from_fn(|i| reg(&self.vm.cpu, i));
+        let s16: u32 = self
+            .vm
+            .cpu
+            .arch
+            .sleigh
+            .get_varnode("s16")
+            .map(|v| self.vm.cpu.read_var::<u32>(v))
+            .unwrap_or(0);
+        eprintln!("pid={} guest regs={regs:x?} s16={s16:#x} stack={callers:x?}", self.process.pid);
     }
 
     /// Processes that drive active touch handling, UI rendering, or user-launched
@@ -1242,6 +1252,7 @@ impl Machine {
 
             if cancel.load(Ordering::Relaxed) {
                 bprof.emit("stop", total, calls, ready.len() + 1, &self.world.lifts);
+                icicle_vm::diag_hotspots::dump(&self.vm.cpu, &self.world.lifts, total);
                 bail!("stopped")
             }
             // Fast 1-ns check via Cell::get(); refresh full pointer_hint validation
@@ -1434,7 +1445,27 @@ impl Machine {
                 if perf_active { tracker.record_loop_overhead(top_ns); tracker.record_collect(collect_ns); }
             }
             let step_before = bprof.step_ns; let sys_before = bprof.mach_ns + bprof.bsd_ns + bprof.exec_fork_ns; let gl_before = bprof.gl_ns;
-            self.slice(count + quota, &mut calls, &mut event, &mut bprof, &mut tracker)
+            if self.world.gdb_enabled.get() {
+                let mut gdb_ref = self.world.gdb.borrow_mut();
+                if let Some(stub) = gdb_ref.as_mut()
+                    && !stub.is_attached_pid(self.process.pid)
+                    && stub.matches_target(self.process.pid, root, &self.program)
+                {
+                    let action = stub.wait_for_client(
+                        self.process.pid,
+                        self.threads.tid,
+                        &self.program,
+                        &mut self.vm,
+                        cancel,
+                        &mut event,
+                    )?;
+                    if action == crate::gdb_rsp::ResumeAction::Kill {
+                        self.exit_code = Some(0);
+                        return Ok(());
+                    }
+                }
+            }
+            self.slice(count + quota, &mut calls, cancel, &mut event, &mut bprof, &mut tracker)
                 .with_context(|| format!("PID {} {}", self.process.pid, self.program))?;
             let used = self.vm.cpu.icount - count;
             if used > 0 {
@@ -1473,6 +1504,7 @@ impl Machine {
                 if !bprof.first_frame_logged {
                     bprof.first_frame_logged = true;
                     bprof.emit("first_frame", total, calls, ready.len() + 1, &self.world.lifts);
+                    icicle_vm::diag_hotspots::start_recording(total);
                 }
             }
             let slice_wall = slice_start.elapsed();
@@ -1586,6 +1618,7 @@ impl Machine {
             if self.world.modem_apps_reboot_at.get().is_some() {
                 self.pump_modem_reboot();
             }
+            self.world.poll_port_forwards();
             if !self.world.phoenix_pending_writes.borrow().is_empty() {
                 let now = self.world.clock.elapsed();
                 let mut due = Vec::new();
@@ -1636,6 +1669,14 @@ impl Machine {
                 crate::threads::bump_wake_epoch();
             }
             if let Some(code) = self.exit_code {
+                if self.world.gdb_enabled.get() {
+                    let mut gdb_ref = self.world.gdb.borrow_mut();
+                    if let Some(stub) = gdb_ref.as_mut()
+                        && stub.is_attached_pid(self.process.pid)
+                    {
+                        stub.notify_exit(code);
+                    }
+                }
                 if self.process.pid == root {
                     event(format!(
                         "Guest exited with status {code} · {total} instructions · {calls} syscalls"
@@ -1654,6 +1695,7 @@ impl Machine {
                     .zombies
                     .borrow_mut()
                     .insert(self.process.pid, (self.process.parent, status, resources));
+                self.notify_parent_of_exit(self.process.parent);
                 event(format!(
                     "PID {} {} exited {code}",
                     self.process.pid, self.program
@@ -1739,7 +1781,7 @@ impl Machine {
             self.vm.cpu.read_pc()
         )
     }
-    fn slice(&mut self, limit: u64, calls: &mut u64, event: &mut impl FnMut(String), bprof: &mut BootProfile, tracker: &mut crate::perf_trace::FrameTracker) -> Result<()> {
+    fn slice(&mut self, limit: u64, calls: &mut u64, cancel: &Arc<AtomicBool>, event: &mut impl FnMut(String), bprof: &mut BootProfile, tracker: &mut crate::perf_trace::FrameTracker) -> Result<()> {
         if self.process.suspended() {
             if self.world.signals.borrow().get(&self.process.pid).is_some_and(|queue| queue.iter().any(|&(_, sig)| sig == 9)) {
                 self.terminate_by_signal(9);
@@ -1759,15 +1801,88 @@ impl Machine {
             if self.exit_code.is_some() || self.process.suspended() {
                 return Ok(());
             }
+            let gdb_attached = self.world.gdb_enabled.get()
+                && self
+                    .world
+                    .gdb
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|g| g.is_attached_pid(self.process.pid));
+            let mut gdb_single_step = false;
+            let mut gdb_stepped_off_bp = false;
+            if gdb_attached {
+                let mut gdb_ref = self.world.gdb.borrow_mut();
+                if let Some(stub) = gdb_ref.as_mut() {
+                    if stub.poll_interrupt() {
+                        let action = stub.serve_stop(
+                            self.process.pid,
+                            self.threads.tid,
+                            2,
+                            true,
+                            &mut self.vm,
+                            cancel,
+                        )?;
+                        if action == crate::gdb_rsp::ResumeAction::Kill {
+                            self.exit_code = Some(0);
+                            return Ok(());
+                        }
+                    }
+                    gdb_single_step = stub.single_step_pending;
+                    let pc = self.vm.cpu.read_pc();
+                    gdb_stepped_off_bp = stub.has_breakpoint(pc);
+                }
+            }
             let start = self.vm.cpu.icount;
             let t_step = bprof.enabled.then(Instant::now);
-            let exit = self.vm.step((limit - start).min(100000));
+            let exit = if gdb_stepped_off_bp {
+                let bp = self.vm.cpu.read_pc() & !1;
+                let _ = self.vm.remove_breakpoint(bp);
+                let ex = self.vm.step(1);
+                self.vm.add_breakpoint(bp);
+                ex
+            } else if gdb_single_step {
+                self.vm.step(1)
+            } else {
+                self.vm.step((limit - start).min(100000))
+            };
             if let Some(t) = t_step {
                 let ns = t.elapsed().as_nanos() as u64;
                 bprof.step_ns += ns;
                 tracker.record_step(ns);
             }
             self.usage.record(self.threads.tid, self.vm.cpu.icount - start);
+            if gdb_attached {
+                let hit_bp = matches!(exit, VmExit::Breakpoint)
+                    && self
+                        .world
+                        .gdb
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|g| g.has_breakpoint(self.vm.cpu.read_pc()));
+                let finished_single_step =
+                    gdb_single_step && matches!(exit, VmExit::InstructionLimit | VmExit::Breakpoint);
+                if hit_bp || finished_single_step {
+                    let mut gdb_ref = self.world.gdb.borrow_mut();
+                    if let Some(stub) = gdb_ref.as_mut() {
+                        let action = stub.serve_stop(
+                            self.process.pid,
+                            self.threads.tid,
+                            5,
+                            true,
+                            &mut self.vm,
+                            cancel,
+                        )?;
+                        if action == crate::gdb_rsp::ResumeAction::Kill {
+                            self.exit_code = Some(0);
+                            return Ok(());
+                        }
+                    }
+                    continue;
+                }
+                if gdb_stepped_off_bp && matches!(exit, VmExit::InstructionLimit) {
+                    continue;
+                }
+            }
             match exit {
                 VmExit::Breakpoint if self.program.ends_with("/DataMigrator") && std::env::var_os("ALUMINA_TRACE_MIGRATION_THROW").is_some() => {
                     let pc = self.vm.cpu.read_pc();
@@ -3154,6 +3269,25 @@ impl Machine {
                     if self.stdout.len() > prev {
                         event(String::from_utf8_lossy(&self.stdout[prev..]).into_owned())
                     }
+                    if gdb_single_step && self.exit_code.is_none() {
+                        let mut gdb_ref = self.world.gdb.borrow_mut();
+                        if let Some(stub) = gdb_ref.as_mut()
+                            && stub.is_attached_pid(self.process.pid)
+                        {
+                            let action = stub.serve_stop(
+                                self.process.pid,
+                                self.threads.tid,
+                                5,
+                                true,
+                                &mut self.vm,
+                                cancel,
+                            )?;
+                            if action == crate::gdb_rsp::ResumeAction::Kill {
+                                self.exit_code = Some(0);
+                                return Ok(());
+                            }
+                        }
+                    }
                     if self.exit_code.is_some() || !self.siblings.is_empty() || self.threads.idle || self.process.suspended() {
                         return Ok(());
                     }
@@ -3337,15 +3471,16 @@ mod tests {
             instruction(&mut m, 0x1000, 0xeafffffe)?; // b .
             let pid = m.process.pid;
             let mut tracker = crate::perf_trace::FrameTracker::new();
+            let cancel = Arc::new(AtomicBool::new(false));
             m.post_signal(pid, 0, 17);
-            m.slice(10, &mut 0, &mut |_| {}, &mut BootProfile::default(), &mut tracker)?;
+            m.slice(10, &mut 0, &cancel, &mut |_| {}, &mut BootProfile::default(), &mut tracker)?;
             assert_eq!(m.vm.cpu.icount, 0);
             m.post_signal(pid, 0, 19);
-            m.slice(10, &mut 0, &mut |_| {}, &mut BootProfile::default(), &mut tracker)?;
+            m.slice(10, &mut 0, &cancel, &mut |_| {}, &mut BootProfile::default(), &mut tracker)?;
             assert_eq!(m.vm.cpu.icount, 10);
             m.post_signal(pid, 0, 17);
             m.post_signal(pid, 0, 9);
-            m.slice(20, &mut 0, &mut |_| {}, &mut BootProfile::default(), &mut tracker)?;
+            m.slice(20, &mut 0, &cancel, &mut |_| {}, &mut BootProfile::default(), &mut tracker)?;
             assert_eq!(m.termination_signal, Some(9));
             assert_eq!(m.vm.cpu.icount, 10);
         }
@@ -4093,6 +4228,45 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn extended_vfp_writeback_does_not_double_update_base() -> Result<()> {
+        for native in [false, true] {
+            let mut m = fixture()?;
+            m.vm.enable_jit = native;
+            m.vm.jit_warmup = 0;
+            // fstmdbx sp!, {d8} (0xed2d8b03); fldmiax r12!, {d8} (0xecbc8b03)
+            let code = [0xed2d_8b03u32, 0xecbc_8b03u32];
+            m.put(0x1000, &code.map(u32::to_le_bytes).concat())?;
+            (m.vm.cpu.arch.on_boot)(&mut m.vm.cpu, 0x1000);
+            let d8 = m.vm.cpu.arch.sleigh.get_varnode("d8").unwrap();
+            let s16 = m.vm.cpu.arch.sleigh.get_varnode("s16").unwrap();
+            let bits = 0x0000_0100_0000_0100u64;
+            m.vm.cpu.write_var(d8, bits);
+            set(&mut m.vm.cpu, 13, 0x2080); // sp
+            assert_eq!(
+                m.vm.step(1),
+                VmExit::UnhandledException((ExceptionCode::UnimplementedOp, 0))
+            );
+            assert!(m.assist_instruction()?);
+            // sp decremented once by 12 bytes (not 24) and d8 stored at sp (= 0x2074).
+            assert_eq!(reg(&m.vm.cpu, 13), 0x2074);
+            assert_eq!(m.read(0x2074, 8)?, bits.to_le_bytes());
+
+            // Clobber d8, then restore via fldmiax r12!, {d8} from r12 = 0x2074.
+            m.vm.cpu.write_var(d8, 0xdead_beef_cafe_babeu64);
+            set(&mut m.vm.cpu, 12, 0x2074);
+            assert_eq!(
+                m.vm.step(1),
+                VmExit::UnhandledException((ExceptionCode::UnimplementedOp, 0))
+            );
+            assert!(m.assist_instruction()?);
+            // r12 incremented once by 12 bytes (not 24) and d8/s16 restored exactly.
+            assert_eq!(reg(&m.vm.cpu, 12), 0x2080);
+            assert_eq!(m.vm.cpu.read_var::<u64>(d8), bits);
+            assert_eq!(m.vm.cpu.read_var::<u32>(s16), 0x100);
+        }
+        Ok(())
+    }
+    #[test]
     fn fork_separates_memory_and_shares_the_file_offset() -> Result<()> {
         let mut m = fixture()?;
         m.put(0x2000, b"parent")?;
@@ -4178,6 +4352,356 @@ mod tests {
         m.process.background.set(false);
         m.program = "/System/Library/Frameworks/EventKit.framework/Support/calaccessd".into();
         assert!(!m.is_foreground_ui_task());
+        Ok(())
+    }
+    #[test]
+    fn optimizing_jit_flushes_registers_on_memory_fault_without_pre_mem_flush() -> Result<()> {
+        let mut m = fixture()?;
+        m.vm.use_optimizing_jit();
+        m.vm.enable_jit = true;
+        // ARM:
+        //   0x1000: mov r0, #0x42
+        //   0x1004: mov r1, #0x99
+        //   0x1008: ldr r2, [r3]      ; r3 = 0xdead0000 (unmapped -> ReadUnmapped fault!)
+        //   0x100c: bx lr
+        let code: [u32; 4] = [0xe3a0_0042, 0xe3a0_1099, 0xe593_2000, 0xe12f_ff1e];
+        for (i, w) in code.iter().enumerate() {
+            m.put(0x1000 + (i as u32) * 4, &w.to_le_bytes())?;
+        }
+        m.vm.cpu.set_isa_mode(0);
+        m.vm.cpu.write_pc(0x1000);
+        set(&mut m.vm.cpu, 3, 0xdead_0000);
+        let exit = m.vm.step(10);
+        assert_eq!(exit, VmExit::UnhandledException((ExceptionCode::ReadUnmapped, 0xdead_0000)));
+        assert_eq!(reg(&m.vm.cpu, 0), 0x42, "r0 must be flushed on fault even without FLUSH_BEFORE_MEM");
+        assert_eq!(reg(&m.vm.cpu, 1), 0x99, "r1 must be flushed on fault even without FLUSH_BEFORE_MEM");
+        assert_eq!(m.vm.cpu.read_pc(), 0x1008);
+        Ok(())
+    }
+    #[test]
+    fn superblock_chains_loop_respects_fuel_and_reports_exact_fault() -> Result<()> {
+        let mut m = fixture()?;
+        m.vm.use_optimizing_jit();
+        m.vm.enable_jit = true;
+        // ARM 2-block loop:
+        //   0x1000: add r0, r0, #1
+        //   0x1004: subs r1, r1, #1
+        //   0x1008: bne 0x1000
+        //   0x100c: ldr r2, [r3]      ; fault on exit when r3 is unmapped
+        let code: [u32; 4] = [0xe280_0001, 0xe251_1001, 0x1aff_fffc, 0xe593_2000];
+        for (i, w) in code.iter().enumerate() {
+            m.put(0x1000 + (i as u32) * 4, &w.to_le_bytes())?;
+        }
+        m.vm.cpu.set_isa_mode(0);
+        let g0 = m.vm.lift(0x1000).unwrap();
+        let g1 = m.vm.lift(0x100c).unwrap();
+        let mut pairs = Vec::new();
+        let mut block_ids = Vec::new();
+        for id in g0.range().chain(g1.range()) {
+            block_ids.push(id);
+            pairs.push((id, m.vm.code.blocks[id].clone()));
+        }
+        let entries = vec![
+            icicle_vm::cpu::lifter::BlockKey { vaddr: 0x1000, isa_mode: 0 },
+            icicle_vm::cpu::lifter::BlockKey { vaddr: 0x100c, isa_mode: 0 },
+        ];
+        let prepared = m.vm.jit.prepare_superblock(&pairs).unwrap();
+        let funcs = m.vm.jit.link_prepared_batch(vec![prepared]);
+        let func = funcs[0].expect("superblock link");
+        m.vm.jit.install_superblock(&entries, &block_ids, func);
+
+        // 1. Run 10 iterations (30 instructions) with fuel limit = 15 -> must stop cleanly at 15!
+        m.vm.cpu.write_pc(0x1000);
+        set(&mut m.vm.cpu, 0, 0);
+        set(&mut m.vm.cpu, 1, 10);
+        set(&mut m.vm.cpu, 3, 0xdead_0000);
+        let hits_before = m.vm.jit.jit_hit;
+        assert_eq!(m.vm.step(15), VmExit::InstructionLimit);
+        assert_eq!(reg(&m.vm.cpu, 0), 5);
+        assert_eq!(reg(&m.vm.cpu, 1), 5);
+        // Because the 5 iterations chained directly inside the superblock, jit_hit must stay tiny (<= 2)!
+        assert!(m.vm.jit.jit_hit - hits_before <= 2, "expected direct loop chaining, got {} hits", m.vm.jit.jit_hit - hits_before);
+
+        // 2. Finish remaining 5 iterations and hit the unmapped load at 0x100c.
+        let exit = m.vm.step(50);
+        assert_eq!(exit, VmExit::UnhandledException((ExceptionCode::ReadUnmapped, 0xdead_0000)));
+        assert_eq!(reg(&m.vm.cpu, 0), 10);
+        assert_eq!(reg(&m.vm.cpu, 1), 0);
+        assert_eq!(m.vm.cpu.read_pc(), 0x100c);
+        Ok(())
+    }
+    #[test]
+    fn superblock_disabled_by_default() {
+        if std::env::var_os("ALUMINA_ENABLE_SUPERBLOCK").is_none() {
+            assert!(!icicle_vm::superblock_enabled());
+        }
+    }
+    #[test]
+    fn optimizing_jit_mid_block_exit_and_fault_preserves_exact_state_and_fuel() -> Result<()> {
+        // Compare optimizing JIT (flush_before_mem=false) directly against the interpreter on both
+        // a mid-block memory fault and a mid-block SVC: registers, pc, exit code, and icount must match.
+        let fault_code: [u32; 6] = [
+            0xe3a0_000b, // mov r0, #11
+            0xe3a0_1016, // mov r1, #22
+            0xe080_0001, // add r0, r0, r1  -> r0 = 33
+            0xe593_2000, // ldr r2, [r3]    -> ReadUnmapped fault
+            0xe3a0_0063, // mov r0, #99     (must NOT execute)
+            0xe12f_ff1e, // bx lr
+        ];
+        let mut interp = fixture()?;
+        let mut opt_jit = fixture()?;
+        interp.vm.enable_jit = false;
+        opt_jit.vm.use_optimizing_jit();
+        opt_jit.vm.enable_jit = true;
+        for m in [&mut interp, &mut opt_jit] {
+            for (i, w) in fault_code.iter().enumerate() {
+                m.put(0x1000 + (i as u32) * 4, &w.to_le_bytes())?;
+            }
+            m.vm.cpu.set_isa_mode(0);
+            m.vm.cpu.write_pc(0x1000);
+            set(&mut m.vm.cpu, 3, 0xdead_0000);
+        }
+        let ic_i = interp.vm.cpu.icount();
+        let ic_j = opt_jit.vm.cpu.icount();
+        let ex_i = interp.vm.step(20);
+        let ex_j = opt_jit.vm.step(20);
+        assert_eq!(ex_j, VmExit::UnhandledException((ExceptionCode::ReadUnmapped, 0xdead_0000)));
+        assert_eq!(ex_j, ex_i);
+        assert_eq!(reg(&opt_jit.vm.cpu, 0), 33);
+        assert_eq!(reg(&opt_jit.vm.cpu, 1), 22);
+        for r in 0..=15 {
+            assert_eq!(reg(&opt_jit.vm.cpu, r), reg(&interp.vm.cpu, r), "fault reg r{r} mismatch");
+        }
+        assert_eq!(opt_jit.vm.cpu.read_pc(), interp.vm.cpu.read_pc());
+        assert_eq!(opt_jit.vm.cpu.icount() - ic_j, interp.vm.cpu.icount() - ic_i, "fault icount mismatch vs interpreter");
+
+        // 2. Mid-block SVC (syscall exception): verify bit-exact match vs interpreter.
+        let svc_code: [u32; 5] = [0xe3a0_0007, 0xe3a0_1008, 0xef00_0080, 0xe080_0001, 0xe12f_ff1e];
+        let mut interp2 = fixture()?;
+        let mut opt_jit2 = fixture()?;
+        interp2.vm.enable_jit = false;
+        opt_jit2.vm.use_optimizing_jit();
+        opt_jit2.vm.enable_jit = true;
+        for m in [&mut interp2, &mut opt_jit2] {
+            for (i, w) in svc_code.iter().enumerate() {
+                m.put(0x1000 + (i as u32) * 4, &w.to_le_bytes())?;
+            }
+            m.vm.cpu.set_isa_mode(0);
+            m.vm.cpu.write_pc(0x1000);
+        }
+        let ic2_i = interp2.vm.cpu.icount();
+        let ic2_j = opt_jit2.vm.cpu.icount();
+        let ex2_i = interp2.vm.step(20);
+        let ex2_j = opt_jit2.vm.step(20);
+        assert_eq!(ex2_j, VmExit::UnhandledException((ExceptionCode::Syscall, 0x80)));
+        assert_eq!(ex2_j, ex2_i);
+        for r in 0..=15 {
+            assert_eq!(reg(&opt_jit2.vm.cpu, r), reg(&interp2.vm.cpu, r), "svc reg r{r} mismatch");
+        }
+        assert_eq!(opt_jit2.vm.cpu.read_pc(), interp2.vm.cpu.read_pc());
+        assert_eq!(opt_jit2.vm.cpu.icount() - ic2_j, interp2.vm.cpu.icount() - ic2_i, "svc icount mismatch vs interpreter");
+        Ok(())
+    }
+    #[test]
+    fn nat2_cache_roundtrip_old_tier0_and_optimized_reload_with_fallback() -> Result<()> {
+        // ARM routine:
+        //   0x1000: add r0, r0, #3
+        //   0x1004: add r0, r0, r1
+        //   0x1008: bx lr
+        //   0x100c: sub r0, r0, #1       ; second block used for missing-slot fallback check
+        //   0x1010: bx lr
+        let code: [u32; 5] = [0xe280_0003, 0xe080_0001, 0xe12f_ff1e, 0xe240_0001, 0xe12f_ff1e];
+        let tmp_dir = std::env::temp_dir().join(format!("alumina-nat2-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir)?;
+
+        for (label, use_opt) in [("tier0", false), ("tier1_opt", true)] {
+            let ir_path = tmp_dir.join(format!("{label}.ir"));
+            let nat_path = tmp_dir.join(format!("{label}.bin"));
+
+            // 1. Produce NAT2 image + lifts.ir:
+            //    - "tier0" simulates an existing pre-P1 Tier-0 NAT2 cache via export_cache
+            //    - "tier1_opt" simulates --precompile optimizing JIT NAT2 via export_precompiled
+            let mut builder = fixture()?;
+            if use_opt {
+                builder.vm.use_optimizing_jit();
+            }
+            builder.vm.enable_jit = true;
+            builder.vm.jit_warmup = 0;
+            for (i, w) in code.iter().enumerate() {
+                builder.put(0x1000 + (i as u32) * 4, &w.to_le_bytes())?;
+            }
+            let identity = icicle_vm::NativeImage::identity(env!("ARMV7_COMPILER_BUILD"), &builder.vm.cpu);
+            builder.vm.share_text(0x1000..0x2000, &builder.world.lifts);
+            let (ir_n, nat_n) = if use_opt {
+                let prepared = builder
+                    .world
+                    .lifts
+                    .prepare_owned(&mut builder.vm, 0x1000, 0, true)
+                    .expect("optimizing precompile prepare_owned");
+                let entry = prepared.into_compiled_entry().expect("compiled entry");
+                assert!(entry.has_native(), "optimizing precompile must produce native code");
+                icicle_vm::SharedLifts::export_precompiled(
+                    None,
+                    None,
+                    vec![entry],
+                    &ir_path,
+                    &nat_path,
+                    identity,
+                )?
+            } else {
+                builder.world.lifts.enable_persistence(true);
+                builder.vm.cpu.set_isa_mode(0);
+                builder.vm.cpu.write_pc(0x1000);
+                set(&mut builder.vm.cpu, 0, 10);
+                set(&mut builder.vm.cpu, 1, 5);
+                set(&mut builder.vm.cpu, 14, 0x1000);
+                assert_eq!(builder.vm.step(3), VmExit::InstructionLimit);
+                assert_eq!(reg(&builder.vm.cpu, 0), 18, "{label} initial run");
+                builder.world.lifts.export_cache(&ir_path, &nat_path, identity)?
+            };
+            assert!(ir_n >= 1 && nat_n >= 1, "{label}: expected exported ir={ir_n} nat={nat_n}");
+            let raw_nat = std::fs::read(&nat_path)?;
+            assert_eq!(&raw_nat[..4], b"NAT2", "{label}: must write NAT2 magic");
+
+            // Wrong identity must cleanly reject NAT2 (fallback compatibility) without panicking.
+            let mut bad_identity = identity;
+            bad_identity[0] ^= 0xff;
+            assert!(
+                icicle_vm::NativeImage::from_bytes(std::sync::Arc::from(raw_nat.clone()), bad_identity)?
+                    .is_none(),
+                "{label}: mismatched identity must reject NAT2 cleanly"
+            );
+
+            // 2. Reload into a completely fresh VM + SharedLifts (old NAT2 & optimized NAT2 reload + missing-slot fallback)
+            let mut reload = fixture()?;
+            reload.vm.enable_jit = true;
+            reload.vm.jit_warmup = 0;
+            for (i, w) in code.iter().enumerate() {
+                reload.put(0x1000 + (i as u32) * 4, &w.to_le_bytes())?;
+            }
+            let archive = icicle_vm::LiftArchive::from_owned(std::fs::read(&ir_path)?)
+                .expect("saved lifts archive must reload");
+            let image = icicle_vm::NativeImage::from_bytes(std::sync::Arc::from(raw_nat), identity)?
+                .expect("saved NAT2 image must match identity and reload");
+            assert_eq!(image.native_count(), nat_n);
+            reload.world.lifts.use_archive(archive);
+            reload.world.lifts.use_native_image(image);
+            reload.vm.share_text(0x1000..0x2000, &reload.world.lifts);
+
+            // Hit cached NAT2 block at 0x1000
+            reload.vm.cpu.set_isa_mode(0);
+            reload.vm.cpu.write_pc(0x1000);
+            set(&mut reload.vm.cpu, 0, 100);
+            set(&mut reload.vm.cpu, 1, 20);
+            set(&mut reload.vm.cpu, 14, 0x100c);
+            assert_eq!(reload.vm.step(3), VmExit::InstructionLimit);
+            assert_eq!(reg(&reload.vm.cpu, 0), 123, "{label} NAT2 reload result");
+            assert!(reload.vm.shared_jit_reuses > 0, "{label}: must reuse NAT2 native slot");
+            assert_eq!(reload.vm.cpu.read_pc(), 0x100c);
+
+            // Missing-slot fallback: 0x100c was never in NAT2 -> must cleanly lift & JIT-compile at runtime
+            set(&mut reload.vm.cpu, 14, 0x1000);
+            assert_eq!(reload.vm.step(2), VmExit::InstructionLimit);
+            assert_eq!(reg(&reload.vm.cpu, 0), 122, "{label} missing-slot fallback result");
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn thumb_neon_scalar_vqrdmulh_uses_thumb_dm_register() -> Result<()> {
+        // Exact Thumb-2 encodings from iOS 4.1 (8B118) ImageIO JPEG IDCT & ycc_rgb_convert:
+        //   0xff94 0x4d41 -> vqrdmulh.s16 q2, q2, d1[0]  (Vn[2:0]=4, real Dm=d1)
+        //   0xffd2 0x8de0 -> vqrdmulh.s16 q12, q9, d0[2] (Vn[2:0]=2, real Dm=d0)
+        // Prior to fixing vmlDmA in ARMneon.sinc, TMode=1 used ARM-mode Dm_3 (Vn[2:0]) instead of thv_Dm_3.
+        let insns: [u16; 4] = [0xff94, 0x4d41, 0xffd2, 0x8de0];
+        for jit in [false, true] {
+            let mut m = fixture()?;
+            m.vm.enable_jit = jit;
+            m.vm.jit_warmup = 0;
+            for (i, h) in insns.iter().enumerate() {
+                m.put(0x1000 + (i as u32) * 2, &h.to_le_bytes())?;
+            }
+            let d0 = m.vm.cpu.arch.sleigh.get_varnode("d0").unwrap();
+            let d1 = m.vm.cpu.arch.sleigh.get_varnode("d1").unwrap();
+            let d2 = m.vm.cpu.arch.sleigh.get_varnode("d2").unwrap();
+            let d4 = m.vm.cpu.arch.sleigh.get_varnode("d4").unwrap();
+            let q2 = m.vm.cpu.arch.sleigh.get_varnode("q2").unwrap();
+            let q9 = m.vm.cpu.arch.sleigh.get_varnode("q9").unwrap();
+            let q12 = m.vm.cpu.arch.sleigh.get_varnode("q12").unwrap();
+
+            // Put true scalars in d1[0]=0x4000 (0.5) and d0[2]=0x2000 (0.25);
+            // put poison values in d4 and d2 which the broken ARM-mode Dm_3 would read.
+            m.vm.cpu.write_var(d1, 0x0000_0000_0000_4000u64);
+            m.vm.cpu.write_var(d0, 0x0000_2000_0000_0000u64);
+            m.vm.cpu.write_var(d4, 0x7fff_7fff_7fff_7fffu64); // d4 is low half of q2 -> overwritten below!
+            // Set q2 lanes to [2000, -4000, 1000, 0, 8000, -8000, 4000, 6000]
+            let q2_in: [i16; 8] = [2000, -4000, 1000, 0, 8000, -8000, 4000, 6000];
+            let mut q2_bytes = [0u8; 16];
+            for (i, v) in q2_in.iter().enumerate() {
+                q2_bytes[2 * i..2 * i + 2].copy_from_slice(&v.to_le_bytes());
+            }
+            m.vm.cpu.write_var(q2, u128::from_le_bytes(q2_bytes));
+            m.vm.cpu.write_var(d2, 0x7fff_7fff_7fff_7fffu64);
+            let q9_in: [i16; 8] = [4000, -8000, 12000, -16000, 400, -400, 0, 800];
+            let mut q9_bytes = [0u8; 16];
+            for (i, v) in q9_in.iter().enumerate() {
+                q9_bytes[2 * i..2 * i + 2].copy_from_slice(&v.to_le_bytes());
+            }
+            m.vm.cpu.write_var(q9, u128::from_le_bytes(q9_bytes));
+            m.vm.cpu.write_var(q12, 0u128);
+
+            m.vm.cpu.set_isa_mode(1);
+            m.vm.cpu.write_pc(0x1000);
+            assert_eq!(m.vm.step(2), VmExit::InstructionLimit);
+
+            let q2_out: u128 = m.vm.cpu.read_var(q2);
+            let q12_out: u128 = m.vm.cpu.read_var(q12);
+            let q2_lanes: [i16; 8] = std::array::from_fn(|i| i16::from_le_bytes(q2_out.to_le_bytes()[2 * i..2 * i + 2].try_into().unwrap()));
+            let q12_lanes: [i16; 8] = std::array::from_fn(|i| i16::from_le_bytes(q12_out.to_le_bytes()[2 * i..2 * i + 2].try_into().unwrap()));
+            assert_eq!(q2_lanes, [1000, -2000, 500, 0, 4000, -4000, 2000, 3000], "jit={jit} vqrdmulh q2,q2,d1[0]");
+            assert_eq!(q12_lanes, [1000, -2000, 3000, -4000, 100, -100, 0, 200], "jit={jit} vqrdmulh q12,q9,d0[2]");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn thumb_neon_self_vzip_preserves_both_operands() -> Result<()> {
+        // Exact Thumb-2 encoding from iOS 4.1 (8B118) CoreGraphics glyph mask expander:
+        //   0xfff2 0x61e6 -> vzip.8 q11, q11 (executed twice to replicate 4 alpha bytes to 4x4 RGBA lanes)
+        // Prior to saving `other = Qm` before writing `Qd`, self-vzip corrupted R vs G/B lanes.
+        let insns: [u16; 4] = [0xfff2, 0x61e6, 0xfff2, 0x61e6];
+        for jit in [false, true] {
+            let mut m = fixture()?;
+            m.vm.enable_jit = jit;
+            m.vm.jit_warmup = 0;
+            for (i, h) in insns.iter().enumerate() {
+                m.put(0x1000 + (i as u32) * 2, &h.to_le_bytes())?;
+            }
+            let q11 = m.vm.cpu.arch.sleigh.get_varnode("q11").unwrap();
+            let input: [u8; 16] = [
+                0x00, 0x00, 0x0b, 0x99,
+                0x00, 0x00, 0x0b, 0x99,
+                0x00, 0x00, 0x0b, 0x99,
+                0x00, 0x00, 0x0b, 0x99,
+            ];
+            m.vm.cpu.write_var(q11, u128::from_le_bytes(input));
+            m.vm.cpu.set_isa_mode(1);
+            m.vm.cpu.write_pc(0x1000);
+            assert_eq!(m.vm.step(2), VmExit::InstructionLimit);
+            let out: u128 = m.vm.cpu.read_var(q11);
+            assert_eq!(
+                out.to_le_bytes(),
+                [
+                    0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00,
+                    0x0b, 0x0b, 0x0b, 0x0b,
+                    0x99, 0x99, 0x99, 0x99,
+                ],
+                "jit={jit} double self-vzip.8 q11, q11"
+            );
+        }
         Ok(())
     }
 }

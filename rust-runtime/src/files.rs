@@ -132,6 +132,8 @@ pub struct OpenFile {
     pub phoenix_channel: Option<crate::modem_phoenix::PhoenixChannel>,
     /// The modem's end of an open `/dev/cu.debug`.
     pub modem_uart: Option<Rc<Endpoint>>,
+    /// In-memory Darwin PTY endpoint (`/dev/ptmx` master or `/dev/ttysNNN` slave).
+    pub pty: Option<crate::pty::PtyEnd>,
 }
 impl OpenFile {
     pub fn guarded(&self, flag: u32) -> bool { self.guard.is_some_and(|(_, flags)| flags & flag != 0) }
@@ -161,6 +163,7 @@ impl OpenFile {
             ice3_channel: None,
             phoenix_channel: None,
             modem_uart: None,
+            pty: None,
         }
     }
 }

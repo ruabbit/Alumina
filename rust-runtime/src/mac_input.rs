@@ -10,6 +10,8 @@ unsafe extern "C" {
     #[cfg(test)]
     fn armv7_guest_point(x: f64, y: f64, left: f64, top: f64, w: f64, h: f64, guest_w: f64, guest_h: f64, out: *mut f64);
     #[cfg(test)]
+    fn armv7_scale_wheel_delta(delta: f64, precise: bool, guest_w: f64, rect_w: f64) -> f64;
+    #[cfg(test)]
     fn armv7_test_horizontal_swipe(
         guest_w: f64, guest_h: f64, start_x: f64, start_y: f64,
         dxs: *const f64, dys: *const f64, count: i32,
@@ -102,4 +104,23 @@ fn horizontal_wheel_swipe_locks_axis_avoids_keyboard_and_does_not_reanchor() {
         assert_eq!(y, y0, "horizontal axis lock should prevent vertical drift");
     }
     assert_eq!(xs[n - 1], 319.0);
+}
+
+#[cfg(test)]
+#[test]
+fn precise_trackpad_wheel_damps_small_swipes_and_preserves_continuous_scroll() {
+    // Small precise deltas are damped to 50% so micro-swipes stay controllable.
+    let small = unsafe { armv7_scale_wheel_delta(2.0, true, 320.0, 320.0) };
+    assert!((small - 1.0).abs() < 1e-6, "expected 1.0, got {small}");
+    let neg_small = unsafe { armv7_scale_wheel_delta(-3.0, true, 320.0, 320.0) };
+    assert!((neg_small + 1.5).abs() < 1e-6, "expected -1.5, got {neg_small}");
+    // Mid-range deltas ramp smoothly toward 1:1.
+    let mid = unsafe { armv7_scale_wheel_delta(12.0, true, 320.0, 320.0) };
+    assert!(mid > 8.0 && mid < 10.5, "expected smooth ramp around 9.0, got {mid}");
+    // Large continuous swipes stay 1:1 (full guest displacement).
+    let large = unsafe { armv7_scale_wheel_delta(24.0, true, 320.0, 320.0) };
+    assert!((large - 24.0).abs() < 1e-6, "expected 24.0, got {large}");
+    // Non-precise stepped mouse wheel keeps 32x per detent.
+    let stepped = unsafe { armv7_scale_wheel_delta(1.0, false, 320.0, 320.0) };
+    assert!((stepped - 32.0).abs() < 1e-6, "expected 32.0, got {stepped}");
 }

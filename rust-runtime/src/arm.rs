@@ -1,6 +1,6 @@
 use crate::machine::{Machine, reg, set};
 use anyhow::Result;
-use icicle_vm::cpu::ValueSource;
+use icicle_vm::cpu::{ExceptionCode, ValueSource};
 impl Machine {
     pub fn assist_instruction(&mut self) -> Result<bool> {
         let pc = self.vm.cpu.read_pc() as u32;
@@ -8,6 +8,19 @@ impl Machine {
         let bytes = self.read(pc, 4)?;
         let raw = u32::from_le_bytes(bytes.try_into().unwrap());
         let word = if thumb { raw.rotate_left(16) } else { raw };
+        // ARMv6 CP15 memory/instruction barriers (MCR p15, 0, Rt, c7, c10, 5 = DMB;
+        // c7, c10, 4 = DSB; c7, c5, 4 = ISB/PrefetchFlush), emitted by armv6 slices
+        // such as Cydia.app. Single-core user-space emulation treats barriers as NOPs.
+        if (!thumb || (word & 0xf000_0000) == 0xe000_0000)
+            && matches!(
+                word & 0x0fff_0fff,
+                0x0e07_0fba | 0x0e07_0f9a | 0x0e07_0f95
+            )
+        {
+            self.vm.cpu.exception = Default::default();
+            self.vm.cpu.write_pc(u64::from(pc.wrapping_add(4)));
+            return Ok(true);
+        }
         // Integer NEON VMAX / VMIN (A1 / T1): 8-, 16-, and 32-bit signed/unsigned lanes.
         let is_vmax_vmin_t1 = thumb && (word & 0xef80_0f00) == 0xef00_0600;
         let is_vmax_vmin_a1 = !thumb && (word & 0xfe80_0f00) == 0xf200_0600;
@@ -115,7 +128,18 @@ impl Machine {
             {
                 let size = (word & 255) * 4;
                 let base = reg(&self.vm.cpu, rn);
-                let addr = if up { base } else { base.wrapping_sub(size) };
+                // SLEIGH decodes FSTMX/FLDMX (imm8 odd) as coprocessor STC/LDC, whose
+                // addrmode5/taddrmode5 executes base-register writeback BEFORE raising
+                // UnimplementedOp. Undo that offset when computing the transfer address
+                // and avoid applying writeback a second time.
+                let already_wb =
+                    wb && self.vm.cpu.exception.code == ExceptionCode::UnimplementedOp as u32;
+                let orig_base = if already_wb {
+                    if up { base.wrapping_sub(size) } else { base.wrapping_add(size) }
+                } else {
+                    base
+                };
+                let addr = if up { orig_base } else { orig_base.wrapping_sub(size) };
                 let regs: Vec<_> = (first..first + n)
                     .map(|i| {
                         self.vm
@@ -140,11 +164,11 @@ impl Machine {
                     }
                     self.put(addr, &data)?;
                 }
-                if wb {
+                if wb && !already_wb {
                     set(
                         &mut self.vm.cpu,
                         rn,
-                        if up { base.wrapping_add(size) } else { addr },
+                        if up { orig_base.wrapping_add(size) } else { addr },
                     )
                 }
                 self.vm.cpu.exception = Default::default();

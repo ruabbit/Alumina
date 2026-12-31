@@ -30,12 +30,16 @@ struct __attribute__((packed, aligned(4))) Path {
 };
 struct __attribute__((packed, aligned(4))) Hand {
     uint32_t phase;
+#if GS_INPUT_ABI == 4
+    uint8_t reserved[29], path_count, pad[2];
+#else
     uint8_t reserved[30], path_count, pad;
+#endif
     struct Path paths[2];
 };
 _Static_assert(sizeof(struct Event) == 52 && offsetof(struct Event,timestamp) == 28, "GSEvent layout");
 _Static_assert(sizeof(struct Path) == (GS_INPUT_ABI == 6 ? 28 : 24), "GSPathInfo stride");
-_Static_assert(offsetof(struct Hand, path_count) == 34 && offsetof(struct Hand, paths[0].location) == 48, "GSHandInfo layout");
+_Static_assert(offsetof(struct Hand, path_count) == (GS_INPUT_ABI == 4 ? 33 : 34) && offsetof(struct Hand, paths[0].location) == 48, "GSHandInfo layout");
 static void send_event(struct Event *e, uint32_t type, uint32_t pid) {
     e->type = type;
     e->timestamp = FN(GSCurrentEventTimestamp,uint64_t,void)();

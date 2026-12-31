@@ -34,6 +34,11 @@ pub enum Wait {
         sets: [u32; 3],
         deadline: Option<Instant>,
     },
+    Poll {
+        fds: u32,
+        nfds: u32,
+        deadline: Option<Instant>,
+    },
     Events(u32, u32, u32, Option<Instant>),
     Semaphore(u32, Option<Instant>),
     Mach(u32, u32, u32, u32, Option<Instant>),
@@ -456,7 +461,7 @@ impl Machine {
                 #[cfg(target_os="macos")]
                 let result = {
                     let delayed = match &wait {
-                        Wait::Select {deadline,..} | Wait::Events(_,_,_,deadline) =>
+                        Wait::Select {deadline,..} | Wait::Poll {deadline,..} | Wait::Events(_,_,_,deadline) =>
                             !expired(*deadline, self.world.clock.now()),
                         Wait::Socket(..) => true,
                         _ => false,
@@ -590,7 +595,7 @@ impl Machine {
                     *t
                 }
                 Wait::Sleep(t) | Wait::ThreadSwitch(t) | Wait::WorkIdle(t) => Some(*t),
-                Wait::Select { deadline, .. } => {
+                Wait::Select { deadline, .. } | Wait::Poll { deadline, .. } => {
                     has_io_wait = true;
                     *deadline
                 }
@@ -618,7 +623,10 @@ impl Machine {
             }
         }
         #[cfg(target_os = "macos")]
-        if has_io_wait && self.files.open.values().any(|file| file.host.borrow().is_some()) {
+        if has_io_wait
+            && (self.files.open.values().any(|file| file.host.borrow().is_some())
+                || !self.world.port_forwards.borrow().is_empty())
+        {
             wait = wait.min(HOST_IO_RECHECK);
         }
         if self.rights.devices.needs_frequent_poll() {
@@ -750,7 +758,12 @@ impl Machine {
                 v.locks.push(std::rc::Rc::downgrade(file));
                 (0, false)
             }
-            Wait::Socket(id, args) => return self.socket_call(id, args),
+            Wait::Socket(id, args) => {
+                if matches!(id, 30 | 404) {
+                    self.world.poll_port_forwards();
+                }
+                return self.socket_call(id, args);
+            }
             Wait::Child(target, status, flags, usage) => {
                 let pid = self.process.pid;
                 let matches = |id: u32| match target as i32 {
@@ -817,6 +830,13 @@ impl Machine {
                     return Ok(Some((9, true)));
                 };
                 if file.defunct.get() { return Ok(Some((57, true))); }
+                if let Some(pty) = &file.pty {
+                    let Some(bytes) = pty.read(len as usize) else {
+                        return Ok(None);
+                    };
+                    self.put(addr, &bytes)?;
+                    return Ok(Some((bytes.len() as u32, false)));
+                }
                 let Some(ep) = file.endpoint.get() else {
                     return Ok(Some((9, true)));
                 };
@@ -829,6 +849,7 @@ impl Machine {
                 (bytes.len() as u32, false)
             }
             Wait::Select { n, sets, deadline } => {
+                self.world.poll_port_forwards();
                 if n > 65536 {
                     return Ok(Some((22, true)));
                 }
@@ -856,6 +877,8 @@ impl Machine {
                             }
                             #[cfg(target_os="macos")]
                             0|1 if file.host.borrow().is_some()=>file.host.borrow().as_ref().unwrap().ready(i==1).is_some(),
+                            0 if file.pty.is_some() => file.pty.as_ref().unwrap().readable(),
+                            1 if file.pty.is_some() => true,
                             0 if file.backlog.get().is_some() => !file.pending.borrow().is_empty(),
                             0 if file.name == "kqueue" => self.ready_event(fd).is_some(),
                             0 => file
@@ -884,7 +907,89 @@ impl Machine {
                 }
                 (total, false)
             }
+            Wait::Poll { fds, nfds, deadline } => {
+                self.world.poll_port_forwards();
+                if nfds > 65536 {
+                    return Ok(Some((22, true)));
+                }
+                let Ok(mut raw) = self.read(fds, nfds as usize * 8) else {
+                    return Ok(Some((14, true)));
+                };
+                let mut total = 0u32;
+                for slot in raw.chunks_exact_mut(8) {
+                    let fd = i32::from_le_bytes(slot[0..4].try_into().unwrap());
+                    let events = i16::from_le_bytes(slot[4..6].try_into().unwrap());
+                    let revents: i16 = if fd < 0 {
+                        0
+                    } else if let Some(file) = self.files.open.get(&(fd as u32)) {
+                        if file.defunct.get() {
+                            0x0010 // POLLHUP
+                        } else if file.name == "/dev/tlinput" {
+                            if events & 0x0001 != 0 && self.readable_input_bytes() != 0 { 0x0001 } else { 0 }
+                        } else if cfg!(target_os = "macos") && file.host.borrow().is_some() {
+                            #[cfg(target_os = "macos")]
+                            { file.host.borrow().as_ref().unwrap().poll_revents(events) }
+                            #[cfg(not(target_os = "macos"))]
+                            { 0 }
+                        } else if let Some(pty) = &file.pty {
+                            let mut r = 0i16;
+                            if events & 0x0001 != 0 && pty.available() > 0 {
+                                r |= 0x0001;
+                            }
+                            if pty.peer_closed() {
+                                r |= 0x0010;
+                                if events & 0x0001 != 0 {
+                                    r |= 0x0001;
+                                }
+                            }
+                            if events & 0x0004 != 0 {
+                                r |= 0x0004;
+                            }
+                            r
+                        } else if file.backlog.get().is_some() {
+                            if events & 0x0001 != 0 && !file.pending.borrow().is_empty() { 0x0001 } else { 0 }
+                        } else if file.name == "kqueue" {
+                            if events & 0x0001 != 0 && self.ready_event(fd as u32).is_some() { 0x0001 } else { 0 }
+                        } else if let Some(ep) = file.endpoint.get() {
+                            let mut r = 0i16;
+                            if events & 0x0001 != 0 && ep.readable && (ep.available() != 0 || ep.closed()) {
+                                r |= 0x0001;
+                            }
+                            if ep.closed() {
+                                r |= 0x0010;
+                            }
+                            if events & 0x0004 != 0 && ep.writable {
+                                r |= 0x0004;
+                            }
+                            r
+                        } else {
+                            let mut r = 0i16;
+                            if events & 0x0001 != 0 && file.name.starts_with('/') {
+                                r |= 0x0001;
+                            }
+                            if events & 0x0004 != 0 {
+                                r |= 0x0004;
+                            }
+                            r
+                        }
+                    } else {
+                        0x0020 // POLLNVAL
+                    };
+                    slot[6..8].copy_from_slice(&revents.to_le_bytes());
+                    if revents != 0 {
+                        total += 1;
+                    }
+                }
+                if total == 0 && !expired(deadline, self.world.clock.now()) {
+                    return Ok(None);
+                }
+                if nfds > 0 && self.put(fds, &raw).is_err() {
+                    return Ok(Some((14, true)));
+                }
+                (total, false)
+            }
             Wait::Events(fd, out, capacity, deadline) => {
+                self.world.poll_port_forwards();
                 let n = self.deliver_events(fd, out, capacity)?;
                 if n == 0 && !expired(deadline,self.world.clock.now()) {
                     return Ok(None);

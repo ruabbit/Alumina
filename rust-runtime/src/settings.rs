@@ -59,6 +59,7 @@ impl DeviceSettings {
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub struct Settings {
     pub offline_baseband: Option<bool>,
+    pub cydia_overlay: bool,
     pub devices: BTreeMap<String, DeviceSettings>,
     pub storage_dir: Option<PathBuf>,
 }
@@ -183,6 +184,7 @@ impl Settings {
         }
         Self {
             offline_baseband: value.get("offline_baseband").and_then(serde_json::Value::as_bool),
+            cydia_overlay: value.get("cydia_overlay").and_then(serde_json::Value::as_bool).unwrap_or(false),
             devices,
             storage_dir: read_path(&value, "storage_dir"),
         }
@@ -208,6 +210,7 @@ impl Settings {
             .collect();
         let text = serde_json::to_string_pretty(&serde_json::json!({
             "offline_baseband": self.offline_baseband,
+            "cydia_overlay": self.cydia_overlay,
             "devices": devices,
             "storage_dir": self.storage_dir,
         }))?;
@@ -248,6 +251,7 @@ mod tests {
             assert_eq!(Settings::load(&root), Settings::default());
             let mut settings = Settings {
                 offline_baseband: Some(false),
+                cydia_overlay: false,
                 devices: BTreeMap::new(),
                 storage_dir: Some(PathBuf::from("/tmp/alumina-data")),
             };
@@ -300,8 +304,18 @@ mod tests {
             assert_eq!(migrated.activation_mode(Device::IPod4_1), ActivationMode::VirtualHactivate);
             fs::write(root.join("settings.json"), "{not json")?;
             assert_eq!(Settings::load(&root), Settings::default());
-            fs::write(root.join("settings.json"), r#"{"offline_baseband":"yes","identity":5,"activation_records":"","storage_dir":""}"#)?;
+            fs::write(root.join("settings.json"), r#"{"offline_baseband":"yes","cydia_overlay":"yes","identity":5,"activation_records":"","storage_dir":""}"#)?;
             assert_eq!(Settings::load(&root), Settings::default());
+            assert!(!Settings::load(&root).cydia_overlay);
+            // Cydia overlay defaults to false and round-trips cleanly when toggled.
+            let mut cydia = Settings::default();
+            assert!(!cydia.cydia_overlay);
+            cydia.cydia_overlay = true;
+            cydia.save(&root)?;
+            assert!(Settings::load(&root).cydia_overlay);
+            cydia.cydia_overlay = false;
+            cydia.save(&root)?;
+            assert!(!Settings::load(&root).cydia_overlay);
             Ok(())
         })();
         fs::remove_dir_all(&root)?;

@@ -123,10 +123,24 @@ static uint32_t scalar(NSString *text, NSUInteger *index) {
     NSPoint b=NSMakePoint(bound(self.anchor.x+dx,self.maxX),bound(self.anchor.y+dy,self.maxY));
     contact(kind,a,b);
 }
+static double scaleWheelDelta(double delta, BOOL precise, double guestW, double rectW) {
+    if (delta == 0.0 || rectW <= 0.0 || guestW <= 0.0) return 0.0;
+    double gain = (precise ? 1.0 : 32.0) * guestW / rectW;
+    double scaled = delta * gain;
+    if (precise) {
+        // Damp small trackpad micro-swipes to avoid oversensitive jumps while
+        // preserving 1:1 tracking for sustained continuous scrolling.
+        double mag = fabs(scaled);
+        double factor = mag < 4.0 ? 0.50
+                      : (mag < 20.0 ? (0.50 + 0.50 * ((mag - 4.0) / 16.0)) : 1.0);
+        scaled *= factor;
+    }
+    return scaled;
+}
 - (void)processWheel:(NSEvent *)e at:(NSPoint)p {
     if (e.momentumPhase!=NSEventPhaseNone) return; // UIKit computes the flick after lift.
-    CGFloat gain=(e.hasPreciseScrollingDeltas ? 1. : 32.)*self.guestSize.width/self.guestRect.size.width;
-    CGFloat dx=e.scrollingDeltaX*gain, dy=e.scrollingDeltaY*gain;
+    CGFloat dx=scaleWheelDelta(e.scrollingDeltaX, e.hasPreciseScrollingDeltas, self.guestSize.width, self.guestRect.size.width);
+    CGFloat dy=scaleWheelDelta(e.scrollingDeltaY, e.hasPreciseScrollingDeltas, self.guestSize.width, self.guestRect.size.width);
     if (self.transforming) { self.anchor=NSMakePoint(bound(self.anchor.x+dx,self.maxX),bound(self.anchor.y+dy,self.maxY)); [self transformPacket:9]; return; }
     if (e.phase & NSEventPhaseCancelled) { [self finishGesture]; return; }
     if (e.phase & NSEventPhaseBegan) [self finishGesture];
@@ -248,6 +262,10 @@ void armv7_input_view(NSView *host, float x, float y, float w, float h, float gu
 void armv7_guest_point(double x, double y, double left, double top, double w, double h, double guestW, double guestH, double *out) {
     NSPoint p=guestPoint(NSMakePoint(x,y),NSMakeRect(left,top,w,h),NSMakeSize(guestW,guestH));
     out[0]=p.x; out[1]=p.y;
+}
+
+double armv7_scale_wheel_delta(double delta, bool precise, double guestW, double rectW) {
+    return scaleWheelDelta(delta, precise ? YES : NO, guestW, rectW);
 }
 
 // Pure wheel state transition helper used by unit tests to verify axis locking,

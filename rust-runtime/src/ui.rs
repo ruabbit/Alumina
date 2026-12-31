@@ -546,6 +546,7 @@ struct DeviceInspectorCache {
     volume_mb: f64,
     has_system: bool,
     has_ipsw: bool,
+    cydia_source: Option<Result<std::path::PathBuf, String>>,
     donor_identity: Option<Result<(String, Option<String>, Vec<String>), String>>,
     donor_records: Option<(bool, Option<(Color32, String)>)>,
 }
@@ -587,6 +588,14 @@ impl DeviceInspectorCache {
             self.has_system = false;
             self.has_ipsw = false;
         }
+        self.cydia_source = Some(
+            crate::dev_overlay::resolve_source_dir_for(
+                paths.dev_overlay.source_dir.as_deref(),
+                false,
+                true,
+            )
+            .map_err(|e| format!("{e:#}")),
+        );
 
         self.donor_identity = None;
         self.donor_records = None;
@@ -1088,6 +1097,12 @@ impl Desktop {
                     self.cache_status = None;
                     self.inspector_cache.invalidate();
                 }
+                #[cfg(unix)]
+                match self.paths.external_action.swap(crate::control_socket::ACTION_NONE, Ordering::AcqRel) {
+                    crate::control_socket::ACTION_STOP_QUIT => self.quit_after_stop = true,
+                    crate::control_socket::ACTION_REBOOT => self.restart_after_stop = true,
+                    _ => {}
+                }
                 if self.quit_after_stop {
                     mq::window::quit();
                 } else if self.restart_after_stop {
@@ -1284,11 +1299,10 @@ fn device_panel(
             });
     }
 
-    ui.add_space(12.0);
-
-    // 1. Baseband & SIM Card
-    section_card(ui, "Baseband & SIM", |ui| {
-        if device.has_baseband() {
+    // 1. Baseband & SIM Card (shown only on cellular devices; hidden completely on iPod touch)
+    if device.has_baseband() {
+        ui.add_space(12.0);
+        section_card(ui, "Baseband & SIM", |ui| {
             let mut baseband = paths.baseband_enabled();
             ui.add_enabled_ui(!busy, |ui| {
                 if ui.checkbox(&mut baseband, "Offline baseband").changed() {
@@ -1343,14 +1357,8 @@ fn device_panel(
                 paths.settings.set_sim_carrier(device, Some(carrier));
                 saved(paths, status, inspector_cache);
             }
-        } else {
-            ui.label(
-                RichText::new(format!("No cellular baseband on {}", device.display_name()))
-                    .size(12.5)
-                    .color(theme::TEXT_MUTED),
-            );
-        }
-    });
+        });
+    }
 
     ui.add_space(12.0);
 
@@ -2239,7 +2247,46 @@ fn device_panel(
 
     ui.add_space(12.0);
 
-    // 5. Advanced Card (collapsed by default)
+    // 5. Developer Overlay Card (Cydia, default OFF)
+    section_card(ui, "Developer overlay", |ui| {
+        let cli_forced = paths.dev_overlay.cydia;
+        let mut cydia = paths.cydia_enabled();
+        ui.add_enabled_ui(!busy && !cli_forced, |ui| {
+            if ui.checkbox(&mut cydia, "Enable Cydia developer overlay").changed() {
+                paths.settings.cydia_overlay = cydia;
+                saved(paths, status, inspector_cache);
+            }
+        });
+        if cli_forced {
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Enabled for this launch by --cydia")
+                    .size(11.5)
+                    .color(theme::WARN),
+            );
+        }
+        ui.add_space(4.0);
+        match inspector_cache.cydia_source.as_ref() {
+            Some(Ok(_)) => kv_row(ui, "Archive", "freeze.tar.gz ready", theme::LIVE),
+            Some(Err(_)) => kv_row(ui, "Archive", "freeze.tar.gz not found", theme::WARN),
+            None => {}
+        }
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "In-memory developer overlay (Cydia.app, dpkg, apt). Does not modify system.raw; stop and restart the guest to apply. Turning it off removes Cydia on the next boot and clears its SpringBoard icon cache without erasing your data volume.",
+                )
+                .size(11.5)
+                .color(theme::TEXT_MUTED),
+            )
+            .wrap(),
+        );
+    });
+
+    ui.add_space(12.0);
+
+    // 6. Advanced Card (collapsed by default)
     egui::Frame::new()
         .fill(theme::BG_CARD)
         .stroke(theme::hairline())
@@ -2633,6 +2680,15 @@ impl mq::EventHandler for Desktop {
                                 RichText::new(if bb_on { "Baseband on" } else { "Baseband off" })
                                     .size(11.5)
                                     .color(if bb_on { theme::TEXT_SECONDARY } else { theme::TEXT_MUTED }),
+                            );
+                        }
+                        #[cfg(target_os = "macos")]
+                        if self.paths.cydia_enabled() {
+                            toolbar_divider(u);
+                            u.label(
+                                RichText::new("Cydia overlay")
+                                    .size(11.5)
+                                    .color(theme::WARN),
                             );
                         }
 
@@ -3190,6 +3246,12 @@ impl mq::EventHandler for Desktop {
     }
 
     fn mouse_wheel_event(&mut self, x: f32, y: f32) {
+        #[cfg(target_os = "macos")]
+        {
+            let (dx, dy) = scale_panel_scroll_delta(x, y);
+            self.ui.mouse_wheel_points(dx, dy);
+        }
+        #[cfg(not(target_os = "macos"))]
         self.ui.mouse_wheel_event(x, y);
         mq::window::schedule_update()
     }
@@ -3246,6 +3308,27 @@ impl mq::EventHandler for Desktop {
             mq::window::cancel_quit();
         }
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn scale_panel_scroll_delta(dx: f32, dy: f32) -> (f32, f32) {
+    fn damp(v: f32) -> f32 {
+        let mag = v.abs();
+        if mag == 0.0 || !mag.is_finite() {
+            return 0.0;
+        }
+        // Gently damp tiny micro-swipes (<= 4 pt -> 0.65x) while keeping
+        // sustained continuous scrolling 1:1 in native AppKit points.
+        let factor = if mag < 4.0 {
+            0.65
+        } else if mag < 20.0 {
+            0.65 + 0.35 * ((mag - 4.0) / 16.0)
+        } else {
+            1.0
+        };
+        v * factor
+    }
+    (damp(dx), damp(dy))
 }
 
 fn changed_rows(previous: &[u8], current: &[u8], stride: usize) -> Option<std::ops::Range<usize>> {
@@ -3403,4 +3486,126 @@ fn theme_fonts_and_smooth_out_easing_are_valid() {
     assert!(theme::ease_smooth_out(0.5) > 0.8);
     assert_eq!(ctx.style().interaction.tooltip_delay, theme::DUR_MICRO);
     assert_eq!(ctx.style().visuals.panel_fill, theme::BG_CHROME);
+}
+
+#[cfg(test)]
+#[test]
+fn panel_scroll_damps_small_swipes_and_preserves_continuous_scrolling() {
+    let (dx0, dy0) = scale_panel_scroll_delta(0.0, 0.0);
+    assert_eq!((dx0, dy0), (0.0, 0.0));
+    let (_, small) = scale_panel_scroll_delta(0.0, -2.0);
+    assert!((small + 1.3).abs() < 1e-5, "expected -1.3, got {small}");
+    let (_, mid) = scale_panel_scroll_delta(0.0, -12.0);
+    assert!(mid < -9.0 && mid > -11.0, "expected smooth ramp around -9.9, got {mid}");
+    let (_, large) = scale_panel_scroll_delta(0.0, -24.0);
+    assert!((large + 24.0).abs() < 1e-5, "expected 1:1 continuous scroll -24.0, got {large}");
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn device_panel_hides_baseband_card_on_ipod_and_exposes_cydia_overlay_toggle() {
+    let root = std::env::temp_dir().join(format!("alumina-ui-panel-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let make_paths = |release: &'static crate::firmware::Release| -> Paths {
+        Paths {
+            pack: release.system_dir(&root),
+            spec: root.clone(),
+            config_dir: Some(root.clone()),
+            release,
+            firmware_progress: Default::default(),
+            settings: Default::default(),
+            baseband_switch: false,
+            hactivate_override: None,
+            port_forwards: Vec::new(),
+            dev_overlay: Default::default(),
+            usbmuxd_socket: None,
+            gdb: None,
+            control_socket: None,
+            control_mode: "gui",
+            external_action: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        }
+    };
+
+    let render_panel = |ctx: &egui::Context, paths: &mut Paths| -> (Vec<String>, f32) {
+        let mut status = String::new();
+        let mut confirm_erase = false;
+        let mut cache_status = None;
+        let mut profile_panel = ProfilePanelState::default();
+        let mut inspector_cache = DeviceInspectorCache::default();
+        let mut guest = String::from("/sbin/launchd");
+        let mut jit = true;
+        let mut content_height = 0.0f32;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 2000.0))),
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let top = ui.cursor().top();
+                let _ = device_panel(
+                    ui,
+                    paths,
+                    &mut status,
+                    &mut confirm_erase,
+                    false,
+                    None,
+                    &mut cache_status,
+                    &mut profile_panel,
+                    &mut inspector_cache,
+                    &mut guest,
+                    &mut jit,
+                );
+                content_height = ui.cursor().top() - top;
+            });
+        });
+        let mut texts = Vec::new();
+        for clipped in out.shapes {
+            if let egui::epaint::Shape::Text(t) = clipped.shape {
+                texts.push(t.galley.text().to_owned());
+            }
+        }
+        (texts, content_height)
+    };
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    apply_theme(&ctx);
+
+    // 1. iPhone 4s: Baseband & SIM card present, Cydia overlay card present and default OFF.
+    let mut iphone_paths = make_paths(&crate::firmware::IOS_613);
+    assert!(!iphone_paths.cydia_enabled());
+    let (iphone_texts, iphone_h) = render_panel(&ctx, &mut iphone_paths);
+    assert!(iphone_texts.iter().any(|t| t == "Baseband & SIM"), "iPhone must show Baseband & SIM card");
+    assert!(iphone_texts.iter().any(|t| t == "Developer overlay"), "Device panel must show Developer overlay card");
+    assert!(iphone_texts.iter().any(|t| t.contains("Enable Cydia developer overlay")));
+
+    // 2. Dynamic switch to iPod touch 5: Baseband & SIM card + placeholder + spacing completely gone.
+    iphone_paths.select(&crate::firmware::IPOD5_613);
+    let (ipod5_texts, ipod5_h) = render_panel(&ctx, &mut iphone_paths);
+    assert!(!ipod5_texts.iter().any(|t| t == "Baseband & SIM"), "iPod touch 5 must hide Baseband & SIM card");
+    assert!(!ipod5_texts.iter().any(|t| t.contains("No cellular baseband")), "iPod touch 5 must hide baseband placeholder");
+    assert!(ipod5_h + 60.0 < iphone_h, "hiding Baseband & SIM must reclaim vertical space (iphone={iphone_h}, ipod5={ipod5_h})");
+
+    // 3. Dynamic switch to iPod touch 4: Baseband & SIM card also hidden.
+    iphone_paths.select(&crate::firmware::IPOD4_41);
+    let (ipod4_texts, ipod4_h) = render_panel(&ctx, &mut iphone_paths);
+    assert!(!ipod4_texts.iter().any(|t| t == "Baseband & SIM"), "iPod touch 4 must hide Baseband & SIM card");
+    assert!((ipod4_h - ipod5_h).abs() < 20.0, "iPod 4 and iPod 5 layout height should match without empty baseband gap");
+
+    // 4. Dynamic switch back to iPhone 4s restores Baseband & SIM cleanly.
+    iphone_paths.select(&crate::firmware::IOS_613);
+    let (back_texts, back_h) = render_panel(&ctx, &mut iphone_paths);
+    assert!(back_texts.iter().any(|t| t == "Baseband & SIM"));
+    assert!((back_h - iphone_h).abs() < 2.0);
+
+    // 5. Cydia setting propagates into effective_dev_overlay() and defaults OFF.
+    assert!(!iphone_paths.effective_dev_overlay().cydia);
+    iphone_paths.settings.cydia_overlay = true;
+    assert!(iphone_paths.cydia_enabled());
+    assert!(iphone_paths.effective_dev_overlay().cydia);
+    assert!(iphone_paths.effective_dev_overlay().any_enabled());
+
+    let _ = std::fs::remove_dir_all(&root);
 }

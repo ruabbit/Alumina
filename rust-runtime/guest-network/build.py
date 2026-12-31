@@ -39,8 +39,8 @@ for i in range(word(28)):
   p+=n
 def build_input(directory):
  from macho import executable
- abi = 5 if (args.ios4_helpers and graphics_abi is None) else graphics_abi
- if abi not in (5, 6):
+ abi = 4 if (args.ios4_helpers and graphics_abi is None) else graphics_abi
+ if abi not in (4, 5, 6):
   raise ValueError(f'unsupported GraphicsServices input ABI {abi}')
  source = (here / 'inputd.c').read_text()
  required = {'mach_task_self_'} | (set(re.findall(r'FN\((\w+)', source)) - {'n'})

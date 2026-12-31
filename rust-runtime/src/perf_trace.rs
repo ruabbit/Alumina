@@ -235,6 +235,25 @@ pub fn record_input(phase: &str, source: &str, kind: u32, x: f32, y: f32, qlen: 
     );
 }
 
+pub fn record_display(asleep: bool, guest_ms: f64, pid: u32, program: &str) {
+    if !active() {
+        return;
+    }
+    write_record(
+        json!({
+            "type": "display",
+            "asleep": asleep,
+            "guest_ms": round2(guest_ms),
+            "pid": pid,
+            "program": program,
+        }),
+        false,
+        false,
+        false,
+        true,
+    );
+}
+
 pub fn record_ui_frame(
     seq: u64,
     present_to_ui_ms: f64,

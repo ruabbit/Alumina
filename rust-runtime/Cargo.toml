@@ -9,6 +9,10 @@ publish = false
 name = "armv7-runtime"
 path = "src/main.rs"
 
+[[bin]]
+name = "alumina-mcp"
+path = "src/bin/alumina_mcp.rs"
+
 [dependencies]
 pcode = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ef9019a6673df43198d6af543f571c1dadd85296" }
 getrandom = "0.4"

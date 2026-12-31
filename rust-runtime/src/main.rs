@@ -3,10 +3,14 @@ mod camera_frame;
 mod camera_isp;
 mod bplist;
 mod aot;
+mod app_install;
 mod arm;
 mod armv7s;
 mod clock;
 mod attributes;
+#[cfg(unix)]
+mod control_socket;
+mod dev_overlay;
 mod display;
 mod events;
 mod files;
@@ -18,6 +22,7 @@ mod profiles;
 #[cfg(target_os="macos")]
 mod settings;
 mod gli;
+mod gdb_rsp;
 mod inet;
 #[cfg(target_os="macos")]
 mod host_net;
@@ -38,6 +43,10 @@ mod modem_phoenix;
 mod modem_uart;
 mod modem_usb;
 mod perf_trace;
+mod port_forward;
+#[cfg(unix)]
+mod usbmuxd;
+mod pty;
 mod radio_query;
 mod iokit;
 mod kernel;
@@ -98,6 +107,24 @@ struct Paths {
     baseband_switch: bool,
     /// Optional CLI override: `Some(true)` for `--hactivate`, `Some(false)` for `--no-hactivate`.
     hactivate_override: Option<bool>,
+    /// Host-to-guest inbound TCP port forwards (`--forward [HOST:]HOST_PORT:GUEST_PORT`).
+    port_forwards: Vec<port_forward::PortForwardSpec>,
+    /// Isolated in-memory OpenSSH / CLI / Cydia developer overlay (`--ssh` / `--dev-overlay` / `--cydia`).
+    dev_overlay: dev_overlay::DevOverlayConfig,
+    /// User-space virtual `usbmuxd` Unix-domain socket (`--usbmuxd PATH`).
+    #[cfg(unix)]
+    usbmuxd_socket: Option<PathBuf>,
+    /// Built-in GDB / LLDB RSP debugging stub (`--gdb [HOST:]PORT`).
+    gdb: Option<gdb_rsp::GdbConfig>,
+    /// Local Unix-domain JSON-RPC control socket (`--control-socket PATH`).
+    #[cfg(unix)]
+    control_socket: Option<PathBuf>,
+    /// Launch mode label for control socket status (`"gui"` or `"headless"`).
+    #[cfg(unix)]
+    control_mode: &'static str,
+    /// External lifecycle action requested over `--control-socket` (stop/quit or reboot).
+    #[cfg(unix)]
+    external_action: Arc<std::sync::atomic::AtomicU8>,
 }
 impl Paths {
     fn identity(&self) -> Option<PathBuf> {
@@ -106,6 +133,26 @@ impl Paths {
         #[cfg(not(target_os = "macos"))]
         let _ = self;
         std::env::var_os("ALUMINA_DEVICE_IDENTITY").map(PathBuf::from)
+    }
+    fn cydia_enabled(&self) -> bool {
+        if self.dev_overlay.cydia {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.settings.cydia_overlay
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+    fn effective_dev_overlay(&self) -> dev_overlay::DevOverlayConfig {
+        let mut cfg = self.dev_overlay.clone();
+        if self.cydia_enabled() {
+            cfg.cydia = true;
+        }
+        cfg
     }
 }
 #[cfg(target_os="macos")]
@@ -305,6 +352,17 @@ fn paths(pack: Option<PathBuf>) -> Result<Paths> {
             release, pack: release.system_dir(storage), spec: root.join("resources"),
             config_dir: Some(config_dir), firmware_progress: Default::default(),
             settings, baseband_switch: false, hactivate_override: None,
+            port_forwards: Vec::new(),
+            dev_overlay: Default::default(),
+            #[cfg(unix)]
+            usbmuxd_socket: None,
+            gdb: None,
+            #[cfg(unix)]
+            control_socket: None,
+            #[cfg(unix)]
+            control_mode: "gui",
+            #[cfg(unix)]
+            external_action: Arc::new(std::sync::atomic::AtomicU8::new(0)),
         });
     }
     let pack = explicit
@@ -329,6 +387,17 @@ fn paths(pack: Option<PathBuf>) -> Result<Paths> {
         #[cfg(target_os="macos")]
         baseband_switch: false,
         hactivate_override: None,
+        port_forwards: Vec::new(),
+        dev_overlay: Default::default(),
+        #[cfg(unix)]
+        usbmuxd_socket: None,
+        gdb: None,
+        #[cfg(unix)]
+        control_socket: None,
+        #[cfg(unix)]
+        control_mode: "gui",
+        #[cfg(unix)]
+        external_action: Arc::new(std::sync::atomic::AtomicU8::new(0)),
     })
 }
 fn run(
@@ -341,6 +410,13 @@ fn run(
     screen: display::Monitor,
     mut report: impl FnMut(String),
 ) -> Result<u32> {
+    #[cfg(unix)]
+    let control_logs = Arc::new(std::sync::Mutex::new(control_socket::LogRing::default()));
+    #[cfg(unix)]
+    let mut report = |line: String| {
+        control_logs.lock().unwrap().push(&line);
+        report(line);
+    };
     report(format!("Loading {guest}"));
     #[cfg(target_os="macos")]
     let storage = paths.storage_dir();
@@ -366,22 +442,30 @@ fn run(
     let pack_dir = paths.pack_dir();
     #[cfg(not(target_os="macos"))]
     let pack_dir = paths.pack.clone();
-    let mut p = if virtual_mode {
+    let (mut p, guest_udid) = if virtual_mode {
         #[cfg(target_os="macos")]
         let virtual_id = paths.virtual_identity()?;
         #[cfg(not(target_os="macos"))]
         let virtual_id = donor::VirtualIdentity::generate(pack::Device::IPhone4_1)?;
+        let udid = virtual_id.udid();
         io_service::set_device_uuid(virtual_id.device_uuid);
-        pack::Pack::open_with_identity_source(&pack_dir, image, pack::IdentitySource::Virtual(&virtual_id))
-            .with_context(|| format!("open system pack {}", pack_dir.display()))?
+        let p = pack::Pack::open_with_identity_source(&pack_dir, image, pack::IdentitySource::Virtual(&virtual_id))
+            .with_context(|| format!("open system pack {}", pack_dir.display()))?;
+        (p, udid)
     } else {
         io_service::set_device_uuid(io_service::DEVICE_UUID);
         #[cfg(target_os="macos")]
         let identity = paths.active_donor_identity_path();
         #[cfg(not(target_os="macos"))]
         let identity = paths.identity();
-        pack::Pack::open_with_identity(&pack_dir, image, identity.as_deref())
-            .with_context(|| format!("open system pack {}", pack_dir.display()))?
+        let udid = identity
+            .as_deref()
+            .and_then(|path| donor::identity(path).ok())
+            .and_then(|id| id.udid)
+            .unwrap_or_else(|| "0000000000000000000000000000000000000001".to_owned());
+        let p = pack::Pack::open_with_identity(&pack_dir, image, identity.as_deref())
+            .with_context(|| format!("open system pack {}", pack_dir.display()))?;
+        (p, udid)
     };
     #[cfg(target_os="macos")]
     let user_volume = storage.as_deref().filter(|_| guest == "/sbin/launchd")
@@ -436,8 +520,83 @@ fn run(
     if let Some(value) = std::env::var_os("ALUMINA_CSIDATA_PATH").filter(|_| guest == "/sbin/launchd") {
         p.seed_csidata_path(&value.to_string_lossy())?;
     }
+    let effective_overlay = paths.effective_dev_overlay();
+    if effective_overlay.any_enabled() {
+        #[cfg(target_os = "macos")]
+        let key_cache = storage.as_deref().map(|root| root.join("dev-ssh-keys"));
+        #[cfg(not(target_os = "macos"))]
+        let key_cache: Option<PathBuf> = None;
+        let summary = dev_overlay::inject_openssh_overlay(&mut p, &effective_overlay, key_cache.as_deref())
+            .context("inject developer overlay")?;
+        report(format!(
+            "Dev overlay ready: {} files, {} symlinks, {} authorized keys, cydia={} (source: {})",
+            summary.files_injected,
+            summary.symlinks_injected,
+            summary.authorized_keys,
+            summary.cydia_injected,
+            summary.source_dir.display()
+        ));
+    }
+    // If a volume was previously booted with Cydia (CLI --cydia or settings) and is now booted
+    // without it, clear any stale com.saurik.Cydia cache entry so installd/SpringBoard stay clean.
+    if !effective_overlay.cydia && p.stat("/Applications/Cydia.app").is_none() {
+        const INSTALL_CACHE: &str =
+            "/private/var/mobile/Library/Caches/com.apple.mobile.installation.plist";
+        if let Ok(bytes) = p.file(INSTALL_CACHE)
+            && bytes.windows(b"com.saurik.Cydia".len()).any(|w| w == b"com.saurik.Cydia")
+        {
+            let _ = p.unlink(INSTALL_CACHE, false);
+        }
+    }
+    let mut forwarder = if !paths.port_forwards.is_empty() {
+        let f = port_forward::PortForwarder::bind(&paths.port_forwards)
+            .context("bind host-to-guest TCP port forwards")?;
+        for (host_addr, guest_port) in f.summary() {
+            report(format!("Port forward active: {host_addr} -> guest:{guest_port}"));
+        }
+        Some(f)
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let _usbmuxd = if let Some(sock_path) = &paths.usbmuxd_socket {
+        let dyn_queue = forwarder
+            .get_or_insert_with(port_forward::PortForwarder::default)
+            .enable_dynamic();
+        let info = usbmuxd::VirtualDeviceInfo {
+            udid: guest_udid.clone(),
+            product_id: usbmuxd::VirtualDeviceInfo::product_id_for_device(p.device),
+            product_type: p.device.product_type().to_owned(),
+        };
+        let srv = usbmuxd::VirtualUsbmuxd::start(sock_path, info, dyn_queue)?;
+        report(format!(
+            "Virtual usbmuxd active: {} (udid={guest_udid})",
+            sock_path.display()
+        ));
+        Some(srv)
+    } else {
+        None
+    };
+    let gdb_stub = if let Some(cfg) = &paths.gdb {
+        let stub = gdb_rsp::GdbStub::listen(cfg)?;
+        report(format!(
+            "GDB RSP stub listening on {} (target={})",
+            stub.listen_addr,
+            cfg.target_filter.as_deref().unwrap_or("<root>")
+        ));
+        Some(stub)
+    } else {
+        None
+    };
     let spec = p.device.instruction_set(&paths.spec);
     let mut m = Box::new(machine::Machine::new(p, &spec, guest, jit)?);
+    if let Some(f) = forwarder {
+        *m.world.port_forwards.borrow_mut() = f;
+    }
+    if let Some(stub) = gdb_stub {
+        m.world.gdb_enabled.set(true);
+        *m.world.gdb.borrow_mut() = Some(stub);
+    }
     #[cfg(target_os = "macos")]
     let jit_cache: Option<(PathBuf, String)> = if jit
         && guest == "/sbin/launchd"
@@ -472,7 +631,7 @@ fn run(
         if jit { "Native JIT" } else { "Interpreter" },
         m.vm.cpu.read_pc()
     ));
-    std::rc::Rc::get_mut(&mut m.world).unwrap().input = input;
+    std::rc::Rc::get_mut(&mut m.world).unwrap().input = input.clone();
     std::rc::Rc::get_mut(&mut m.world).unwrap().offline_modem = offline_modem;
     // Offline experiment: model a retail boot where the baseband firmware is
     // already in NAND and the modem enumerated itself before CommCenter started.
@@ -486,7 +645,46 @@ fn run(
     }
     #[cfg(target_os="macos")]
     { std::rc::Rc::get_mut(&mut m.world).unwrap().user_volume = user_volume; }
-    m.world.display.borrow_mut().monitor = screen;
+    m.world.display.borrow_mut().monitor = screen.clone();
+    #[cfg(unix)]
+    let _control_server = if let Some(sock_path) = &paths.control_socket {
+        let ssh_port = paths
+            .port_forwards
+            .iter()
+            .find(|f| f.guest_port == 22)
+            .map(|f| f.host_addr.port());
+        let forwards: Vec<String> = paths
+            .port_forwards
+            .iter()
+            .map(|f| format!("{}->{}", f.host_addr, f.guest_port))
+            .collect();
+        #[cfg(target_os = "macos")]
+        let ios_version = paths.release.version.to_owned();
+        #[cfg(not(target_os = "macos"))]
+        let ios_version = m.pack.build.to_owned();
+        let state = control_socket::ControlState {
+            input: input.clone(),
+            screen: screen.clone(),
+            stop: stop.clone(),
+            external_action: paths.external_action.clone(),
+            logs: control_logs.clone(),
+            meta: control_socket::RuntimeMeta {
+                mode: paths.control_mode,
+                device: m.pack.device.product_type().to_owned(),
+                ios: ios_version,
+                build: m.pack.build.to_owned(),
+                ssh_port,
+                port_forwards: forwards,
+                started_unix_ms: control_socket::now_unix_ms(),
+            },
+            started: std::time::Instant::now(),
+        };
+        let srv = control_socket::ControlServer::start(sock_path, state)?;
+        report(format!("Control socket active: {}", sock_path.display()));
+        Some(srv)
+    } else {
+        None
+    };
     #[cfg(target_os = "macos")]
     let perf_base = paths.storage_dir();
     #[cfg(not(target_os = "macos"))]
@@ -620,6 +818,16 @@ fn start() -> Result<i32> {
     let mut jit = true;
     let mut limit = None;
     let mut hactivate_override = None;
+    let mut port_forwards: Vec<port_forward::PortForwardSpec> = Vec::new();
+    let mut dev_overlay = dev_overlay::DevOverlayConfig::default();
+    let mut ssh_host_port: Option<u16> = None;
+    let mut install_app: Option<PathBuf> = None;
+    #[cfg(unix)]
+    let mut control_socket: Option<PathBuf> = None;
+    #[cfg(unix)]
+    let mut usbmuxd_socket: Option<PathBuf> = None;
+    let mut gdb_addr: Option<std::net::SocketAddr> = None;
+    let mut gdb_target: Option<String> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             #[cfg(target_os="macos")]
@@ -671,9 +879,79 @@ fn start() -> Result<i32> {
             "--ssh-password" => {
                 ssh_password = args.next().context("--ssh-password needs a password")?;
             }
+            "--forward" => {
+                let spec = args
+                    .next()
+                    .context("--forward needs [HOST:]HOST_PORT:GUEST_PORT (e.g. 2222:22)")?;
+                port_forwards.push(port_forward::PortForwardSpec::parse(&spec)?);
+            }
+            "--ssh" => {
+                dev_overlay.enabled = true;
+            }
+            "--ssh-port" => {
+                let p: u16 = args
+                    .next()
+                    .context("--ssh-port needs a host TCP port")?
+                    .parse()
+                    .context("invalid --ssh-port")?;
+                ensure!(p != 0, "--ssh-port must be non-zero");
+                dev_overlay.enabled = true;
+                ssh_host_port = Some(p);
+            }
+            "--ssh-authorized-key" => {
+                let p = PathBuf::from(
+                    args.next()
+                        .context("--ssh-authorized-key needs a public key file path")?,
+                );
+                dev_overlay.enabled = true;
+                dev_overlay.authorized_key_file = Some(p);
+            }
+            "--dev-overlay" => {
+                let p = PathBuf::from(
+                    args.next()
+                        .context("--dev-overlay needs a directory containing openssh.tar.gz / openssl.tar.gz")?,
+                );
+                dev_overlay.enabled = true;
+                dev_overlay.source_dir = Some(p);
+            }
+            "--cydia" => {
+                dev_overlay.cydia = true;
+            }
+            #[cfg(unix)]
+            "--usbmuxd" => {
+                usbmuxd_socket = Some(PathBuf::from(
+                    args.next()
+                        .context("--usbmuxd needs a Unix domain socket path")?,
+                ));
+            }
+            "--gdb" => {
+                let spec = args
+                    .next()
+                    .context("--gdb needs [HOST:]PORT (e.g. 127.0.0.1:1234)")?;
+                gdb_addr = Some(gdb_rsp::GdbConfig::parse_addr(&spec)?);
+            }
+            "--gdb-target" => {
+                gdb_target = Some(
+                    args.next()
+                        .context("--gdb-target needs a process path substring")?,
+                );
+            }
+            "--install-app" | "--install-ipa" => {
+                install_app = Some(PathBuf::from(
+                    args.next()
+                        .context("--install-app needs a path to a .app bundle or .ipa archive")?,
+                ));
+            }
+            #[cfg(unix)]
+            "--control-socket" => {
+                control_socket = Some(PathBuf::from(
+                    args.next()
+                        .context("--control-socket needs a Unix domain socket path")?,
+                ));
+            }
             "--help" | "-h" => {
                 println!(
-                    "armv7-runtime [--pack DIRECTORY] [--device DEVICE] [--ios VERSION] [--offline-baseband] [--hactivate | --no-hactivate] [--dev-board] [--run /guest/program] [--interp] [--limit INSTRUCTIONS]\nRun without --run to open the native desktop interface. Its toolbar and Device panel on macOS select the device (iPhone4,1 or iPod4,1), iOS version, activation mode (Virtual Hactivation or Real Donor Dump), offline baseband, device identity and activation record.\n--hactivate activates offline on the retail board using a synthetic random identity.\n--no-hactivate disables Hactivation and keeps stock unmodified lockdownd.\n--dev-board reports the DEV board name, which lockdownd activates without an activation record.\n--check-display REFERENCE_DIR EVIDENCE_DIR verifies lock, sleep, wake and unlock without opening a window."
+                    "armv7-runtime [--pack DIRECTORY] [--device DEVICE] [--ios VERSION] [--offline-baseband] [--hactivate | --no-hactivate] [--dev-board] [--ssh] [--ssh-port PORT] [--ssh-authorized-key PUBKEY] [--dev-overlay DIR] [--cydia] [--forward [HOST:]HOST_PORT:GUEST_PORT] [--usbmuxd PATH.sock] [--gdb [HOST:]PORT] [--gdb-target SUBSTR] [--control-socket PATH.sock] [--install-app PATH.app|PATH.ipa] [--run /guest/program] [--interp] [--limit INSTRUCTIONS]\nRun without --run to open the native desktop interface. Its toolbar and Device panel on macOS select the device (iPhone4,1 or iPod4,1), iOS version, activation mode (Virtual Hactivation or Real Donor Dump), offline baseband, device identity and activation record.\n--hactivate activates offline on the retail board using a synthetic random identity.\n--no-hactivate disables Hactivation and keeps stock unmodified lockdownd.\n--dev-board reports the DEV board name, which lockdownd activates without an activation record.\n--ssh enables the isolated in-memory OpenSSH/CLI dev overlay and forwards 127.0.0.1:2222 -> guest:22 (override with --ssh-port or --forward).\n--cydia enables the optional Cydia.app / dpkg / apt developer overlay in memory (never modifies system.raw).\n--forward [HOST:]HOST_PORT:GUEST_PORT forwards inbound host TCP connections into the guest.\n--usbmuxd PATH exposes a user-space virtual usbmuxd Unix socket for libimobiledevice tools (USBMUXD_SOCKET_ADDRESS=UNIX:PATH).\n--gdb [HOST:]PORT starts the built-in ARMv7 GDB/LLDB RSP debugging stub (filter multi-process target with --gdb-target SUBSTR).\n--control-socket PATH exposes a local Unix-domain JSON-RPC 2.0 control server (screenshot, touch, keyboard, button, logs, perf_snapshot, stop/reboot) in both GUI and headless modes.\n--install-app PATH installs an ARMv7 .app bundle or .ipa archive into the active profile's persistent data volume.\n--check-display REFERENCE_DIR EVIDENCE_DIR verifies lock, sleep, wake and unlock without opening a window."
                 );
                 return Ok(0);
             }
@@ -683,6 +961,26 @@ fn start() -> Result<i32> {
     }
     let mut paths = paths(pack)?;
     paths.hactivate_override = hactivate_override;
+    if dev_overlay.enabled && !port_forwards.iter().any(|f| f.guest_port == 22) {
+        let host_port = ssh_host_port.unwrap_or(2222);
+        port_forwards.push(port_forward::PortForwardSpec::parse(&format!("{host_port}:22"))?);
+    }
+    paths.port_forwards = port_forwards;
+    paths.dev_overlay = dev_overlay;
+    if let Some(listen_addr) = gdb_addr {
+        paths.gdb = Some(gdb_rsp::GdbConfig {
+            listen_addr,
+            target_filter: gdb_target,
+        });
+    } else if gdb_target.is_some() {
+        bail!("--gdb-target requires --gdb [HOST:]PORT");
+    }
+    #[cfg(unix)]
+    {
+        paths.usbmuxd_socket = usbmuxd_socket;
+        paths.control_socket = control_socket;
+        paths.control_mode = if program.is_some() { "headless" } else { "gui" };
+    }
     #[cfg(target_os="macos")]
     {
         paths.baseband_switch = modem_usb::enabled();
@@ -701,6 +999,54 @@ fn start() -> Result<i32> {
     if let Some((refs, evidence)) = check_display {
         display_acceptance::check(paths, refs, evidence)?;
         return Ok(0);
+    }
+    if let Some(app_path) = install_app {
+        #[cfg(target_os = "macos")]
+        {
+            let storage = paths
+                .storage_dir()
+                .context("--install-app requires the packaged app storage directory")?;
+            let helper = paths.spec.with_file_name("firmware-tools").join("dmg");
+            let cancel = Arc::new(AtomicBool::new(false));
+            let image = firmware::install(
+                paths.release,
+                &storage,
+                &helper,
+                &cancel,
+                &paths.firmware_progress,
+                &mut |s| eprintln!("{}", s.trim_end()),
+            )?;
+            paths.firmware_progress.clear();
+            let pack_dir = paths.pack_dir();
+            let mut p = pack::Pack::open_with_identity(&pack_dir, Some(image), None)
+                .with_context(|| format!("open system pack {}", pack_dir.display()))?;
+            let vol_dir = paths
+                .active_volume_dir()
+                .unwrap_or_else(|| paths.release.volume_dir(&storage));
+            let legacy_dir = paths.release.volume_dir(&storage);
+            if vol_dir != legacy_dir {
+                let _ = profiles::migrate_legacy_volume_if_needed(&legacy_dir, &vol_dir);
+            }
+            let volume = pack::user_volume::UserVolume::open(vol_dir, &p)?;
+            let outcome = app_install::install_app_into_pack(&mut p, &app_path)?;
+            volume.save(&p).context("save iPhone data volume after app install")?;
+            println!(
+                "installed bundle_id={} name={:?} app={} uuid={} path={} replaced={} files={}",
+                outcome.bundle_id,
+                outcome.display_name,
+                outcome.app_dir_name,
+                outcome.uuid,
+                outcome.guest_app_path,
+                outcome.replaced_existing,
+                outcome.files_installed
+            );
+            return Ok(0);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = app_path;
+            bail!("--install-app is currently supported on macOS");
+        }
     }
     if let Some(udid) = export_device {
         let config_dir = paths
@@ -742,24 +1088,63 @@ fn start() -> Result<i32> {
         );
         return Ok(0);
     }
-    let limit = limit.unwrap_or(if program.is_some() {
-        2_000_000_000
-    } else {
-        u64::MAX
-    });
+    #[cfg(unix)]
+    let has_control = paths.control_socket.is_some() || paths.usbmuxd_socket.is_some();
+    #[cfg(not(unix))]
+    let has_control = false;
+    let limit = limit.unwrap_or(
+        if program.is_some()
+            && !paths.dev_overlay.any_enabled()
+            && paths.port_forwards.is_empty()
+            && !has_control
+            && paths.gdb.is_none()
+        {
+            2_000_000_000
+        } else {
+            u64::MAX
+        },
+    );
     ensure!(limit > 0, "empty instruction budget");
     if let Some(name) = program {
         ensure!(!gui_test, "--ui-smoke requires the desktop interface");
-        return Ok(run(
-            &paths,
-            &name,
-            jit,
-            limit,
-            &Arc::new(AtomicBool::new(false)),
-            Default::default(),
-            Default::default(),
-            |s| println!("{}", s.trim_end()),
-        )? as i32);
+        loop {
+            let stop = Arc::new(AtomicBool::new(false));
+            let res = run(
+                &paths,
+                &name,
+                jit,
+                limit,
+                &stop,
+                Default::default(),
+                Default::default(),
+                |s| println!("{}", s.trim_end()),
+            );
+            #[cfg(unix)]
+            let action = paths.external_action.swap(
+                control_socket::ACTION_NONE,
+                std::sync::atomic::Ordering::AcqRel,
+            );
+            match res {
+                Ok(code) => {
+                    #[cfg(unix)]
+                    if action == control_socket::ACTION_REBOOT {
+                        continue;
+                    }
+                    return Ok(code as i32);
+                }
+                Err(e)
+                    if stop.load(std::sync::atomic::Ordering::Relaxed)
+                        && e.to_string() == "stopped" =>
+                {
+                    #[cfg(unix)]
+                    if action == control_socket::ACTION_REBOOT {
+                        continue;
+                    }
+                    return Ok(0);
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
     ui::open(paths, jit, limit, gui_test);
     Ok(0)

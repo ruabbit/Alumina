@@ -358,14 +358,15 @@ impl Device {
     pub const fn telephony_stubs(self, usb_modem: bool) -> bool {
         matches!(self, Self::IPhone4_1) && !usb_modem
     }
-    /// iOS 5.0 on an iPhone 4 must not start with the installer's `SetupDone`.
-    /// SpringBoard (9A334, 0xcf120) runs Setup when that key is unset or the phone is
+    /// iOS 5.0 on an iPhone 4 or iPod touch 4 must not start with the installer's `SetupDone`.
+    /// SpringBoard (9A334, 0xcf120) runs Setup when that key is unset or the device is
     /// not activated, and asks again once Setup has launched before it removes the
     /// Apple logo window. A new volume is not activated yet at the first question and
     /// is at the second, so with the key set the logo stays on top for good. Setup
     /// writes the key itself when the user finishes it.
     pub fn boots_into_setup(self, build: &str) -> bool {
-        build == "9A334" && (self.is_ice3_baseband() || self.is_phoenix_baseband())
+        build == "9A334"
+            && (self.is_ice3_baseband() || self.is_phoenix_baseband() || matches!(self, Self::IPod4_1))
     }
     /// Which virtual modem owns a guest device node. `None` for every path
     /// while the baseband switch is off, so a disabled modem has no nodes.
@@ -476,11 +477,14 @@ mod helper_tests {
     }
 
     #[test]
-    fn only_ios_5_0_on_an_iphone_4_drops_the_preset_setup_state() {
+    fn ios_5_0_on_iphone_4_and_ipod_4_drops_the_preset_setup_state() {
         for device in Device::ALL {
             for build in ["8B118", "9A334", "9B206", "10A403", "10A405", "10A406", "10B329"] {
-                let iphone4 = matches!(device, Device::IPhone3_1 | Device::IPhone3_2 | Device::IPhone3_3);
-                assert_eq!(device.boots_into_setup(build), iphone4 && build == "9A334", "{device:?} {build}");
+                let needs_setup = matches!(
+                    device,
+                    Device::IPhone3_1 | Device::IPhone3_2 | Device::IPhone3_3 | Device::IPod4_1
+                );
+                assert_eq!(device.boots_into_setup(build), needs_setup && build == "9A334", "{device:?} {build}");
             }
         }
     }
@@ -589,7 +593,18 @@ pub(crate) fn persistent(path: &str) -> bool {
     !rest.is_empty()
         && !rest.ends_with('/')
         && rest.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
-        && !["/private/var/run", "/private/var/tmp"].iter().any(|base| {
+        && ![
+            "/private/var/run",
+            "/private/var/tmp",
+            "/private/var/lib/dpkg",
+            "/private/var/lib/cydia",
+            "/private/var/lib/apt",
+            "/private/var/cache/apt",
+            "/private/var/log/apt",
+            "/private/var/root/Media/Cydia",
+        ]
+        .iter()
+        .any(|base| {
             path == *base || path.strip_prefix(base).is_some_and(|tail| tail.starts_with('/'))
         })
 }
@@ -1223,6 +1238,72 @@ impl Pack {
     pub fn raw(&self, path: &str) -> Option<Value> {
         self.lookup(path)
     }
+    pub fn hard_link(&mut self, old: &str, new: &str) -> Result<(), u32> {
+        if old == "/" || new == "/" {
+            return Err(1);
+        }
+        let src = self.leaf(old)?;
+        let dst = self.leaf(new)?;
+        let meta = self.lookup(&src).ok_or(2u32)?;
+        if meta[1] == "d" {
+            return Err(1); // EPERM: cannot hard-link a directory
+        }
+        if self.on_data_volume(&src) != self.on_data_volume(&dst) {
+            return Err(18); // EXDEV
+        }
+        if self.lookup(&dst).is_some() {
+            return Err(17); // EEXIST
+        }
+        let parent = dst.rsplit_once('/').unwrap().0;
+        let pstat = self
+            .lookup(if parent.is_empty() { "/" } else { parent })
+            .ok_or(2u32)?;
+        if pstat[1] != "d" {
+            return Err(20); // ENOTDIR
+        }
+        let kind = meta[1].as_str().unwrap_or("f").to_owned();
+        let mode = meta[2].as_u64().unwrap_or(0o644) as u32;
+        let src_node = self.overlay.borrow().get(&src).and_then(|o| o.clone());
+        let fallback_data = if kind != "l"
+            && src_node
+                .as_ref()
+                .is_none_or(|n| n.borrow().bytes.is_none())
+        {
+            Some(self.file(&src).map_err(|_| 5u32)?.to_vec())
+        } else {
+            None
+        };
+        let node = self.create(&dst, &kind, mode)?;
+        if let Some(src_node) = src_node {
+            let s = src_node.borrow();
+            let mut d = node.borrow_mut();
+            d.owner = s.owner;
+            d.flags = s.flags;
+            d.times = s.times;
+            d.protection_class = s.protection_class;
+            d.xattrs = s.xattrs.clone();
+            if kind == "l" {
+                d.meta[4] = s.meta[4].clone();
+                d.bytes = None;
+            } else if let Some(shared) = &s.bytes {
+                // Share backing bytes while keeping distinct meta[0] == dst for UserVolume.
+                let size = s.meta[4].as_u64().unwrap_or(0);
+                d.meta[4] = size.into();
+                d.bytes = Some(shared.clone());
+            } else if let Some(data) = fallback_data {
+                drop(d);
+                drop(s);
+                self.write_node(&node, 0, &data).map_err(|_| 5u32)?;
+            }
+        } else if kind == "l" {
+            let mut d = node.borrow_mut();
+            d.meta[4] = meta[4].clone();
+            d.bytes = None;
+        } else if let Some(data) = fallback_data {
+            self.write_node(&node, 0, &data).map_err(|_| 5u32)?;
+        }
+        Ok(())
+    }
     pub fn rename(&self, old: &str, new: &str) -> Result<(), u32> {
         if old == "/" || new == "/" {
             return Err(16);
@@ -1470,6 +1551,95 @@ impl Pack {
             return Ok(());
         }
         walk(self, root, guest)
+    }
+    /// Ensure a directory path and all its ancestors exist in the in-memory overlay.
+    pub fn ensure_dev_dir(&mut self, guest: &str, mode: u32) -> Result<()> {
+        self.ensure_dev_dir_owned(guest, mode, [0, 0])
+    }
+    pub fn ensure_dev_dir_owned(&mut self, guest: &str, mode: u32, owner: [u32; 2]) -> Result<()> {
+        let mut cur = String::new();
+        for part in guest.split('/').filter(|p| !p.is_empty()) {
+            cur.push('/');
+            cur.push_str(part);
+            if self.stat(&cur).is_none() {
+                let node = self
+                    .create(&cur, "d", mode)
+                    .map_err(|e| anyhow!("create dir {cur}: errno {e}"))?;
+                node.borrow_mut().owner = owner;
+            }
+        }
+        Ok(())
+    }
+    /// Inject or replace a regular file in the in-memory overlay (never touches `system.raw`).
+    pub fn inject_dev_file(&mut self, guest: &str, bytes: &[u8], mode: u32) -> Result<()> {
+        self.inject_dev_file_owned(guest, bytes, mode, [0, 0])
+    }
+    pub fn inject_dev_file_owned(
+        &mut self,
+        guest: &str,
+        bytes: &[u8],
+        mode: u32,
+        owner: [u32; 2],
+    ) -> Result<()> {
+        if let Some((parent, _)) = guest.rsplit_once('/')
+            && !parent.is_empty()
+        {
+            self.ensure_dev_dir_owned(parent, 0o755, owner)?;
+        }
+        if let Ok(key) = self.leaf(guest)
+            && self.lookup(&key).is_some()
+        {
+            let _ = self.unlink(&key, false);
+        }
+        let node = self
+            .create(guest, "f", mode)
+            .map_err(|e| anyhow!("create file {guest}: errno {e}"))?;
+        node.borrow_mut().owner = owner;
+        self.write_node(&node, 0, bytes)?;
+        Ok(())
+    }
+    /// Inject or replace a symlink in the in-memory overlay.
+    pub fn inject_dev_symlink(&mut self, guest: &str, target: &str) -> Result<()> {
+        self.inject_dev_symlink_owned(guest, target, [0, 0])
+    }
+    pub fn inject_dev_symlink_owned(
+        &mut self,
+        guest: &str,
+        target: &str,
+        owner: [u32; 2],
+    ) -> Result<()> {
+        if let Some((parent, _)) = guest.rsplit_once('/')
+            && !parent.is_empty()
+        {
+            self.ensure_dev_dir_owned(parent, 0o755, owner)?;
+        }
+        if let Ok(key) = self.leaf(guest)
+            && self.lookup(&key).is_some()
+        {
+            let _ = self.unlink(&key, false);
+        }
+        let node = self
+            .create(guest, "l", 0o777)
+            .map_err(|e| anyhow!("create symlink {guest}: errno {e}"))?;
+        {
+            let mut n = node.borrow_mut();
+            n.meta[4] = target.into();
+            n.owner = owner;
+        }
+        Ok(())
+    }
+    /// Recursively remove a directory or file tree from the overlay.
+    pub fn remove_tree(&mut self, guest: &str) {
+        let Ok(key) = self.resolve(guest) else { return; };
+        let Some(meta) = self.lookup(&key) else { return; };
+        if meta[1] == "d" {
+            for (name, _) in self.list(&key) {
+                self.remove_tree(&format!("{key}/{name}"));
+            }
+            let _ = self.unlink(&key, true);
+        } else {
+            let _ = self.unlink(&key, false);
+        }
     }
     pub fn unmount(&self, path: &str, uid: u32, flags: u32, busy_cwd: bool) -> Result<(), u32> {
         if path.is_empty() { return Err(2); }
@@ -1949,6 +2119,30 @@ fn indexed_directory_listing_matches_entries_and_overlay() -> Result<()> {
     pack.create("/var/mobile/c.txt", "f", 0o644).unwrap();
     pack.unlink("/var/mobile/a.txt", false).unwrap();
     assert_eq!(names(&pack, "/var/mobile"), vec!["b.txt", "c.txt", "sub"]);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn hard_link_duplicates_regular_file_and_enforces_posix_errors() -> Result<()> {
+    let mut pack = Pack::empty();
+    pack.ensure_dev_dir("/private/var/lib/dpkg", 0o755)?;
+    pack.inject_dev_file("/private/var/lib/dpkg/status", b"Package: base\n", 0o644)?;
+    pack.hard_link("/private/var/lib/dpkg/status", "/private/var/lib/dpkg/status-old")
+        .map_err(|e| anyhow!("hard_link failed: {e}"))?;
+    assert_eq!(&*pack.file("/private/var/lib/dpkg/status-old")?, b"Package: base\n");
+    assert_eq!(
+        pack.hard_link("/private/var/lib/dpkg/status", "/private/var/lib/dpkg/status-old"),
+        Err(17)
+    );
+    assert_eq!(
+        pack.hard_link("/private/var/lib/dpkg", "/private/var/lib/dpkg-copy"),
+        Err(1)
+    );
+    assert_eq!(
+        pack.hard_link("/private/var/lib/dpkg/missing", "/private/var/lib/dpkg/dst"),
+        Err(2)
+    );
     Ok(())
 }
 

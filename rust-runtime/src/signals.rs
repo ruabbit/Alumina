@@ -90,6 +90,12 @@ impl Machine {
         let queue = signals.entry(parent).or_default();
         if !queue.contains(&(0, SIGCHLD)) { queue.push((0, SIGCHLD)); }
     }
+    pub fn notify_parent_of_exit(&self, parent: u32) {
+        if parent == 0 { return; }
+        let mut signals = self.world.signals.borrow_mut();
+        let queue = signals.entry(parent).or_default();
+        if !queue.contains(&(0, SIGCHLD)) { queue.push((0, SIGCHLD)); }
+    }
     pub fn post_signal(&self, pid: u32, tid: u32, signal: u32) {
         crate::threads::bump_wake_epoch();
         let mut pending = self.world.signals.borrow_mut();

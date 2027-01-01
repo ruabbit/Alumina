@@ -591,6 +591,16 @@ impl Sim {
     pub fn imsi_digits(&self) -> String {
         digits(&self.imsi[1..])
     }
+    /// High-nibble-first 8-byte BCD IMSI (padded with `0xF`), matching
+    /// CommCenter's `sub_2A030C` -> `sub_2A5594` decoder for QMI BSP `0xB003`
+    /// TLV `0x13` (`ActivationInfo["InternationalMobileSubscriberIdentity"]`).
+    pub fn imsi_bsp_bcd(&self) -> [u8; 8] {
+        let mut out = [0xffu8; 8];
+        for (slot, &byte) in out.iter_mut().zip(&self.imsi[1..]) {
+            *slot = byte.rotate_left(4);
+        }
+        out
+    }
 }
 
 /// BCD with the low nibble first, as SIM files store digits.
@@ -1610,13 +1620,19 @@ impl Qmi {
                 if msg == 0xb001 {
                     tlv(&mut extra, 0x01, &[0x53, 0x4e, 0x30, 0x31, 0x41, 0x4c, 0x55, 0x4d]);
                 }
-                // TLV 0x11 is the IMSI (8 BCD bytes, EF.IMSI without the
-                // length byte) the baseband was activated with. The 0xB003
-                // handler stores it and the activation model only proceeds
-                // past "Activated" when the field is present.
+                // 10B329 CommCenter sub_2A030C -> sub_2A4440 parses TLV 0x11
+                // into ActivationInfo["InternationalMobileEquipmentIdentity"]
+                // (whose presence also satisfies the 0x202D06 activation gate
+                // that transitions fBasebandOnline) and TLV 0x13 (8-byte
+                // high-nibble-first BCD, trailing 0xF stripped by sub_2A5594)
+                // into ActivationInfo["InternationalMobileSubscriberIdentity"].
+                // Without TLV 0x13, updateHomePlmnFromCarrierBundle (0x19B494)
+                // sees empty MCC/MNC and overwrites HomeMCC/HomeMNC to 0xFFFF
+                // whenever CarrierBundleChange fires after NAS_GET_HOME_NETWORK.
                 if msg == 0xb003 && sim_ready {
                     if let Some(sim) = sim {
                         tlv(&mut extra, 0x11, &sim.imsi[1..9]);
+                        tlv(&mut extra, 0x13, &sim.imsi_bsp_bcd());
                     }
                 }
             }
@@ -3026,8 +3042,85 @@ mod tests {
         let reply = modem.respond_with(0, &request, "10B329", Some(&card)).unwrap();
         assert_eq!(&reply[13..20], &[2,4,0,0,0,0,0], "result TLV");
         assert_eq!(&reply[20..27], &[3,4,0,0,0,2,0], "activation state TLV");
-        assert_eq!(&reply[27..38], &[0x11,8,0,0x64,0x00,0x11,0x32,0x54,0x76,0x98,0xf0], "IMSI 460011234567890 as BCD (low nibble first)");
-        assert_eq!(reply.len(), 38);
+        assert_eq!(&reply[27..38], &[0x11,8,0,0x64,0x00,0x11,0x32,0x54,0x76,0x98,0xf0], "TLV 0x11 gate payload");
+        assert_eq!(&reply[38..49], &[0x13,8,0,0x46,0x00,0x11,0x23,0x45,0x67,0x89,0x0f], "TLV 0x13 IMSI 460011234567890 as high-nibble-first BCD");
+        assert_eq!(reply.len(), 49);
+    }
+    #[test]
+    fn bsp_b003_carries_tlv_0x13_imsi_for_commcenter_activation_info() {
+        // 10B329 CommCenter sub_2A030C parses BSP 0xE2/0xB003 TLV 0x11 into
+        // ActivationInfo["InternationalMobileEquipmentIdentity"] (IMEI / gate
+        // at 0x202D06), whereas TLV 0x13 (8 bytes, high-nibble-first BCD,
+        // trailing 0xF stripped by sub_2A5594) populates
+        // ActivationInfo["InternationalMobileSubscriberIdentity"]. Without
+        // TLV 0x13, registration::Controller::updateHomePlmnFromCarrierBundle
+        // (0x19B494) sees empty MCC/MNC and overwrites HomeMCC/HomeMNC from
+        // 460/01 to 0xFFFF (65535) whenever CarrierBundleChange fires after
+        // NAS_GET_HOME_NETWORK on first boot.
+        fn parse_tlvs(mut body: &[u8]) -> std::collections::BTreeMap<u8, &[u8]> {
+            let mut map = std::collections::BTreeMap::new();
+            while body.len() >= 3 {
+                let kind = body[0];
+                let len = usize::from(u16::from_le_bytes([body[1], body[2]]));
+                let value = &body[3..3 + len];
+                map.insert(kind, value);
+                body = &body[3 + len..];
+            }
+            assert!(body.is_empty(), "unexpected trailing TLV bytes: {body:02x?}");
+            map
+        }
+
+        fn decode_commcenter_bcd(bytes: &[u8]) -> String {
+            let mut out = String::with_capacity(bytes.len() * 2);
+            for &b in bytes {
+                for nibble in [b >> 4, b & 0x0f] {
+                    out.push(match nibble {
+                        0..=9 => char::from(b'0' + nibble),
+                        10..=15 => char::from(b'A' + (nibble - 10)),
+                        _ => unreachable!(),
+                    });
+                }
+            }
+            if out.ends_with('F') {
+                out.pop();
+            }
+            out
+        }
+
+        let allocate = [1, 15, 0, 0, 0, 0, 0, 0x20, 0x22, 0, 4, 0, 1, 1, 0, 0xe2];
+        let request = [1, 12, 0, 0, 0xe2, 1, 0, 4, 0, 0x03, 0xb0, 0, 0];
+
+        for (carrier, expected_tlv13) in [
+            ("46001", [0x46, 0x00, 0x11, 0x23, 0x45, 0x67, 0x89, 0x0f]),
+            ("310410", [0x31, 0x04, 0x10, 0x12, 0x34, 0x56, 0x78, 0x9f]),
+        ] {
+            let card = Sim::synthetic(carrier);
+            for build in ["10A403", "10B329"] {
+                let mut modem = Qmi::default();
+                modem.respond(0, &allocate, build).unwrap();
+                let reply = modem.respond_with(0, &request, build, Some(&card)).unwrap();
+                let tlvs = parse_tlvs(&reply[13..]);
+                assert_eq!(tlvs.get(&0x03).copied(), Some(&[0, 0, 2, 0][..]), "TLV 0x03 ({build}/{carrier})");
+                assert!(tlvs.get(&0x11).is_some_and(|v| v.len() == 8), "TLV 0x11 preserved ({build}/{carrier})");
+                let imsi_tlv = tlvs
+                    .get(&0x13)
+                    .copied()
+                    .unwrap_or_else(|| panic!("BSP 0xB003 missing TLV 0x13 IMSI ({build}/{carrier})"));
+                assert_eq!(imsi_tlv, &expected_tlv13, "TLV 0x13 high-nibble-first BCD ({build}/{carrier})");
+                assert_eq!(
+                    decode_commcenter_bcd(imsi_tlv),
+                    card.imsi_digits(),
+                    "CommCenter sub_2A5594 decoded IMSI must match EF.IMSI ({build}/{carrier})"
+                );
+            }
+        }
+
+        // Without a ready SIM card, TLV 0x13 must not be emitted.
+        let mut modem = Qmi::default();
+        modem.respond(0, &allocate, "10B329").unwrap();
+        let reply_no_sim = modem.respond_with(0, &request, "10B329", None).unwrap();
+        let tlvs_no_sim = parse_tlvs(&reply_no_sim[13..]);
+        assert!(!tlvs_no_sim.contains_key(&0x13), "no TLV 0x13 when SIM absent");
     }
     #[test]
     fn empty_slot_and_malformed_frame_are_distinct() {

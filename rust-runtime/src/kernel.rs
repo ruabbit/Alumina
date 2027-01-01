@@ -2413,7 +2413,7 @@ impl Machine {
                     if let Some(shm) = &file.shm {
                         if offset
                             .checked_add(size as usize)
-                            .is_none_or(|end| end > shm.data.borrow().len())
+                            .is_none_or(|end| end > shm.data.len())
                         {
                             err!(22)
                         }

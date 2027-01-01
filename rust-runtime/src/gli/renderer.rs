@@ -175,7 +175,7 @@ impl Renderer {
     pub fn attach(&mut self, s: Surface, target: u32) -> Result<()> {
         self.platform.make_current()?;
         #[cfg(target_os = "macos")]
-        super::readback::finish();
+        super::readback::issue_pending()?;
         unsafe {
             ensure!(s.is_color32() || s.is_rgb555() || s.is_alpha8(), "unsupported IOSurface format {:#x} for target {target:#x}, {}x{}, element {} bytes per {}x{}, stride {}", s.format,s.width,s.height,s.element.bytes,s.element.width,s.element.height,s.stride);
             let gl = &self.gl;
@@ -201,9 +201,14 @@ impl Renderer {
     }
     fn upload_surface(&self, surface: &Surface, allocate: bool) -> Result<()> {
         #[cfg(target_os = "macos")]
-        super::readback::finish();
+        {
+            let bound = self.bound_textures.get(&self.texture_unit).copied().unwrap_or(0);
+            if super::readback::pending_uses_texture(bound) {
+                super::readback::issue_pending()?;
+            }
+        }
         let row = surface.width as usize * surface.element.bytes as usize;
-        let data = surface.data.borrow();
+        let data = surface.data.try_borrow()?;
         let start = surface.offset as usize;
         let stride = surface.stride as usize;
         let height = surface.height as usize;
@@ -306,7 +311,7 @@ impl Renderer {
             }
             #[cfg(target_os = "macos")]
             if s.is_color32() && s.stride % 4 == 0 {
-                super::readback::schedule(&self.gl, s)?;
+                super::readback::schedule(&self.gl, s, (target, name))?;
                 binding.uploaded.set(s.data.version());
                 return Ok(());
             }
@@ -326,7 +331,7 @@ impl Renderer {
                     pixel.swap(0, 2);
                 }
             }
-            let mut buf = s.data.borrow_mut();
+            let mut buf = s.data.try_borrow_mut()?;
             for (y, source) in pixels.chunks_exact(row).enumerate() {
                 let at = s.offset as usize + y * s.stride as usize;
                 let guest_row = s.width as usize * s.element.bytes as usize;
@@ -629,10 +634,18 @@ impl Renderer {
                 m.u32(sp.wrapping_add((i as u32 - 3) * 4))?
             };
         }
-        // Flush before an operation can replace or detach the pending color storage.
+        // Issue pending PBO readback asynchronously before an operation can replace or detach
+        // the pending color storage, or when switching framebuffers / flushing the command stream.
+        // Unrelated glTexImage2D/glTexSubImage2D uploads do not disturb another FBO's color target.
         #[cfg(target_os = "macos")]
-        if matches!(id, 59 | 301 | 307 | 667 | 669 | 673 | 677 | 679 | 681) || (id == 672 && self.framebuffer != a[1]) {
-            super::readback::finish();
+        if matches!(id, 59 | 89 | 90 | 588 | 589 | 667 | 669 | 673 | 677 | 679 | 681)
+            || (id == 672 && self.framebuffer != a[1])
+            || (matches!(id, 301 | 307)
+                && super::readback::pending_uses_texture(
+                    self.bound_textures.get(&self.texture_unit).copied().unwrap_or(0),
+                ))
+        {
+            super::readback::issue_pending()?;
         }
         // A zero object name is the guest's error to handle, not a reason to stop it.
         if matches!(id, 593 | 595 | 596 | 598 | 599 | 601 | 625 | 630 | 632 | 657..=660)
@@ -1399,5 +1412,514 @@ fn repeated_draws_materialize_on_observation_or_framebuffer_change() -> Result<(
         assert_eq!(counts().1, reads+2);
         assert_eq!(renderer.gl.get_error(),glow::NO_ERROR);
     }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn async_pbo_survives_fbo_switch_context_drop_and_skips_unrelated_tex_upload() -> Result<()> {
+    use crate::gli::readback::counts;
+    let mut display = crate::display::Display::default();
+    let surface_a = display.allocate(2, 1, 4, None, None, RGBA).unwrap();
+    let surface_b = display.allocate(2, 1, 4, None, None, RGBA).unwrap();
+    let mut m = Machine::empty(
+        crate::pack::Pack::empty(),
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"),
+        "/probe",
+        false,
+    )?;
+    {
+        let mut renderer = Renderer::new(None, crate::display::ScreenSize::RETINA_3_5)?;
+        unsafe {
+            let rb_a = renderer.gl.create_renderbuffer().map_err(glerr)?;
+            renderer.gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb_a));
+            renderer.attach(surface_a.clone(), glow::RENDERBUFFER)?;
+            renderer.gl.framebuffer_renderbuffer(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::RENDERBUFFER,
+                Some(rb_a),
+            );
+            // 1. Unrelated glTexImage2D must NOT materialize or break pending FBO readback.
+            let (_, reads0) = counts();
+            renderer.gl.clear_color(1., 0., 0., 1.);
+            renderer.call(&mut m, 10, [0, glow::COLOR_BUFFER_BIT, 0, 0], 0)?;
+            let unrelated_tex = renderer.gl.create_texture().map_err(glerr)?;
+            renderer.call(&mut m, 5, [0, glow::TEXTURE_2D, unrelated_tex.0.get(), 0], 0)?;
+            let stack = 0x20000u32;
+            let rw = icicle_vm::cpu::mem::Mapping {
+                perm: icicle_vm::cpu::mem::perm::READ | icicle_vm::cpu::mem::perm::WRITE | icicle_vm::cpu::mem::perm::INIT,
+                value: 0,
+            };
+            assert!(m.vm.cpu.mem.map_memory_len(stack as u64, 0x1000, rw));
+            // glTexImage2D(TEXTURE_2D, 0, RGBA, 1, 1, 0, RGBA, UNSIGNED_BYTE, NULL)
+            m.put(stack, &1u32.to_le_bytes())?;
+            m.put(stack + 4, &1u32.to_le_bytes())?;
+            m.put(stack + 8, &0u32.to_le_bytes())?;
+            m.put(stack + 12, &glow::RGBA.to_le_bytes())?;
+            m.put(stack + 16, &glow::UNSIGNED_BYTE.to_le_bytes())?;
+            m.put(stack + 20, &0u32.to_le_bytes())?;
+            renderer.call(&mut m, 301, [0, glow::TEXTURE_2D, 0, glow::RGBA], stack)?;
+            assert_eq!(counts().1, reads0, "unrelated glTexImage2D should not copy PBO");
+
+            // Draw green over red before switching FBO: still 0 synchronous reads!
+            renderer.gl.clear_color(0., 1., 0., 1.);
+            renderer.call(&mut m, 10, [0, glow::COLOR_BUFFER_BIT, 0, 0], 0)?;
+            let fbo_b = renderer.gl.create_framebuffer().map_err(glerr)?;
+            renderer.call(&mut m, 672, [0, glow::FRAMEBUFFER, fbo_b.0.get(), 0], 0)?;
+            assert_eq!(counts().1, reads0, "glBindFramebuffer issues async PBO without CPU copy");
+            assert!(surface_a.data.has_readback(), "surface_a holds issued PBO");
+
+            // Overwrite renderbuffer rb_a storage after async PBO issue: snapshot in PBO must stay green!
+            renderer.gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb_a));
+            renderer.gl.renderbuffer_storage(glow::RENDERBUFFER, glow::RGBA8, 4, 4);
+            assert_eq!(&surface_a.data.borrow()[..4], [0, 255, 0, 255]);
+            assert_eq!(counts().1, reads0 + 1);
+
+            // 2. Context drop safety: draw blue into surface_b, switch FBO (async PBO), drop renderer!
+            let rb_b = renderer.gl.create_renderbuffer().map_err(glerr)?;
+            renderer.gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb_b));
+            renderer.attach(surface_b.clone(), glow::RENDERBUFFER)?;
+            renderer.gl.framebuffer_renderbuffer(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::RENDERBUFFER,
+                Some(rb_b),
+            );
+            renderer.gl.clear_color(0., 0., 1., 1.);
+            renderer.call(&mut m, 10, [0, glow::COLOR_BUFFER_BIT, 0, 0], 0)?;
+            renderer.call(&mut m, 672, [0, glow::FRAMEBUFFER, 0, 0], 0)?;
+            assert!(surface_b.data.has_readback());
+            assert_eq!(renderer.gl.get_error(), glow::NO_ERROR);
+        }
+        // Dropping `renderer` invokes Platform::drop -> readback::finish_context(ctx)
+    }
+    assert!(!surface_b.data.has_readback(), "context drop must materialize issued PBOs");
+    assert_eq!(&surface_b.data.borrow()[..4], [0, 0, 255, 255]);
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn fault_injection_pbo_failure_preserves_pixels_and_padding_on_issue_and_schedule() -> Result<()> {
+    use crate::gli::readback;
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            readback::test_set_fail_acquire_pbo(false);
+            readback::test_set_fail_context_bind(None);
+        }
+    }
+    let _guard = ResetGuard;
+
+    let mut display = crate::display::Display::default();
+    let mut m = Machine::empty(
+        crate::pack::Pack::empty(),
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"),
+        "/probe",
+        false,
+    )?;
+    let mut renderer = Renderer::new(None, crate::display::ScreenSize::RETINA_3_5)?;
+
+    // Case 1: issue_pending() when acquire_pbo fails on padded surface (offset=4, stride=32, 3x2)
+    let element = crate::display::Element { bytes: 4, width: 1, height: 1 };
+    let surface1 = display.allocate_elements(3, 2, element, Some(32), None, 4, RGBA).unwrap();
+    surface1.data.borrow_mut()[..68].fill(0x7d);
+    unsafe {
+        let rb1 = renderer.gl.create_renderbuffer().map_err(glerr)?;
+        renderer.gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb1));
+        renderer.attach(surface1.clone(), glow::RENDERBUFFER)?;
+        renderer.gl.framebuffer_renderbuffer(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::RENDERBUFFER,
+            Some(rb1),
+        );
+        renderer.gl.clear_color(1., 0., 0., 1.);
+        renderer.call(&mut m, 10, [0, glow::COLOR_BUFFER_BIT, 0, 0], 0)?;
+
+        // Inject PBO failure right before glBindFramebuffer switch (triggers issue_pending)
+        readback::test_set_fail_acquire_pbo(true);
+        let fbo_other = renderer.gl.create_framebuffer().map_err(glerr)?;
+        renderer.call(&mut m, 672, [0, glow::FRAMEBUFFER, fbo_other.0.get(), 0], 0)?;
+        readback::test_set_fail_acquire_pbo(false);
+
+        // Immediately overwrite rb1 storage (as guest would after switching FBO / reallocating)
+        renderer.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(renderer.default_fbo));
+        renderer.gl.clear_color(0., 0., 1., 1.);
+        renderer.gl.clear(glow::COLOR_BUFFER_BIT);
+    }
+    assert!(!surface1.data.has_readback(), "PBO failure must synchronously materialize without leaving stale unissued readback");
+    let mut expected1 = vec![0x7d; 68];
+    for y in 0..2 {
+        for x in 0..3 {
+            let at = 4 + 32 * y + 4 * x;
+            expected1[at..at + 4].copy_from_slice(&[255, 0, 0, 255]);
+        }
+    }
+    assert_eq!(&surface1.data.borrow()[..68], expected1.as_slice());
+
+    // Case 2: schedule() surface switch (surface2 -> surface3) when acquire_pbo fails on padded surface
+    let surface2 = display.allocate_elements(3, 2, element, Some(32), None, 4, RGBA).unwrap();
+    surface2.data.borrow_mut()[..68].fill(0x5a);
+    let surface3 = display.allocate(2, 1, 4, None, None, RGBA).unwrap();
+    unsafe {
+        let fbo2 = renderer.gl.create_framebuffer().map_err(glerr)?;
+        let rb2 = renderer.gl.create_renderbuffer().map_err(glerr)?;
+        renderer.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo2));
+        renderer.framebuffer = fbo2.0.get();
+        renderer.gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb2));
+        renderer.attach(surface2.clone(), glow::RENDERBUFFER)?;
+        renderer.gl.framebuffer_renderbuffer(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::RENDERBUFFER,
+            Some(rb2),
+        );
+        renderer.gl.clear_color(0., 1., 0., 1.);
+        renderer.gl.clear(glow::COLOR_BUFFER_BIT);
+        renderer.sync_color_attachment()?;
+
+        // Now directly schedule a different surface while surface2 is PENDING with PBO failing!
+        let fbo3 = renderer.gl.create_framebuffer().map_err(glerr)?;
+        let rb3 = renderer.gl.create_renderbuffer().map_err(glerr)?;
+        renderer.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo3));
+        renderer.gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb3));
+        renderer.gl.renderbuffer_storage(glow::RENDERBUFFER, glow::RGBA8, 2, 1);
+        renderer.gl.framebuffer_renderbuffer(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::RENDERBUFFER,
+            Some(rb3),
+        );
+        renderer.gl.clear_color(0., 0., 1., 1.);
+        renderer.gl.clear(glow::COLOR_BUFFER_BIT);
+
+        readback::test_set_fail_acquire_pbo(true);
+        super::readback::schedule(&renderer.gl, &surface3, (glow::RENDERBUFFER, rb3.0.get()))?;
+        readback::test_set_fail_acquire_pbo(false);
+
+        // Overwrite fbo2 immediately after switching to surface3
+        renderer.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo2));
+        renderer.gl.clear_color(1., 1., 0., 1.);
+        renderer.gl.clear(glow::COLOR_BUFFER_BIT);
+    }
+    assert!(!surface2.data.has_readback(), "schedule() switch with PBO failure must synchronously materialize previous surface");
+    let mut expected2 = vec![0x5a; 68];
+    for y in 0..2 {
+        for x in 0..3 {
+            let at = 4 + 32 * y + 4 * x;
+            expected2[at..at + 4].copy_from_slice(&[0, 255, 0, 255]);
+        }
+    }
+    assert_eq!(&surface2.data.borrow()[..68], expected2.as_slice());
+    assert_eq!(&surface3.data.borrow()[..4], [0, 0, 255, 255]);
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn fault_injection_context_bind_failure_and_multi_context_destroy() -> Result<()> {
+    use crate::gli::readback;
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            readback::test_set_fail_acquire_pbo(false);
+            readback::test_set_fail_context_bind(None);
+        }
+    }
+    let _guard = ResetGuard;
+
+    let mut display = crate::display::Display::default();
+    let mut m = Machine::empty(
+        crate::pack::Pack::empty(),
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"),
+        "/probe",
+        false,
+    )?;
+
+    // 1. Multi-context destruction: drop ctx1 while ctx2 is current; ctx1 has BOTH issued & unissued readbacks!
+    let s1_issued = display.allocate(2, 1, 4, None, None, RGBA).unwrap();
+    let s1_pending = display.allocate(2, 1, 4, None, None, RGBA).unwrap();
+    let s2_live = display.allocate(2, 1, 4, None, None, RGBA).unwrap();
+    let mut r2 = Renderer::new(None, crate::display::ScreenSize::RETINA_3_5)?;
+    let ctx2 = r2.platform.raw_ctx();
+    {
+        let mut r1 = Renderer::new(None, crate::display::ScreenSize::RETINA_3_5)?;
+        let ctx1 = r1.platform.raw_ctx();
+        assert_ne!(ctx1, ctx2);
+        unsafe {
+            // Draw red to s1_issued on ctx1, switch FBO -> async PBO issued
+            let rb1 = r1.gl.create_renderbuffer().map_err(glerr)?;
+            r1.gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb1));
+            r1.attach(s1_issued.clone(), glow::RENDERBUFFER)?;
+            r1.gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::RENDERBUFFER, Some(rb1));
+            r1.gl.clear_color(1., 0., 0., 1.);
+            r1.call(&mut m, 10, [0, glow::COLOR_BUFFER_BIT, 0, 0], 0)?;
+            let fbo1b = r1.gl.create_framebuffer().map_err(glerr)?;
+            r1.call(&mut m, 672, [0, glow::FRAMEBUFFER, fbo1b.0.get(), 0], 0)?;
+            assert!(s1_issued.data.has_readback());
+
+            // Draw blue to s1_pending on ctx1 (keep unissued in PENDING)
+            let rb1b = r1.gl.create_renderbuffer().map_err(glerr)?;
+            r1.gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb1b));
+            r1.attach(s1_pending.clone(), glow::RENDERBUFFER)?;
+            r1.gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::RENDERBUFFER, Some(rb1b));
+            r1.gl.clear_color(0., 0., 1., 1.);
+            r1.call(&mut m, 10, [0, glow::COLOR_BUFFER_BIT, 0, 0], 0)?;
+
+            // Switch to ctx2 and draw green to s2_live
+            let rb2 = r2.gl.create_renderbuffer().map_err(glerr)?;
+            r2.platform.make_current()?;
+            r2.gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb2));
+            r2.attach(s2_live.clone(), glow::RENDERBUFFER)?;
+            r2.gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::RENDERBUFFER, Some(rb2));
+            r2.gl.clear_color(0., 1., 0., 1.);
+            r2.call(&mut m, 10, [0, glow::COLOR_BUFFER_BIT, 0, 0], 0)?;
+        }
+        // Drop r1 (ctx1) WHILE ctx2 is current!
+        drop(r1);
+    }
+    assert!(!s1_issued.data.has_readback(), "ctx1 drop must materialize issued PBO even when ctx2 is current");
+    assert!(!s1_pending.data.has_readback(), "ctx1 drop must materialize pending readback even when ctx2 is current");
+    assert_eq!(&s1_issued.data.borrow()[..4], [255, 0, 0, 255]);
+    assert_eq!(&s1_pending.data.borrow()[..4], [0, 0, 255, 255]);
+    assert_eq!(&s2_live.data.borrow()[..4], [0, 255, 0, 255]);
+
+    // 2. Inject CGLSetCurrentContext failure on ctx_a during issue_pending() AND copy_into() while ctx2 is current:
+    //    - Must NEVER execute GL ops on wrong context (ctx2)
+    //    - Must NOT silently lose tracking or leave dangling ctx_a after drop(r_a)
+    let s_fail = display.allocate(2, 1, 4, None, None, RGBA).unwrap();
+    s_fail.data.borrow_mut()[..8].fill(0x33);
+    let _ = readback::test_take_wrong_ctx_gl_ops();
+    {
+        let mut r_a = Renderer::new(None, crate::display::ScreenSize::RETINA_3_5)?;
+        let ctx_a = r_a.platform.raw_ctx();
+        unsafe {
+            let rb_a = r_a.gl.create_renderbuffer().map_err(glerr)?;
+            r_a.gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb_a));
+            r_a.attach(s_fail.clone(), glow::RENDERBUFFER)?;
+            r_a.gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::RENDERBUFFER, Some(rb_a));
+            r_a.gl.clear_color(1., 0., 1., 1.);
+            r_a.call(&mut m, 10, [0, glow::COLOR_BUFFER_BIT, 0, 0], 0)?;
+        }
+        // Make ctx2 current, then inject bind failure for ctx_a!
+        r2.platform.make_current()?;
+        readback::test_set_fail_context_bind(Some(ctx_a));
+
+        // Normal observation try_borrow() MUST fail observably, retain readback, and NOT execute GL on ctx2!
+        assert!(s_fail.data.try_borrow().is_err(), "normal try_borrow must report bind failure rather than dropping readback");
+        assert!(s_fail.data.has_readback(), "normal bind failure must keep readback retryable");
+        assert_eq!(readback::test_take_wrong_ctx_gl_ops(), 0, "try_copy_into must never call GL on wrong context when bind fails");
+
+        // Now test issue_pending() with bind failure on ctx_a (while ctx2 is current) + drop(r_a)
+        readback::test_set_fail_context_bind(None);
+        r_a.platform.make_current()?;
+        unsafe {
+            r_a.gl.clear_color(1., 1., 0., 1.);
+            r_a.call(&mut m, 10, [0, glow::COLOR_BUFFER_BIT, 0, 0], 0)?;
+        }
+        // Simulate ctx2 being current directly without flushing r_a, then failing ctx_a bind on issue_pending()
+        unsafe {
+            #[link(name = "OpenGL", kind = "framework")]
+            unsafe extern "C" { fn CGLSetCurrentContext(ctx: *mut std::ffi::c_void) -> i32; }
+            assert_eq!(CGLSetCurrentContext(ctx2), 0);
+        }
+        readback::test_set_fail_context_bind(Some(ctx_a));
+        assert!(super::readback::issue_pending().is_err(), "issue_pending must report bind failure rather than silently dropping tracking");
+        assert!(s_fail.data.has_readback(), "failed issue_pending must preserve readback tracking until recovery or context drop");
+        // Also test schedule() switch failing to bind ctx_a (must return Err and preserve tracking!)
+        let s_other = display.allocate(2, 1, 4, None, None, RGBA).unwrap();
+        assert!(
+            super::readback::schedule(&r2.gl, &s_other, (glow::RENDERBUFFER, 999)).is_err(),
+            "schedule() switch must report bind failure rather than silently dropping previous pending target"
+        );
+        assert!(s_fail.data.has_readback(), "failed schedule() switch must preserve previous readback tracking");
+        assert_eq!(readback::test_take_wrong_ctx_gl_ops(), 0, "failed issue_pending/schedule must never call GL on wrong context");
+        // Drop r_a while ctx_a bind fails -> MUST clear s_fail readback so ZERO dangling ctx_a remains!
+        drop(r_a);
+        readback::test_set_fail_context_bind(None);
+    }
+    assert_eq!(readback::test_take_wrong_ctx_gl_ops(), 0, "no GL calls allowed on wrong context");
+    assert!(!s_fail.data.has_readback(), "dropping ctx_a must leave zero dangling readbacks even after bind failure");
+    drop(r2);
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn fault_injection_transient_bind_failure_recovers_issued_unissued_and_write_path() -> Result<()> {
+    use crate::gli::readback;
+    use icicle_vm::cpu::mem::IoMemory;
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            readback::test_set_fail_acquire_pbo(false);
+            readback::test_set_fail_context_bind(None);
+        }
+    }
+    let _guard = ResetGuard;
+
+    let mut display = crate::display::Display::default();
+    let mut m = Machine::empty(
+        crate::pack::Pack::empty(),
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"),
+        "/probe",
+        false,
+    )?;
+    let mut r2 = Renderer::new(None, crate::display::ScreenSize::RETINA_3_5)?;
+    let ctx2 = r2.platform.raw_ctx();
+    let mut r1 = Renderer::new(None, crate::display::ScreenSize::RETINA_3_5)?;
+    let ctx1 = r1.platform.raw_ctx();
+    assert_ne!(ctx1, ctx2);
+
+    // Helper: create a SharedMap over a surface
+    let make_map = |s: &crate::display::Surface| crate::shared::SharedMap {
+        base: 0x1000,
+        offset: 0,
+        prot: 3,
+        data: s.data.clone(),
+    };
+
+    // --- 1. ISSUED PBO: transient bind failure on read & write -> recover -> exact pixels & preserved write ---
+    let s_issued_read = display.allocate(2, 1, 4, None, None, RGBA).unwrap();
+    s_issued_read.data.borrow_mut()[..8].fill(0x33);
+    let s_issued_write = display.allocate(2, 1, 4, None, None, RGBA).unwrap();
+    s_issued_write.data.borrow_mut()[..8].fill(0x44);
+    unsafe {
+        r1.platform.make_current()?;
+        // Draw RED to s_issued_read, then switch FBO -> async PBO issued
+        let rb1 = r1.gl.create_renderbuffer().map_err(glerr)?;
+        r1.gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb1));
+        r1.attach(s_issued_read.clone(), glow::RENDERBUFFER)?;
+        r1.gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::RENDERBUFFER, Some(rb1));
+        r1.gl.clear_color(1., 0., 0., 1.);
+        r1.call(&mut m, 10, [0, glow::COLOR_BUFFER_BIT, 0, 0], 0)?;
+        let fbo_w = r1.gl.create_framebuffer().map_err(glerr)?;
+        r1.call(&mut m, 672, [0, glow::FRAMEBUFFER, fbo_w.0.get(), 0], 0)?;
+
+        // Draw GREEN to s_issued_write, then switch FBO -> async PBO issued
+        let rb2 = r1.gl.create_renderbuffer().map_err(glerr)?;
+        r1.gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb2));
+        r1.attach(s_issued_write.clone(), glow::RENDERBUFFER)?;
+        r1.gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::RENDERBUFFER, Some(rb2));
+        r1.gl.clear_color(0., 1., 0., 1.);
+        r1.call(&mut m, 10, [0, glow::COLOR_BUFFER_BIT, 0, 0], 0)?;
+        let fbo_u = r1.gl.create_framebuffer().map_err(glerr)?;
+        r1.call(&mut m, 672, [0, glow::FRAMEBUFFER, fbo_u.0.get(), 0], 0)?;
+
+        // Switch to ctx2 (unrelated live context) and draw CYAN to s_ctx2
+        r2.platform.make_current()?;
+    }
+    let s_ctx2 = display.allocate(2, 1, 4, None, None, RGBA).unwrap();
+    unsafe {
+        let rb_c2 = r2.gl.create_renderbuffer().map_err(glerr)?;
+        r2.gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb_c2));
+        r2.attach(s_ctx2.clone(), glow::RENDERBUFFER)?;
+        r2.gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::RENDERBUFFER, Some(rb_c2));
+        r2.gl.clear_color(0., 1., 1., 1.);
+        r2.call(&mut m, 10, [0, glow::COLOR_BUFFER_BIT, 0, 0], 0)?;
+    }
+
+    // Inject transient bind failure for ctx1 while ctx2 is current
+    let _ = readback::test_take_wrong_ctx_gl_ops();
+    let _ = readback::test_take_drop_discards();
+    let _ = readback::test_take_bind_failures();
+    readback::test_set_fail_context_bind(Some(ctx1));
+
+    let mut map_ir = make_map(&s_issued_read);
+    let mut buf = [0u8; 8];
+    assert!(map_ir.read(0x1000, &mut buf).is_err(), "issued PBO read must fail observably on bind failure");
+    assert!(s_issued_read.data.try_borrow().is_err(), "issued PBO try_borrow must fail observably");
+    assert!(s_issued_read.data.has_readback(), "issued PBO must stay retryable after transient bind failure");
+
+    let ver_before_failed_write = s_issued_write.data.version();
+    let mut map_iw = make_map(&s_issued_write);
+    assert!(map_iw.write(0x1000, &[17]).is_err(), "issued PBO write must fail observably without mutating before materialization");
+    assert!(s_issued_write.data.try_borrow_mut().is_err(), "issued PBO try_borrow_mut must fail observably");
+    assert_eq!(s_issued_write.data.version(), ver_before_failed_write, "failed write must not bump version");
+    assert!(s_issued_write.data.has_readback(), "issued PBO on write path must stay retryable after transient bind failure");
+    assert_eq!(readback::test_take_wrong_ctx_gl_ops(), 0);
+    assert_eq!(readback::test_take_drop_discards(), 0, "normal bind failures must never count as context-destroy discards");
+    assert!(readback::test_take_bind_failures() >= 4);
+
+    // Metadata access (seed/modified) is disjoint from pixel range and must neither panic nor disturb deferred readback
+    let seed0 = s_issued_read.seed();
+    s_issued_read.modified();
+    assert_eq!(s_issued_read.seed(), seed0.wrapping_add(1));
+    assert!(s_issued_read.data.has_readback());
+
+    // Recover ctx1 bind -> retry read & write MUST return exact GPU pixels & preserve write!
+    readback::test_set_fail_context_bind(None);
+    map_ir.read(0x1000, &mut buf).unwrap();
+    assert_eq!(&buf[..8], &[255, 0, 0, 255, 255, 0, 0, 255], "issued PBO retry must return original RED pixels");
+    assert!(!s_issued_read.data.has_readback());
+
+    map_iw.write(0x1000, &[17]).unwrap();
+    map_iw.read(0x1000, &mut buf).unwrap();
+    assert_eq!(&buf[..8], &[17, 255, 0, 255, 0, 255, 0, 255], "issued PBO write retry must materialize GREEN first then keep CPU byte 17");
+    assert!(!s_issued_write.data.has_readback());
+
+    // --- 2. UNISSUED PENDING: transient bind failure on read & write -> recover -> exact pixels & preserved write ---
+    let s_unissued_read = display.allocate(2, 1, 4, None, None, RGBA).unwrap();
+    s_unissued_read.data.borrow_mut()[..8].fill(0x55);
+    unsafe {
+        r1.platform.make_current()?;
+        let rb_ur = r1.gl.create_renderbuffer().map_err(glerr)?;
+        r1.gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb_ur));
+        r1.attach(s_unissued_read.clone(), glow::RENDERBUFFER)?;
+        r1.gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::RENDERBUFFER, Some(rb_ur));
+        r1.gl.clear_color(0., 0., 1., 1.);
+        r1.call(&mut m, 10, [0, glow::COLOR_BUFFER_BIT, 0, 0], 0)?;
+        // Switch current CGL context directly to ctx2 WITHOUT issuing r1's pending readback
+        #[link(name = "OpenGL", kind = "framework")]
+        unsafe extern "C" { fn CGLSetCurrentContext(ctx: *mut std::ffi::c_void) -> i32; }
+        assert_eq!(CGLSetCurrentContext(ctx2), 0);
+    }
+    readback::test_set_fail_context_bind(Some(ctx1));
+    let ver_unissued = s_unissued_read.data.version();
+    let mut map_ur = make_map(&s_unissued_read);
+    assert!(map_ur.read(0x1000, &mut buf).is_err(), "unissued read must fail observably on bind failure");
+    assert!(s_unissued_read.data.try_borrow().is_err(), "unissued try_borrow must fail observably");
+    assert!(s_unissued_read.data.has_readback(), "unissued readback must stay retryable after transient bind failure");
+    assert!(map_ur.write(0x1000, &[99]).is_err(), "unissued write must fail observably without mutating");
+    assert!(s_unissued_read.data.try_borrow_mut().is_err(), "unissued try_borrow_mut must fail observably");
+    assert_eq!(s_unissued_read.data.version(), ver_unissued, "failed unissued write must not bump version");
+    assert!(s_unissued_read.data.has_readback(), "unissued readback must stay retryable after failed write");
+    assert_eq!(readback::test_take_wrong_ctx_gl_ops(), 0);
+    assert_eq!(readback::test_take_drop_discards(), 0);
+
+    // Recover ctx1 bind -> write MUST materialize original BLUE pixels first, then apply byte 99!
+    readback::test_set_fail_context_bind(None);
+    map_ur.write(0x1000, &[99]).unwrap();
+    map_ur.read(0x1000, &mut buf).unwrap();
+    assert_eq!(&buf[..8], &[99, 0, 255, 255, 0, 0, 255, 255], "unissued write retry must materialize BLUE first then keep CPU byte 99");
+    assert!(!s_unissued_read.data.has_readback());
+
+    // --- 3. TRUE CONTEXT DESTRUCTION while unbindable: safe cleanup, explicit discard count, ctx2 unaffected ---
+    let s_drop = display.allocate(2, 1, 4, None, None, RGBA).unwrap();
+    s_drop.data.borrow_mut()[..8].fill(0x66);
+    unsafe {
+        r1.platform.make_current()?;
+        let rb_d = r1.gl.create_renderbuffer().map_err(glerr)?;
+        r1.gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb_d));
+        r1.attach(s_drop.clone(), glow::RENDERBUFFER)?;
+        r1.gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::RENDERBUFFER, Some(rb_d));
+        r1.gl.clear_color(1., 1., 0., 1.);
+        r1.call(&mut m, 10, [0, glow::COLOR_BUFFER_BIT, 0, 0], 0)?;
+        #[link(name = "OpenGL", kind = "framework")]
+        unsafe extern "C" { fn CGLSetCurrentContext(ctx: *mut std::ffi::c_void) -> i32; }
+        assert_eq!(CGLSetCurrentContext(ctx2), 0);
+    }
+    let _ = readback::test_take_drop_discards();
+    readback::test_set_fail_context_bind(Some(ctx1));
+    drop(r1);
+    readback::test_set_fail_context_bind(None);
+    assert!(!s_drop.data.has_readback(), "context drop must clear unbindable readback with zero dangling ctx");
+    assert_eq!(readback::test_take_drop_discards(), 1, "context drop with unbindable ctx must explicitly record 1 discard");
+    assert_eq!(readback::test_take_wrong_ctx_gl_ops(), 0);
+    // ctx2's readback must still be intact and yield CYAN!
+    assert_eq!(&s_ctx2.data.borrow()[..4], [0, 255, 255, 255]);
+    drop(r2);
     Ok(())
 }

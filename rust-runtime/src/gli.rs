@@ -3,7 +3,7 @@ mod renderer;
 #[cfg(target_os = "macos")]
 pub(crate) mod readback;
 #[cfg(target_os = "macos")]
-pub(crate) use readback::Readback;
+pub(crate) use readback::{IssueOutcome, Readback};
 use crate::{
     machine::{Machine, reg},
     macho,

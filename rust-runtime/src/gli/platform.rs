@@ -18,14 +18,16 @@ mod host {
         }}
         pub fn make_current(&self) -> Result<()> {
             if unsafe { CGLGetCurrentContext() } != self.ctx {
-                super::super::readback::finish();
+                super::super::readback::issue_pending()?;
                 ensure!(unsafe { CGLSetCurrentContext(self.ctx) } == 0, "CGL context unavailable");
             }
             Ok(())
         }
+        #[cfg(test)]
+        pub fn raw_ctx(&self) -> *mut c_void { self.ctx }
         pub fn symbol(&self,n:&CStr)->*const c_void{unsafe{self.lib.get::<*const c_void>(n.to_bytes_with_nul()).map_or(ptr::null(),|s|*s)}}
     }
-    impl Drop for Platform {fn drop(&mut self){unsafe{if CGLGetCurrentContext()==self.ctx {super::super::readback::finish();CGLSetCurrentContext(ptr::null_mut());}CGLReleaseContext(self.ctx);}}}
+    impl Drop for Platform {fn drop(&mut self){unsafe{super::super::readback::finish_context(self.ctx);if CGLGetCurrentContext()==self.ctx {CGLSetCurrentContext(ptr::null_mut());}CGLReleaseContext(self.ctx);}}}
 }
 #[cfg(not(target_os="macos"))]
 mod host {

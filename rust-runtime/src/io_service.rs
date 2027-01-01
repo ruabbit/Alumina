@@ -924,7 +924,7 @@ struct Client {
 struct SurfaceUse { surface:crate::display::Surface, count:std::cell::Cell<u32> }
 impl SurfaceUse {
     fn adjust(&self, increment:bool)->bool {
-        let at=self.surface.metadata+12;let mut buf=self.surface.header.borrow_mut();
+        let at=self.surface.metadata+12;let mut buf=self.surface.header.borrow_metadata_mut();
         let total=u32::from_le_bytes(buf[at..at+4].try_into().unwrap());let count=self.count.get();
         let (Some(total),Some(count))=(if increment {total.checked_add(1)} else {total.checked_sub(1)},
             if increment {count.checked_add(1)} else {count.checked_sub(1)}) else{return false;};
@@ -932,7 +932,7 @@ impl SurfaceUse {
     }
 }
 impl Drop for SurfaceUse {
-    fn drop(&mut self){let at=self.surface.metadata+12;let mut buf=self.surface.header.borrow_mut();
+    fn drop(&mut self){let at=self.surface.metadata+12;let mut buf=self.surface.header.borrow_metadata_mut();
         let total=u32::from_le_bytes(buf[at..at+4].try_into().unwrap());
         buf[at..at+4].copy_from_slice(&total.saturating_sub(self.count.get()).to_le_bytes());}
 }
@@ -3896,12 +3896,12 @@ impl Machine {
                                 v.clone()
                             } else {
                                 // IOSurfaceClientCopyValue returns nil on a successful zero-byte result.
-                                s.header.borrow_mut()[s.metadata+16..s.metadata+20].fill(0);
+                                s.header.borrow_metadata_mut()[s.metadata+16..s.metadata+20].fill(0);
                                 return c.reply(self,Vec::new(),&[]);
                             };
                             data = serialize(&value).into_bytes();
                             data.push(0);
-                            s.header.borrow_mut()[s.metadata + 16..s.metadata + 20]
+                            s.header.borrow_metadata_mut()[s.metadata + 16..s.metadata + 20]
                                 .copy_from_slice(&(data.len() as u32).to_le_bytes());
                             if data.len()
                                 > if c.out != 0 { c.out_size } else { c.max_bytes } as usize
@@ -3994,7 +3994,7 @@ impl Machine {
                             let display = self.world.display.borrow();
                             for i in 0..3 {
                                 if let Some(surface) = display.surface(word(&c.input, 4 + 4 * i)?) {
-                                    let bytes = surface.data.borrow();
+                                    let bytes = surface.data.try_borrow()?;
                                     let payload = &bytes[surface.offset as usize..surface.bytes as usize];
                                     let nonzero = payload.chunks_exact(4).filter(|pixel| pixel[..3] != [0;3]).count();
                                     let opaque = payload.chunks_exact(4).filter(|pixel| pixel[3] == 255).count();

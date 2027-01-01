@@ -11,7 +11,6 @@ pub struct SharedBytes {
 impl SharedBytes {
     pub fn new(bytes: Vec<u8>) -> Backing {Rc::new(Self { bytes: RefCell::new(bytes), ..Default::default() })}
     pub fn version(&self) -> u64 {self.version.get()}
-    #[cfg(target_os = "macos")]
     pub fn len(&self) -> usize { self.bytes.borrow().len() }
     #[cfg(target_os = "macos")]
     pub fn defer_readback(&self, readback: crate::gli::Readback) {
@@ -25,23 +24,89 @@ impl SharedBytes {
         if pending { self.version.set(self.version.get().wrapping_add(1)); }
         pending
     }
+    /// Starts the async GPU -> PBO readback for a deferred draw target without blocking on CPU copy.
+    /// If PBO allocation fails while the owning context is valid, synchronously materializes pixels
+    /// while preserving row padding and clears the pending readback.
     #[cfg(target_os = "macos")]
-    pub fn materialize(&self) {
-        if self.readback.borrow().is_none() { return; }
-        if let Some(readback) = self.readback.take() {
-            readback.copy_into(&mut self.bytes.borrow_mut());
+    pub fn issue_or_materialize_readback(&self) -> crate::gli::IssueOutcome {
+        let mut slot = self.readback.borrow_mut();
+        let Some(readback) = slot.as_mut() else {
+            return crate::gli::IssueOutcome::MaterializedSync;
+        };
+        let outcome = readback.issue_or_materialize(&self.bytes);
+        if matches!(outcome, crate::gli::IssueOutcome::MaterializedSync) {
+            *slot = None;
+        }
+        outcome
+    }
+    /// Returns true if this backing currently holds a deferred readback tied to `ctx`.
+    #[cfg(target_os = "macos")]
+    pub fn has_readback_for_context(&self, ctx: *mut std::ffi::c_void) -> bool {
+        self.readback.borrow().as_ref().is_some_and(|r| r.context() == ctx)
+    }
+    /// Returns true if this backing currently holds any deferred readback.
+    #[cfg(target_os = "macos")]
+    pub fn has_readback(&self) -> bool {
+        self.readback.borrow().is_some()
+    }
+    /// Materialize any deferred GL readback on a normal observation path.
+    /// On context bind failure, returns `Err` and preserves the deferred readback
+    /// intact (including any issued PBO) so callers can observe failure and retry.
+    pub fn try_materialize(&self) -> anyhow::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let mut slot = self.readback.borrow_mut();
+            let Some(readback) = slot.as_mut() else {
+                return Ok(());
+            };
+            readback.try_copy_into(&mut self.bytes.borrow_mut())?;
+            *slot = None;
+        }
+        Ok(())
+    }
+    /// Termination-only cleanup invoked exclusively when the owning CGL context is
+    /// being destroyed (`Platform::drop` -> `readback::finish_context`). Materializes
+    /// pixels if the context can still be bound; otherwise discards the readback with
+    /// zero wrong-context GL operations and explicit discard logging/accounting.
+    #[cfg(target_os = "macos")]
+    pub fn finish_for_context_drop(&self) {
+        let Some(mut readback) = self.readback.take() else {
+            return;
+        };
+        let mut bytes = self.bytes.borrow_mut();
+        if let Err(err) = readback.try_copy_into(&mut bytes) {
+            readback.discard_for_destroyed_context(&err);
         }
     }
-    pub fn borrow(&self) -> std::cell::Ref<'_, Vec<u8>> {
-        #[cfg(target_os = "macos")]
-        self.materialize();
+    /// Fallible normal-path immutable borrow. Preserves any deferred readback on error.
+    pub fn try_borrow(&self) -> anyhow::Result<std::cell::Ref<'_, Vec<u8>>> {
+        self.try_materialize()?;
+        Ok(self.bytes.borrow())
+    }
+    /// Fallible normal-path mutable borrow. Refuses mutation and leaves both bytes and
+    /// `version` untouched if deferred readback materialization fails.
+    pub fn try_borrow_mut(&self) -> anyhow::Result<std::cell::RefMut<'_, Vec<u8>>> {
+        self.try_materialize()?;
+        self.version.set(self.version.get().wrapping_add(1));
+        Ok(self.bytes.borrow_mut())
+    }
+    /// Borrow disjoint IOSurface metadata header bytes (`metadata + 8..20`, strictly
+    /// outside pixel range `0..bytes <= metadata`) without touching deferred pixel readback.
+    pub fn borrow_metadata(&self) -> std::cell::Ref<'_, Vec<u8>> {
         self.bytes.borrow()
     }
-    pub fn borrow_mut(&self) -> std::cell::RefMut<'_, Vec<u8>> {
-        #[cfg(target_os = "macos")]
-        self.materialize();
-        self.version.set(self.version.get().wrapping_add(1));
+    /// Mutably borrow disjoint IOSurface metadata header bytes (`metadata + 8..20`)
+    /// without touching deferred pixel readback or pixel version.
+    pub fn borrow_metadata_mut(&self) -> std::cell::RefMut<'_, Vec<u8>> {
         self.bytes.borrow_mut()
+    }
+    pub fn borrow(&self) -> std::cell::Ref<'_, Vec<u8>> {
+        self.try_borrow()
+            .expect("SharedBytes::borrow: failed to materialize deferred GL readback")
+    }
+    pub fn borrow_mut(&self) -> std::cell::RefMut<'_, Vec<u8>> {
+        self.try_borrow_mut()
+            .expect("SharedBytes::borrow_mut: failed to materialize deferred GL readback")
     }
 }
 pub struct Shm {pub data:Backing,pub mode:u32,pub len:std::cell::Cell<u32>}
@@ -70,7 +135,8 @@ impl IoMemory for SharedMap {
             return Err(MemError::ReadViolation);
         }
         let r = self.range(addr, out.len())?;
-        out.copy_from_slice(self.data.borrow().get(r).ok_or(MemError::Unmapped)?);
+        let data = self.data.try_borrow().map_err(|_| MemError::ReadViolation)?;
+        out.copy_from_slice(data.get(r).ok_or(MemError::Unmapped)?);
         Ok(())
     }
     fn write(&mut self, addr: u64, input: &[u8]) -> MemResult<()> {
@@ -78,9 +144,11 @@ impl IoMemory for SharedMap {
             return Err(MemError::WriteViolation);
         }
         let r = self.range(addr, input.len())?;
-        self.data
-            .borrow_mut()
-            .get_mut(r)
+        let mut data = self
+            .data
+            .try_borrow_mut()
+            .map_err(|_| MemError::WriteViolation)?;
+        data.get_mut(r)
             .ok_or(MemError::Unmapped)?
             .copy_from_slice(input);
         Ok(())

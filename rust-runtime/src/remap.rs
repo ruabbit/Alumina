@@ -257,7 +257,7 @@ impl Machine {
                     let mapped_offset = (start - map.base as u64) as usize + map.offset;
                     if mapped_offset
                         .checked_add(count)
-                        .is_none_or(|end| end > map.data.borrow().len())
+                        .is_none_or(|end| end > map.data.len())
                     {
                         return Err(1);
                     }

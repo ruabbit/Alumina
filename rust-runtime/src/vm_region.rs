@@ -66,7 +66,7 @@ impl Machine {
         for (addr,len,map,offset,entry) in copies {
             self.vm.cpu.mem.unmap_memory_len(addr,len);
             crate::macho::map(&mut self.vm.cpu,addr as u32,len,map.prot)?;
-            crate::macho::copy_in(&mut self.vm.cpu,addr as u32,&map.data.borrow()[offset..offset+len as usize],icicle_vm::cpu::mem::perm::NONE)?;
+            crate::macho::copy_in(&mut self.vm.cpu,addr as u32,&map.data.try_borrow()?[offset..offset+len as usize],icicle_vm::cpu::mem::perm::NONE)?;
             self.regions.record(addr,len,entry.offset+addr-entry.origin,entry.maximum,1,false);
         }
         for (base,length) in self.regions.excluded_from_fork() {

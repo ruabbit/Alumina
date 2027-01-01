@@ -94,7 +94,9 @@ impl Source {
         };
         let (y, uv) = self.samples.split_at(self.width * self.height);
         let (u, v) = uv.split_at(uv.len() / 2);
-        let mut data = surface.data.borrow_mut();
+        let Ok(mut data) = surface.data.try_borrow_mut() else {
+            return false;
+        };
         for (src, offset, stride, width, height, srcw, srch, chroma) in [
             (y, y0, ys, w, h, self.width, self.height, false),
             (u, uv0, uvs, cw, ch, self.width / 2, self.height / 2, true),
@@ -203,8 +205,7 @@ impl Request {
         for (stream, surface) in &self.buffers {
             if *stream == 0 {
                 source.fill(surface);
-            } else {
-                let mut bytes = surface.data.borrow_mut();
+            } else if let Ok(mut bytes) = surface.data.try_borrow_mut() {
                 let at = surface.offset as usize;
                 // Frame header, ticks in the sensor clock, sequence, number of statistics tables.
                 bytes[at + 4..at + 8].copy_from_slice(&ticks(now).to_le_bytes());

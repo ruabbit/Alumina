@@ -1712,7 +1712,7 @@ impl Machine {
                         else {
                             return 1;
                         };
-                        if offset >= region.data.borrow().len() {
+                        if offset >= region.data.len() {
                             return 1;
                         }
                         (region.prot as u8 & 7) << 1

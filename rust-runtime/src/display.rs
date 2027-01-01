@@ -173,7 +173,7 @@ impl Machine {
             }
             return self.map_surface_range(surface.id,&surface.data,surface.offset as usize,surface.bytes.into(),wrap.protection);
         }
-        self.map_surface_range(surface.id,&surface.data,0,surface.data.borrow().len() as u64,3)
+        self.map_surface_range(surface.id,&surface.data,0,surface.data.len() as u64,3)
     }
     pub fn wrap_image(&mut self,w:u32,h:u32,format:u32,bpp:u32,stride:u32,bytes:u32,address:u32)->Option<Surface> {
         let row=w.checked_mul(bpp)?;
@@ -188,7 +188,7 @@ impl Machine {
         if prot & 1 == 0 {return None;}
         let (data,origin)=self.share_guest_pages(page.into(),length,prot).ok()?;
         let offset=u32::try_from(origin.checked_add(prefix as usize)?).ok()?;
-        if u64::from(offset)+u64::from(bytes)>data.borrow().len() as u64 {return None;}
+        if u64::from(offset)+u64::from(bytes)>data.len() as u64 {return None;}
         let mut display=self.world.display.borrow_mut();let id=display.next_surface.checked_add(1)?;
         let mut meta=vec![0;4096];meta[8]=1;
         let s=Surface(Rc::new(SurfaceData {wrapped:Some(Wrapped{owner:self.process.pid,address,protection:prot}),header:crate::shared::SharedBytes::new(meta),planes:Rc::default(),id,width:w,height:h,stride,element:Element{bytes:bpp,width:1,height:1},offset,format,bytes,metadata:0,data,properties:Default::default()}));
@@ -303,8 +303,8 @@ impl Surface {
         self.format == ALPHA8 && self.planes.is_empty() && self.element.bytes == 1
             && self.element.width == 1 && self.element.height == 1
     }
-    pub fn seed(&self)->u32{u32::from_le_bytes(self.header.borrow()[self.metadata+8..self.metadata+12].try_into().unwrap())}
-    pub fn modified(&self){let seed=self.seed().wrapping_add(1);self.header.borrow_mut()[self.metadata+8..self.metadata+12].copy_from_slice(&seed.to_le_bytes());}
+    pub fn seed(&self)->u32{u32::from_le_bytes(self.header.borrow_metadata()[self.metadata+8..self.metadata+12].try_into().unwrap())}
+    pub fn modified(&self){let seed=self.seed().wrapping_add(1);self.header.borrow_metadata_mut()[self.metadata+8..self.metadata+12].copy_from_slice(&seed.to_le_bytes());}
 }
 #[derive(Default)]
 pub struct Display {
@@ -394,7 +394,7 @@ impl Display {
             && let Some(surface) = self.surface(word(4))
             && surface.is_color32() && surface.width as usize==width && surface.height as usize==height
             && surface.stride as usize==screen.stride() && matches!(surface.format,0|BGRA|RGBA) {
-            let data=surface.data.borrow();
+            let data=surface.data.try_borrow().ok()?;
             let pixels = copy_opaque_frame(&data[surface.offset as usize..][..screen.frame_bytes()], surface.format == RGBA);
             self.present(pixels, screen);
             if let Some(t) = swap_t { crate::perf_trace::record_swap_ns(t.elapsed().as_nanos() as u64); }
@@ -409,7 +409,7 @@ impl Display {
             if !s.is_color32() && nv12.is_none() {return None;}
             let rect=|offset| std::array::from_fn::<_,4,_>(|j|i64::from(word(offset+i*16+j*4) as i32));
             let [sx,sy,sw,sh]=rect(16);let [dx,dy,dw,dh]=rect(dest_off);if dw<=0||dh<=0||sw<=0||sh<=0{continue;}
-            let src=s.data.borrow();for y in dy.max(0)..(dy+dh).min(height as i64){let v=sy+(y-dy)*sh/dh;if !(0..i64::from(s.height)).contains(&v){continue;}
+            let src=s.data.try_borrow().ok()?;for y in dy.max(0)..(dy+dh).min(height as i64){let v=sy+(y-dy)*sh/dh;if !(0..i64::from(s.height)).contains(&v){continue;}
                 for x in dx.max(0)..(dx+dw).min(width as i64){let u=sx+(x-dx)*sw/dw;if !(0..i64::from(s.width)).contains(&u){continue;}
                     let out=(y as usize*width+x as usize)*4;
                     if let Some([(luma,ys,_,_),(chroma,cs,_,_)])=nv12 {
@@ -526,7 +526,7 @@ impl Surface {
         let reverse_x = reverse_x ^ (flags & 2 != 0);
         let reverse_y = reverse_y ^ (flags & 4 != 0);
         if self.id==dst.id {return src_rect==dst_rect && flags==0;}
-        let input=self.data.borrow();let mut output=dst.data.borrow_mut();
+        let Ok(input)=self.data.try_borrow() else {return false;};let Ok(mut output)=dst.data.try_borrow_mut() else {return false;};
         for (plane,((src_base,src_pitch,_,_),(dst_base,dst_pitch,_,_))) in src_planes.into_iter().zip(dst_planes).enumerate(){
             let step=plane+1;
             let rect=|[x,y,w,h]:[u32;4]|[x as usize/step,y as usize/step,(w as usize).div_ceil(step),(h as usize).div_ceil(step)];
@@ -549,9 +549,10 @@ impl Surface {
     }
     pub fn scale_to(&self,dst:&Self)->bool {
         if !self.is_color32() || !dst.is_color32(){return false;}
-        if self.id!=dst.id{let snapshot=Rc::ptr_eq(&self.data,&dst.data).then(||self.data.borrow().clone());
-            let guard=if snapshot.is_none(){Some(self.data.borrow())}else{None};
-            let src:&[u8]=snapshot.as_deref().unwrap_or_else(||guard.as_ref().unwrap().as_slice());let mut data=dst.data.borrow_mut();let swap=(self.format==RGBA)!=(dst.format==RGBA);
+        if self.id!=dst.id{
+            let snapshot=if Rc::ptr_eq(&self.data,&dst.data){let Ok(b)=self.data.try_borrow() else {return false;};Some(b.clone())}else{None};
+            let guard=if snapshot.is_none(){let Ok(b)=self.data.try_borrow() else {return false;};Some(b)}else{None};
+            let src:&[u8]=snapshot.as_deref().unwrap_or_else(||guard.as_ref().unwrap().as_slice());let Ok(mut data)=dst.data.try_borrow_mut() else {return false;};let swap=(self.format==RGBA)!=(dst.format==RGBA);
             for y in 0..dst.height{let source_row=self.offset as usize+(u64::from(y)*u64::from(self.height)/u64::from(dst.height))as usize*self.stride as usize;let dest_row=dst.offset as usize+y as usize*dst.stride as usize;
                 if self.width==dst.width&&!swap{let n=dst.width as usize*4;data[dest_row..dest_row+n].copy_from_slice(&src[source_row..source_row+n]);continue;}
                 for x in 0..dst.width{let at=source_row+(u64::from(x)*u64::from(self.width)/u64::from(dst.width))as usize*4;let dest=dest_row+x as usize*4;data[dest..dest+4].copy_from_slice(&src[at..at+4]);if swap{data.swap(dest,dest+2);}}

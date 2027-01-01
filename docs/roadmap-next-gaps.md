@@ -26,7 +26,7 @@
 | **Wave 1** | `M1` | 动态关闭蜂窝数据时主动刷新状态栏旧 `3G` 图标 | A · 必须修复 | **已完成（独立审计 PASS，`candidate275`）** | 全后台隔离无头，同实例零重启 7 态实测通过 |
 | **Wave 1** | `M2` | `SCNetworkReachabilityFlags` 的 `IsWWAN (0x40000)` 定位与修复 | A · 必须修复 | **已完成（独立审计 PASS，`candidate276`）** | 全后台隔离无头，`iPhone4,1` 6.1.3 同实例 5 态实测通过 |
 | **Wave 1** | `M3` | iOS 5 实时 GPS 回放 + 开启 Baseband 的蜂窝定位补证 | A · 必须修复 | **已完成（独立审计 PASS，`candidate277`）** | 全后台隔离无头，iOS 5.1.1 GPS 8/8 + iOS 6.1.3 Baseband `cl_type=6`/`4` 8/8 全过 |
-| **Wave 2** | `M4` | 60 FPS 可见窗口目标实测与交互长尾收尾 | A · 必须修复 | **暂缓**（待 Wave 1 结项后单独请求放行） | 无头剖析先行；可见窗口终验需单独放行或用户亲测 |
+| **Wave 2** | `M4` | 60 FPS 可见窗口目标实测与交互长尾收尾 | A · 必须修复 | **进行中（基线 + Opt-1 独立审计与装后冒烟 PASS，`candidate278` 已安装；Opt-2/3 待后续单测）** | 严格 `en_US` 可见窗口 A/B 验证宿主静止空转已消除；Guest 侧长尾与 60 FPS 仍待后续单变量项 |
 | **Wave 3** | `O1` | 原版 `Messages.app` 原生 MO SMS 协议链路打通 | B · 可选增强 | 待逐项立项 | 全后台隔离无头（不绕过系统 entitlement 校验） |
 | **Wave 3** | `O2` | 其他机型（`Mav5` → `ICE3` → `Phoenix`）多开语音短信矩阵 | B · 可选增强 | 待逐项立项 | 全后台隔离无头，按协议族分步推进 |
 | **Wave 3** | `O3` | 外部 DNS 抓包证据、公网蜂窝数据与 `HostMac` CoreWLAN | B · 可选增强 | **公网/宿主权限暂缓** | 本地可控 DNS 可无头测；公网蜂窝与 `HostMac` 须单独放行 |
@@ -63,12 +63,21 @@
 - **验证边界**：全后台隔离无头验证；若实测暴露 iOS 5 MIG 或基带耦合问题则按实测根因最小修复。
 - [x] **验收**：2027-01-01 独立审计 PASS（`candidate277`：`armv7-runtime` `95dd703bf69fe986705337a22f949bd312bd3810aa6741ebddeafa31affd0745` / `alumina-mcp` `0e302372af680d554419b048be522e39bf9de381eba44ca22d36ac2335e6c892`）。实测并反汇编原版固件 `/usr/libexec/locationd`（`9B206` `0x1b0fea`、`10B329` `0x1fa740` `subs r0, #1; tbb [pc, r0]`）证实 `cl_location_type()` 存在真实 off-by-one 枚举错位（`cl_type=5` 为 iOS 6 遗留未订阅 `CLSkyhookLocationProvider` 导致丢点、`3` 为 `CLAccessoryLocationProvider`），已在 [location_config.rs](../rust-runtime/src/location_config.rs) 修正为 `Gps=1` / `Wifi=4`（`CLWifiLocationProvider`）/ `Cellular=6`（`CLUnifiedCellLocationProvider`），并在 [machine.rs](../rust-runtime/src/machine.rs) 改用 `sim_is_present()` 判定蜂窝驻网。全量发布版单测 **465 passed / 0 failed / 5 ignored**；后台隔离无头端到端 **16/16 PASS**：`iPhone4,1` iOS 5.1.1（`9B206`）真实 `locationd` 4/4、MIG `853/0`、权限弹窗、北京→东京固定点、GPX 4 航点、信号丢失（0 条）与恢复（7 条）、`0` 基带复位；`iPhone4,1` iOS 6.1.3 开启 `--baseband-emulation` 下 `locationd` 4/4、MIG `1028/0`、蜂窝 `cl_type=6` 真实回调（上海 6 条）、`no_service` 如实降级 `unavailable` 且 0 条回调、恢复 `registered`（深圳 8 条 `cl_type=6`）、Wi-Fi `cl_type=4` 回归（7 条）、`0` 基带复位、`exit=0`。证据见 `work/perf-opt/wave1-m3/REPORT.md`、`SHA256SUMS`（23/23，SHA-256 `cf742b93e74e5b2e1ed3aa0989524f63791bf9c79ccffe8cdeb8be1ddc8a802d`）、`cargo-test-m3.log`、`headless-e2e/results.json`、`ios5_loc_probe.log`、`ios6_loc_probe.log` 及 `01..07` / `10..15.png`。保留边界：`iPod5,1` 未另行启动实测（`cl_type=4` Wi-Fi 回归在 `iPhone4,1` 6.1.3 完成）；iOS 5.1.1 实测为默认无基带 GPS 回放（静态反汇编确认 `0x1b0fea` 跳转表一致）；蜂窝与 Wi-Fi 定位回调的 `speed=-1, course=-1` 为原版 iOS 6 Provider 真实行为。
 
-### `M4` · 60 FPS 可见窗口目标实测与交互长尾收尾（暂缓至 Wave 1 结项后）
+### `M4` · 60 FPS 可见窗口目标实测与交互长尾收尾
 - **现状**：P1（`candidate244`）仅证实单核吞吐与无头首用流畅度提升，60 FPS 目标仍未证实，且保留“返回桌面变慢、Safari 尾部波动”待解决；第 04 项仅做离屏 `egui` CPU 布局计时与无头 framebuffer 采样。
-- **证据缺口**：
-  1. 交互动画期间（解锁、Spotlight、Safari 地址栏、返回桌面）的 Guest 有效像素变化帧间隔 p50/p90/p99 与长尾根因；
-  2. 真实可见窗口下宿主 Present FPS 与 Guest 有效帧率分离口径的同步采样数据。
-- **门控与边界**：Wave 1 结项前不启动；后续先做无头剖析，涉及拉起可见窗口的 60 FPS 终验须单独向用户/审计请求放行或由用户亲测确认。
+- **已完成阶段 1（基线剖析 + Opt-1 宿主按需重绘，独立审计与装后冒烟 PASS）**：
+  - [x] **严格 `en_US` 可见窗口基线与根因剖析**（`candidate277` / `main@35e5d4f`）：在 `1920×1080 @ 144 Hz` 隔离 `iPod5,1` iOS 6.1.3 严格 `AppleLocale == "en_US"` 快照上分口径采集 `ui_frame`（精确 `changed_rows > 0`）、`window-frame` 提交、`guest-frame` 稀疏哈希及 10s 静止 vs 动画 CPU + 原生 `sample`，并完成符号级因果反查：
+    1. **宿主 144 Hz 静止空转**：[ui.rs](../rust-runtime/src/ui.rs) `worker_alive()` 在 `Running` 态无条件调用 `ctx.request_repaint()`，导致 10s 静止（`seq_delta=0`）主线程 CPU 高达 `14.2%–18.0%`、总 CPU `25.6%–31.2%`（无头模式 4.7×–5.0×），`sample` 主线程 `99.8%` 停在 `Desktop::draw()`、`41.0%–44.5%` 阻塞在 `glBufferSubData -> flushContext`。
+    2. **Guest 侧长尾根因**：`MobileSafari` 每次按 Home 均干净 `exited 0`（R2 实为热 JIT + 冷进程），地址栏 440 ms 首帧冻结主导热点为 `libobjc.A.dylib :: fixupMethodList`（`0x38e4ba00`, 95 采样，`30.8M` 条 ARMv7 指令 @ ~83 MIPS）；Spotlight 首用热点为 `libicucore.A.dylib :: icu::UnicodeSet::add`（66 采样）+ `23,475` Sleigh lift miss + 触摸瞬间 `assetsd` 抢占 `269.2 ms`（已纠偏 `calaccessd`/`mediaserverd` 属动画结束后静止运行、`webbookmarksd` 系 Safari 依赖服务不可盲目节流）。
+    - 基线证据：`work/perf-opt/wave2-m4/REPORT.md`、`SHA256SUMS`（54/54）。
+  - [x] **Opt-1 单变量优化与装后验收**（`candidate278`，已安装至 `~/Applications/Alumina.app`，保留 `candidate277` 回退）：
+    - 仅修改 [ui.rs](../rust-runtime/src/ui.rs) 新增 `SessionController::needs_continuous_repaint(now)`，正常 `Running` 态改为事件驱动按需重绘（由 `display::present()`、`Event`、`machine.rs` 500ms HUD、`io_service`、`AliveGuard` 与窗口输入唤醒），保留 `Stopping`、`relaunch_guard` 及非 `Running` 态 `worker_alive` 追踪语义并补齐全状态单测。
+    - Release 全量单测：`cargo test --release -- --test-threads=1` **466 passed / 0 failed / 5 ignored**；`candidate278` `codesign --verify --strict --deep` PASS（`armv7-runtime` `c819b6d96dd3ed38c024f73c97f12fcd30cb5e1973dc0aac1b78d773aa8862f9`、`alumina-mcp` `524bc5817168992671e8302676da2a5996f1d750c597bf69feb2e950a79eec80`）。
+    - 同卷严格 `en_US` 可见窗口 A/B（`A_clean`/`B_clean`/`A_full`/`B_full_rep1`/`B_full_rep2` + `B_liveness`）：10s 静止主线程 CPU `14.2%–14.4% → 0.5%–0.6%`（**-95.8% ~ -96.5%**），总 CPU `25.6%–26.1% → 5.8%–7.7%`（**-69.9% ~ -77.8%**），动画期 R1 主线程 `15.8% → 5.7%–6.3%`；`sample` 静止主线程 `nextEventMatchingMask` 休眠 `0.1% → 97.6%`、`glBufferSubData` `41.0% → 1.1%`；全部 10/10 场景宿主呈现延迟 `present→ui` p50 由 `4.5–8.3 ms` 降至 **`0.56–4.41 ms`**；20 场景段 `window_frame_commit == ui_frame` 100% 匹配，`B_liveness` 4 段真实 macOS 窗口截屏像素变化 `23.57% / 27.24% / 27.44%`（`no_freeze_verified=true`）。
+    - 本机装后隔离冒烟 **5/5 PASS**：签名与双哈希一致、`candidate277` 回退完整、`alumina-mcp` 29 工具初始化、已安装包亮屏静止主线程 `0.7%` / `97.2%` `sample` 休眠 / 点击跳转 `Country or Region`（`seq 364→390`）/ 干净退出、`iPhone4,1` iOS 6.1.3 M1–M3（11/11）与 iOS 5.1.1 M3（5/5）全通过。
+    - 证据：`work/perf-opt/wave2-m4/opt1/REPORT.md`、`SHA256SUMS`（44/44）、`post-install-smoke/results.json`、`post-install-smoke/SHA256SUMS`（11/11）。
+- [ ] **尚未收尾边界（待后续单变量评估）**：
+  - 60 FPS 持续帧率目标仍未全面达成；Opt-2（调度外层循环与 `pool.collect` 原子门控）、Opt-3（非依赖后台进程如 `assetsd` 交互期节流）及 Guest 侧长尾（Safari 440 ms `fixupMethodList`、Spotlight 首用 ICU/lift）均未改动，后续逐项单变量评估验证。
 
 ---
 

@@ -1619,6 +1619,15 @@ impl SessionController {
         !external_busy && !self.is_busy() && !self.in_relaunch_guard(now)
     }
 
+    /// Continuous repainting is only needed for active lifecycle transitions
+    /// (stopping fade/timeout, relaunch guard countdown, or post-running worker
+    /// liveness tracking). Normal `Running` stays event-driven via `request_redraw()`.
+    fn needs_continuous_repaint(&self, now: Instant) -> bool {
+        self.is_stopping()
+            || self.in_relaunch_guard(now)
+            || (!self.is_running() && self.worker_alive())
+    }
+
     fn show_grayscale_frame(&self) -> bool {
         matches!(self.state, SessionState::Stopped { .. } | SessionState::Error { .. })
     }
@@ -6680,7 +6689,7 @@ impl mq::EventHandler for Desktop {
         let screen = self.screen_size();
 
         self.ui.run(&mut *self.graphics, |_, ctx| {
-            if self.session.is_stopping() || self.session.worker_alive() || self.session.in_relaunch_guard(now) {
+            if self.session.needs_continuous_repaint(now) {
                 ctx.request_repaint();
             }
             if self.smoke && !session_busy {
@@ -9148,6 +9157,80 @@ mod item03_stop_feedback_tests {
             }
         ));
         assert!(ctrl.can_launch_at(t0 + Duration::from_secs(3), false));
+    }
+
+    #[test]
+    fn running_session_is_event_driven_while_transitions_repaint() {
+        let t0 = Instant::now();
+        let mut ctrl = SessionController::new(Duration::from_secs(10), Duration::from_millis(450));
+        let mut log = ConsoleLog::default();
+
+        // Idle: no continuous repaint.
+        assert!(!ctrl.needs_continuous_repaint(t0));
+
+        // Normal Running with live worker: strictly event-driven (no unconditional repaint).
+        let (tx, _stop, alive) = start_mock_session(&mut ctrl, t0);
+        assert!(ctrl.is_running());
+        assert!(ctrl.worker_alive());
+        assert!(!ctrl.needs_continuous_repaint(t0 + Duration::from_millis(100)));
+
+        // Stopping: continuous repaint enabled for dim fade and timeout progression.
+        let t_stop = t0 + Duration::from_secs(1);
+        assert!(ctrl.request_stop(t_stop, false, false));
+        assert!(ctrl.is_stopping());
+        assert!(ctrl.needs_continuous_repaint(t_stop + Duration::from_millis(50)));
+
+        // StopTimeout while worker is still alive: continuous repaint preserved.
+        let t_to = t_stop + Duration::from_secs(11);
+        ctrl.poll(t_to, false, &mut log, false);
+        assert!(matches!(
+            ctrl.state,
+            SessionState::Error {
+                kind: SessionErrorKind::StopTimeout { worker_alive: true },
+                ..
+            }
+        ));
+        assert!(ctrl.needs_continuous_repaint(t_to + Duration::from_millis(50)));
+
+        // Worker exits cleanly after timeout -> Stopped, outside guard -> no continuous repaint.
+        tx.send(Event::Finished(Ok(RunOutcome::Stopped))).unwrap();
+        drop(tx);
+        alive.store(false, Ordering::Release);
+        ctrl.poll(t_to + Duration::from_millis(100), false, &mut log, false);
+        assert!(ctrl.is_stopped());
+        assert!(!ctrl.needs_continuous_repaint(t_to + Duration::from_millis(100)));
+
+        // Fast clean stop within relaunch guard window: continuous repaint stays active until guard expires.
+        let t2 = t_to + Duration::from_secs(1);
+        let (tx2, _stop2, alive2) = start_mock_session(&mut ctrl, t2);
+        assert!(!ctrl.needs_continuous_repaint(t2 + Duration::from_millis(50)));
+        let t2_stop = t2 + Duration::from_millis(100);
+        assert!(ctrl.request_stop(t2_stop, false, false));
+        tx2.send(Event::Finished(Ok(RunOutcome::Stopped))).unwrap();
+        drop(tx2);
+        alive2.store(false, Ordering::Release);
+        ctrl.poll(t2_stop + Duration::from_millis(50), false, &mut log, false);
+        assert!(ctrl.is_stopped());
+        assert!(ctrl.in_relaunch_guard(t2_stop + Duration::from_millis(50)));
+        assert!(ctrl.needs_continuous_repaint(t2_stop + Duration::from_millis(50)));
+        assert!(!ctrl.needs_continuous_repaint(t2_stop + Duration::from_millis(500)));
+
+        // Unexpected disconnect with worker still alive (Unknown { worker_alive: true }) repaints until exit.
+        let t3 = t2_stop + Duration::from_secs(1);
+        let (tx3, _stop3, alive3) = start_mock_session(&mut ctrl, t3);
+        drop(tx3);
+        ctrl.poll(t3 + Duration::from_millis(50), false, &mut log, false);
+        assert!(matches!(
+            ctrl.state,
+            SessionState::Error {
+                kind: SessionErrorKind::Unknown { worker_alive: true },
+                ..
+            }
+        ));
+        assert!(ctrl.needs_continuous_repaint(t3 + Duration::from_millis(100)));
+        alive3.store(false, Ordering::Release);
+        ctrl.poll(t3 + Duration::from_millis(200), false, &mut log, false);
+        assert!(!ctrl.needs_continuous_repaint(t3 + Duration::from_millis(250)));
     }
 
     // -----------------------------------------------------------------------

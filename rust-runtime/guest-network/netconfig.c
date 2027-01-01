@@ -171,7 +171,7 @@ static int sync_key(Ref values, Ref updates, Ref remove, Ref key, Ref wanted,
 static void maintain_link(Ref store, Ref templates, Ref global_wifi,
                           Ref dns_wifi, Ref global_cell, Ref dns_cell,
                           Ref servers) {
-  const char *names[10] = {
+  const char *names[12] = {
       "State:/Network/Service/A1740000-0000-4000-8000-000000000002/IPv4",
       "State:/Network/Service/A1740000-0000-4000-8000-000000000002/DNS",
       "State:/Network/Interface/en0/IPv4",
@@ -180,21 +180,24 @@ static void maintain_link(Ref store, Ref templates, Ref global_wifi,
       "State:/Network/Service/A1740000-0000-4000-8000-000000000003/DNS",
       "State:/Network/Interface/pdp_ip0/IPv4",
       "State:/Network/Interface/pdp_ip0/Link",
+      "Setup:/Network/Service/A1740000-0000-4000-8000-000000000003/com.apple.CommCenter",
+      "Setup:/Network/Service/A1740000-0000-4000-8000-000000000003/Interface",
       "State:/Network/Global/IPv4",
       "State:/Network/Global/DNS",
   };
-  const char *fields[10] = {
-      "Addresses", "ServerAddresses", "Addresses", "Active",
-      "Addresses", "ServerAddresses", "Addresses", "Active",
+  const char *fields[12] = {
+      "Addresses",        "ServerAddresses", "Addresses", "Active",
+      "Addresses",        "ServerAddresses", "Addresses", "Active",
+      "InterfaceName",    "DeviceName",
       "PrimaryInterface", "InterfaceName",
   };
-  Ref keys[10], props[10];
-  for (int i = 0; i < 10; ++i) {
+  Ref keys[12], props[12];
+  for (int i = 0; i < 12; ++i) {
     keys[i] = string(names[i]);
     props[i] = string(fields[i]);
   }
   Ref watch = FN(CFArrayCreate, Ref, Ref, Ref *, int, Ref)(
-      0, keys, 10, OBJ(kCFTypeArrayCallBacks));
+      0, keys, 12, OBJ(kCFTypeArrayCallBacks));
   Ref primary = string("PrimaryInterface");
   Ref en0_name = string("en0");
   Ref pdp_name = string("pdp_ip0");
@@ -224,7 +227,7 @@ static void maintain_link(Ref store, Ref templates, Ref global_wifi,
     Ref updates = dict();
     Ref remove = FN(CFArrayCreateMutable, Ref, Ref, int, Ref)(
         0, 0, OBJ(kCFTypeArrayCallBacks));
-    Ref global = FN(CFDictionaryGetValue, Ref, Ref, Ref)(values, keys[8]);
+    Ref global = FN(CFDictionaryGetValue, Ref, Ref, Ref)(values, keys[10]);
     Ref owner =
         global ? FN(CFDictionaryGetValue, Ref, Ref, Ref)(global, primary) : 0;
     int ours = !owner || FN(CFEqual, int, Ref, Ref)(owner, en0_name) ||
@@ -236,7 +239,7 @@ static void maintain_link(Ref store, Ref templates, Ref global_wifi,
                            : 0;
       changes += sync_key(values, updates, remove, keys[i], wanted, props[i]);
     }
-    for (int i = 4; i < 8; ++i) {
+    for (int i = 4; i < 10; ++i) {
       Ref wanted = cell_up ? FN(CFDictionaryGetValue, Ref, Ref, Ref)(templates,
                                                                      keys[i])
                            : 0;
@@ -247,8 +250,8 @@ static void maintain_link(Ref store, Ref templates, Ref global_wifi,
           wifi_up ? global_wifi : (cell_up ? global_cell : (Ref)0);
       Ref want_dns = wifi_up ? dns_wifi : (cell_up ? dns_cell : (Ref)0);
       changes +=
-          sync_key(values, updates, remove, keys[8], want_global, props[8]);
-      changes += sync_key(values, updates, remove, keys[9], want_dns, props[9]);
+          sync_key(values, updates, remove, keys[10], want_global, props[10]);
+      changes += sync_key(values, updates, remove, keys[11], want_dns, props[11]);
     }
     if (changes &&
         !FN(SCDynamicStoreSetMultiple, int, Ref, Ref, Ref, Ref)(
@@ -319,12 +322,22 @@ __attribute__((section(".entry"))) void start(void) {
 
   // Cellular point-to-point IPv4 dictionary (disjoint from en0).
   Ref cell_ipv4 = dict(), cell_dns = dict(), global_cell = dict(),
-      cell_iface = dict();
+      cell_iface = dict(), cell_comm = dict();
   texts(cell_ipv4, "Addresses", "10.64.0.2");
   texts(cell_ipv4, "SubnetMasks", "255.255.255.255");
   texts(cell_ipv4, "DestAddresses", "10.64.0.1");
   text(cell_ipv4, "Router", "10.64.0.1");
   text(cell_ipv4, "InterfaceName", "pdp_ip0");
+  // SystemConfiguration's SCNetworkReachability sets kSCNetworkReachabilityFlagsIsWWAN
+  // (0x40000) iff Setup:/Network/Service/<serviceID>/com.apple.CommCenter exists in
+  // the DynamicStore snapshot for the service owning pdp_ip0. Omit Available /
+  // AllowNetworkAccess (and State:/.../com.apple.CommCenter) so offline on-demand
+  // WWAN never falsely reports reachable when cellular is disabled.
+  text(cell_comm, "InterfaceName", "pdp_ip0");
+  text(cell_iface, "DeviceName", "pdp_ip0");
+  text(cell_iface, "Type", "com.apple.CommCenter");
+  text(cell_iface, "Hardware", "com.apple.CommCenter");
+  text(cell_iface, "UserDefinedName", "Cellular");
 
   // Read the guest resolver list installed alongside the virtual interface.
   Ref servers = FN(CFArrayCreateMutable, Ref, Ref, int, Ref)(
@@ -384,6 +397,12 @@ __attribute__((section(".entry"))) void start(void) {
       cell_dns);
   put(templates, "State:/Network/Interface/pdp_ip0/IPv4", cell_ipv4);
   put(templates, "State:/Network/Interface/pdp_ip0/Link", link);
+  put(templates,
+      "Setup:/Network/Service/A1740000-0000-4000-8000-000000000003/com.apple.CommCenter",
+      cell_comm);
+  put(templates,
+      "Setup:/Network/Service/A1740000-0000-4000-8000-000000000003/Interface",
+      cell_iface);
 
   // Initial active interface publication matches live flags right at boot.
   if (wifi_up) {
@@ -401,6 +420,9 @@ __attribute__((section(".entry"))) void start(void) {
         cell_dns);
     put(all, "State:/Network/Interface/pdp_ip0/IPv4", cell_ipv4);
     put(all, "State:/Network/Interface/pdp_ip0/Link", link);
+    put(all,
+        "Setup:/Network/Service/A1740000-0000-4000-8000-000000000003/com.apple.CommCenter",
+        cell_comm);
   }
   if (wifi_up) {
     put(all, "State:/Network/Global/IPv4", global);
@@ -429,11 +451,6 @@ __attribute__((section(".entry"))) void start(void) {
     drop(order_items[0]);
     drop(order_items[1]);
 
-    text(cell_iface, "DeviceName", "pdp_ip0");
-    text(cell_iface, "Type", "PPP");
-    text(cell_iface, "SubType", "PPPSerial");
-    text(cell_iface, "Hardware", "Modem");
-    text(cell_iface, "UserDefinedName", "Cellular");
     put(all,
         "Setup:/Network/Service/A1740000-0000-4000-8000-000000000003/Interface",
         cell_iface);
@@ -508,6 +525,7 @@ __attribute__((section(".entry"))) void start(void) {
   drop(link);
   drop(setup4);
   drop(setup);
+  drop(cell_comm);
   drop(cell_iface);
   drop(global_cell);
   drop(cell_dns);

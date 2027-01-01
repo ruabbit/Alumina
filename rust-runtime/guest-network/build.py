@@ -63,7 +63,7 @@ def build_netconfig(directory, configd_dns=False):
  subprocess.run(['arm-none-eabi-gcc', '-marm', '-march=armv7-a', '-ffixed-r9', '-Os', '-ffreestanding', '-fno-builtin', '-nostdlib', *flags, '-I', directory, '-T', script, here/'netconfig.c', '-o', elf], check=True)
  flat = directory / 'config.bin'
  subprocess.run(['arm-none-eabi-objcopy', '-O', 'binary', elf, flat], check=True)
- (out/'netconfig.macho').write_bytes(executable(flat.read_bytes()))
+ (out/'netconfig.macho').write_bytes(executable(flat.read_bytes(), tail_pad=256))
 
 if args.ios4_helpers:
  with tempfile.TemporaryDirectory() as temp:

@@ -1859,6 +1859,16 @@ impl Machine {
     /// delivered here, one scheduler pass later, through the same bulk-in /
     /// interrupt path as the replies.
     fn deliver_modem_indications(&mut self) {
+        let build = self.pack.build;
+        let current_profile_gen = crate::modem_usb::profile_generation();
+        if self.pack.device.is_mdm9615_baseband() {
+            self.world.modem_uart.borrow_mut().sync_runtime_profile(build);
+        }
+        for client in self.rights.devices.clients.values_mut() {
+            if client.modem.needs_profile_sync(current_profile_gen) {
+                let _ = client.modem.sync_runtime_profile(build);
+            }
+        }
         #[cfg(unix)]
         if crate::telephony_bus::has_pending_modem_events() {
             let has_voice = self

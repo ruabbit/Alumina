@@ -169,16 +169,20 @@ impl ResolvedLocationSource {
     /// CoreLocation `kCLLocationCodingKeyType` integer used by `locationd`'s
     /// `CLSimulationController::notifySimulatedLocation_nl`.
     ///
-    /// Verified from iOS 6.1.3 `locationd` (`0x1fa740` switch + `0x45083e` table):
-    /// - `1`: GPS / NMEA (`CLGpsLocationProvider`, iPhone with GPS hardware)
-    /// - `3`: Wi-Fi (`CLWifiLocationProvider`, both iPhone and iPod)
-    /// - `5`: Cell (`CLCellLocationProvider`, iPhone with cellular baseband)
-    /// - `6`: Simulated fallback (`CLSimulatedLocationProvider`, always present)
+    /// Verified from both iOS 5.1.1 (`9B206` `tbb` at `0x1b0fea`) and iOS 6.1.3
+    /// (`10B329` `subs r0, #1; tbb [pc, r0]` at `0x1fa740`):
+    /// - `1` (`r0=0`): `CLGpsLocationProvider` (GPS, iPhone with GPS hardware)
+    /// - `2` (`r0=1`): `CLNmeaLocationProvider` (`"nmea"`)
+    /// - `3` (`r0=2`): `CLAccessoryLocationProvider` (`"accessory"`, returns NULL without accessory)
+    /// - `4` (`r0=3`): `CLWifiLocationProvider` (`"wifi"`, capability bit `0x2`)
+    /// - `5` (`r0=4`): `CLSkyhookLocationProvider` (`"skyhook"`, legacy/unsubscribed on iOS 6 — drops fixes!)
+    /// - `6`/`7`/`8` (`r0=5..7`): `CLUnifiedCellLocationProvider` (`"UnifiedCell"`, capability bit `0x1`)
+    /// - `0` / `>=10`: `CLSimulatedLocationProvider` (`"simulated"`, generic fallback)
     pub fn cl_location_type(self) -> i64 {
         match self {
             Self::Gps => 1,
-            Self::Wifi => 3,
-            Self::Cellular => 5,
+            Self::Wifi => 4,
+            Self::Cellular => 6,
         }
     }
 
@@ -269,7 +273,7 @@ pub struct SimulatedFix {
     pub course: f64,
     /// CoreFoundation absolute timestamp (seconds since 2001-01-01T00:00:00Z).
     pub cf_timestamp: f64,
-    /// CoreLocation `kCLLocationCodingKeyType` (`1`=GPS, `3`=Wi-Fi, `5`=Cell, `6`=Simulated).
+    /// CoreLocation `kCLLocationCodingKeyType` (`1`=GPS, `4`=Wi-Fi, `6`=UnifiedCell).
     pub cl_type: i64,
 }
 
@@ -1180,5 +1184,12 @@ mod tests {
         let err = cfg.apply_json_patch(&json!({"source": "gps"}), Some(Device::IPod5_1));
         assert!(err.is_err());
         assert_eq!(cfg.source, LocationSource::Wifi);
+    }
+
+    #[test]
+    fn resolved_sources_map_to_verified_locationd_provider_types() {
+        assert_eq!(ResolvedLocationSource::Gps.cl_location_type(), 1);
+        assert_eq!(ResolvedLocationSource::Wifi.cl_location_type(), 4);
+        assert_eq!(ResolvedLocationSource::Cellular.cl_location_type(), 6);
     }
 }

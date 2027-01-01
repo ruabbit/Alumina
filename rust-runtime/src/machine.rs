@@ -1639,7 +1639,7 @@ impl Machine {
                 let wifi_connected = crate::wireless::outbound_traffic_allowed(self.world.wifi_power.get());
                 let cellular_registered = self.pack.device.has_baseband()
                     && crate::modem_usb::enabled()
-                    && crate::modem_usb::active_profile().is_camped(true);
+                    && crate::modem_usb::active_profile().is_camped(crate::modem_usb::sim_is_present());
                 let reply_port = self
                     .world
                     .location_sim

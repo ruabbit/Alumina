@@ -844,7 +844,8 @@ impl Sim {
         let mnc_str = &self.carrier[3..];
         let mut mnc_field = [0xffu8; 3];
         mnc_field[..mnc_str.len()].copy_from_slice(mnc_str.as_bytes());
-        let srv_domain = if profile.ps_attached(true) { 3u8 } else { 1u8 };
+        let ps_attached = profile.ps_attached(true);
+        let srv_domain = if ps_attached { 3u8 } else { 1u8 };
         let roam_status = u8::from(profile.is_roaming());
         match profile.rat {
             RadioAccessTech::Umts | RadioAccessTech::Hspa => {
@@ -858,7 +859,7 @@ impl Sim {
                 wcdma.extend(mnc_field);
                 // hs_call_status_valid/status (2B) + hs_ind_valid/ind (2B) + psc_valid/psc (3B)
                 // -> 26 + 7 = 33 bytes total (QMI nas_wcdma_sys_info_type_v01).
-                if profile.rat == RadioAccessTech::Hspa {
+                if ps_attached && profile.rat == RadioAccessTech::Hspa {
                     wcdma.extend([0, 0, 1, 3, 0, 0, 0]);
                 } else {
                     wcdma.extend([0; 7]);
@@ -874,7 +875,7 @@ impl Sim {
                 gsm.extend([0, 0, 0, 1]);
                 gsm.extend(mcc_str.as_bytes());
                 gsm.extend(mnc_field);
-                let egprs = u8::from(profile.rat == RadioAccessTech::Edge);
+                let egprs = u8::from(ps_attached && profile.rat == RadioAccessTech::Edge);
                 // egprs_supp_valid/supp (2B) + dtm_supp_valid/supp (2B) -> 30 bytes
                 gsm.extend([1, egprs, 0, 0]);
                 tlv(&mut out, 0x17, &gsm);
@@ -1036,11 +1037,19 @@ fn indication(packet: &[u8], service: u8, msg: u16, body: &[u8]) -> Vec<u8> {
 static SIM: std::sync::Mutex<Option<Sim>> = std::sync::Mutex::new(None);
 static PROFILE: std::sync::LazyLock<std::sync::Mutex<crate::baseband::BasebandRuntime>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(crate::baseband::BasebandRuntime::default()));
+static PROFILE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub fn set_sim(sim: Option<Sim>) {
     *SIM.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = sim;
 }
 pub fn set_profile(profile: crate::baseband::BasebandRuntime) {
-    *PROFILE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = profile;
+    let mut guard = PROFILE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if *guard != profile {
+        *guard = profile;
+        PROFILE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+pub fn profile_generation() -> u64 {
+    PROFILE_GEN.load(std::sync::atomic::Ordering::Acquire)
 }
 pub fn active_profile() -> crate::baseband::BasebandRuntime {
     PROFILE
@@ -1398,6 +1407,8 @@ pub struct Qmi {
     wms_clients: Vec<(u8, u8)>,
     next_wms_txid: u32,
     next_wms_msg_id: u16,
+    // Last global `PROFILE_GEN` pushed via unsolicited QMI NAS indications.
+    last_profile_gen: u64,
 }
 const SERVICES: &[u8] = &[
     0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 0xe0, 0xe1, 0xe2, 0xe4,
@@ -2008,6 +2019,9 @@ impl Qmi {
                 if msg == 3 && service == 3 && shares_ios6_answers(build) && sim_ready && changed && !reports.contains(&0x24) {
                     reports.insert(0, 0x24);
                 }
+                if msg == 3 && service == 3 {
+                    self.last_profile_gen = profile_generation();
+                }
                 // A card launch never asks the modem to go online (that
                 // request belongs to the no-card bring-up), so the
                 // registration model keeps fBasebandOnline clear and drops
@@ -2313,6 +2327,95 @@ impl Qmi {
     /// when MDM9615 transitions to ONLINE over USB DMS while NAS sits on H5 UART.
     /// `self.registrations` is a `BTreeMap` and `0x18 < 0x1e`, so 0x004e always
     /// precedes 0x0061 and populates MCC/MNC before the name indication runs.
+    pub(crate) fn needs_profile_sync(&self, current_gen: u64) -> bool {
+        self.last_profile_gen != current_gen
+    }
+
+    /// Pushes unsolicited QMI NAS indications (`0x0024` Serving System, `0x004e`
+    /// System Info, `0x0061` Current PLMN Name) to all registered NAS clients when
+    /// `set_profile()` updated `BasebandRuntime` mid-session (e.g., live cellular
+    /// data OFF/ON, data roaming, registration or RAT changes) so CommCenter and
+    /// SpringBoard refresh the status-bar data indicator (`3G`/`E`/`LTE`) without
+    /// restarting or resetting the baseband.
+    pub(crate) fn sync_runtime_profile(&mut self, build: &str) -> bool {
+        let current_gen = profile_generation();
+        if self.last_profile_gen == current_gen {
+            return false;
+        }
+        self.last_profile_gen = current_gen;
+        let profile = active_profile();
+        let Some(sim) = sim_card() else {
+            return false;
+        };
+        let queued = self.queue_profile_refresh_with(build, &sim, &profile);
+        if queued > 0 {
+            eprintln!(
+                "Baseband QMI live refresh: ps_attached={} data_enabled={} reg={} rat={} indications={queued}",
+                profile.ps_attached(true),
+                profile.data.enabled,
+                profile.registration.as_str(),
+                profile.rat.as_str(),
+            );
+        }
+        queued > 0
+    }
+
+    pub(crate) fn queue_profile_refresh_with(
+        &mut self,
+        build: &str,
+        sim: &Sim,
+        profile: &crate::baseband::BasebandRuntime,
+    ) -> usize {
+        if !shares_ios6_answers(build)
+            || profile.sim_state != crate::baseband::SimCardState::Inserted
+        {
+            return 0;
+        }
+        let nas_clients: std::collections::BTreeSet<(u8, u8)> = self
+            .registrations
+            .keys()
+            .filter(|&&(_, svc, _, reg_msg, _)| svc == 3 && reg_msg == 3)
+            .map(|&(iface, _, cid, _, _)| (iface, cid))
+            .collect();
+        if nas_clients.is_empty() {
+            return 0;
+        }
+        let ss_body = sim.serving_system_for_build_with_profile(build, profile);
+        let sys_body = sim.system_info_with_profile(profile);
+        let plmn_body = sim.current_plmn_name_with_profile(profile);
+        let camped = profile.is_camped(true);
+        let mut count = 0usize;
+        for (iface, cid) in nas_clients {
+            let dummy = [1, 0, 0, 0, 3, cid];
+            // Canonical iOS 6 order: 0x0024 ServingSystem -> 0x004e SysInfo -> 0x0061 CurrentPlmnName.
+            self.indications
+                .push_back((iface, indication(&dummy, 3, 0x24, &ss_body)));
+            count += 1;
+            if self
+                .registrations
+                .get(&(iface, 3, cid, 3, 0x18))
+                .and_then(|v| v.first().copied())
+                == Some(1)
+            {
+                self.indications
+                    .push_back((iface, indication(&dummy, 3, 0x4e, &sys_body)));
+                count += 1;
+            }
+            if camped
+                && self
+                    .registrations
+                    .get(&(iface, 3, cid, 3, 0x1e))
+                    .and_then(|v| v.first().copied())
+                    == Some(1)
+            {
+                self.indications
+                    .push_back((iface, indication(&dummy, 3, 0x61, &plmn_body)));
+                count += 1;
+            }
+        }
+        count
+    }
+
     pub(crate) fn queue_online_serving_system(&mut self, build: &str) {
         let profile = active_profile();
         let Some(sim) = sim_card() else {
@@ -3955,5 +4058,124 @@ mod tests {
         assert_eq!(inds[2].1[13], 0x11);
         assert_eq!(inds[2].1[21], 6); // MESSAGE_FORMAT_GW_PP
         assert_eq!(inds[2].1[24], 0x04); // Raw SMS-DELIVER TP-MTI without leading SMSC byte
+    }
+
+    #[test]
+    fn live_profile_refresh_pushes_ps_detach_and_reattach_nas_indications() {
+        use crate::baseband::{BasebandRuntime, RadioAccessTech, RegistrationState};
+
+        let alloc = |service: u8, tx: u8| [1u8, 15, 0, 0, 0, 0, 0, tx, 0x22, 0, 4, 0, 1, 1, 0, service];
+        let req = |service: u8, cid: u8, tx: u8, msg: u16, body: &[u8]| -> Vec<u8> {
+            let mut p = vec![1, 0, 0, 0, service, cid, 0, tx, 0];
+            p.extend(msg.to_le_bytes());
+            p.extend((body.len() as u16).to_le_bytes());
+            p.extend_from_slice(body);
+            let total = (p.len() - 1) as u16;
+            p[1..3].copy_from_slice(&total.to_le_bytes());
+            p
+        };
+
+        let sim = Sim::synthetic("46001");
+        let mut qmi = Qmi::default();
+        let nas_cid = *qmi.respond(3, &alloc(3, 1), "10B329").unwrap().last().unwrap();
+        let pds_cid = *qmi.respond(11, &alloc(6, 2), "10B329").unwrap().last().unwrap();
+        assert!(pds_cid > 0);
+
+        // Register NAS for SysInfo (0x18=1) and CurrentPlmnName (0x1e=1) on interface 3.
+        let mut reg_body = Vec::new();
+        tlv(&mut reg_body, 0x18, &[1]);
+        tlv(&mut reg_body, 0x1e, &[1]);
+        let mut p_on = BasebandRuntime::default();
+        p_on.rat = RadioAccessTech::Hspa;
+        p_on.data.enabled = true;
+        let _ = qmi
+            .respond_with_profile(3, &req(3, nas_cid, 1, 0x0003, &reg_body), "10B329", Some(&sim), &p_on)
+            .unwrap();
+        let initial_inds = qmi.take_indications();
+        assert_eq!(initial_inds.len(), 3, "initial registration emits 0x0024, 0x004e, 0x0061");
+
+        // 1. Live toggle cellular data OFF: must push [0x0024, 0x004e, 0x0061] on interface 3 only
+        //    (never on interface 11 / locationd PDS), with CS still attached (1) and PS detached (2),
+        //    TLV 0x11 = [0], sys_info srv_domain = 1 (CS_ONLY) and hs_ind = 0.
+        let mut p_off = p_on.clone();
+        p_off.data.enabled = false;
+        let pushed_off = qmi.queue_profile_refresh_with("10B329", &sim, &p_off);
+        assert_eq!(pushed_off, 3);
+        let inds_off = qmi.take_indications();
+        let msg_ids: Vec<(u8, u8, u16)> = inds_off
+            .iter()
+            .map(|(iface, f)| (*iface, f[4], u16::from_le_bytes([f[9], f[10]])))
+            .collect();
+        assert_eq!(msg_ids, vec![(3, 3, 0x0024), (3, 3, 0x004e), (3, 3, 0x0061)]);
+        // 0x0024 TLV 0x01: [reg_state=1, cs=1, ps=2 (detached), sel_net=2, num_if=1, radio_if=4 (UMTS/HSPA)]
+        assert!(
+            inds_off[0].1.windows(9).any(|w| w == [0x01, 6, 0, 1, 1, 2, 2, 1, 4]),
+            "PS-detached 0x0024 must keep CS attached (1) and mark PS detached (2)"
+        );
+        assert!(
+            inds_off[0].1.windows(4).any(|w| w == [0x11, 1, 0, 0]),
+            "PS-detached 0x0024 must clear data_caps TLV 0x11 to [0]"
+        );
+        // 0x004e TLV 0x18 (33 bytes): srv_domain_valid=1, srv_domain=1 (CS_ONLY), and hs_ind trailing 7 bytes all zero.
+        assert!(
+            inds_off[1].1.windows(5).any(|w| w == [0x18, 33, 0, 1, 1]),
+            "PS-detached 0x004e WCDMA sys_info must set srv_domain=1 (CS_ONLY)"
+        );
+        assert!(
+            inds_off[1].1.ends_with(&[0, 0, 0, 0, 0, 0, 0]),
+            "PS-detached HSPA 0x004e must clear hs_ind to 0"
+        );
+
+        // 2. Live toggle cellular data back ON: restores PS attached (1), HSPA data_caps, srv_domain=3, hs_ind=3.
+        let pushed_on = qmi.queue_profile_refresh_with("10B329", &sim, &p_on);
+        assert_eq!(pushed_on, 3);
+        let inds_on = qmi.take_indications();
+        assert!(
+            inds_on[0].1.windows(9).any(|w| w == [0x01, 6, 0, 1, 1, 1, 2, 1, 4]),
+            "Re-attached 0x0024 must restore PS attached (1)"
+        );
+        assert!(
+            inds_on[0].1.windows(7).any(|w| w == [0x11, 4, 0, 3, 5, 3, 4]),
+            "Re-attached HSPA 0x0024 must restore HSPA data_caps"
+        );
+        assert!(
+            inds_on[1].1.windows(5).any(|w| w == [0x18, 33, 0, 1, 3]),
+            "Re-attached 0x004e must restore srv_domain=3 (CS_PS)"
+        );
+        assert!(
+            inds_on[1].1.ends_with(&[0, 0, 1, 3, 0, 0, 0]),
+            "Re-attached HSPA 0x004e must restore hs_ind=3"
+        );
+
+        // 3. Uncamped (NoService) pushes 0x0024 + 0x004e without 0x0061 PLMN name.
+        let mut p_nosvc = p_on.clone();
+        p_nosvc.registration = RegistrationState::NoService;
+        let pushed_nosvc = qmi.queue_profile_refresh_with("10B329", &sim, &p_nosvc);
+        assert_eq!(pushed_nosvc, 2);
+        let inds_nosvc = qmi.take_indications();
+        let nosvc_ids: Vec<u16> = inds_nosvc
+            .iter()
+            .map(|(_, f)| u16::from_le_bytes([f[9], f[10]]))
+            .collect();
+        assert_eq!(nosvc_ids, vec![0x0024, 0x004e]);
+
+        // 4. Non-NAS client (locationd PDS only) emits 0 indications.
+        let mut pds_only = Qmi::default();
+        let _ = pds_only.respond(11, &alloc(6, 1), "10B329").unwrap();
+        assert_eq!(pds_only.queue_profile_refresh_with("10B329", &sim, &p_off), 0);
+        assert!(!pds_only.has_indications());
+
+        // 5. Global set_profile() bumps profile_generation() only on actual state change.
+        let prev = active_profile();
+        let g0 = profile_generation();
+        set_profile(prev.clone());
+        assert_eq!(profile_generation(), g0, "idempotent set_profile must not bump generation");
+        let mut toggled = prev.clone();
+        toggled.data.enabled = !prev.data.enabled;
+        set_profile(toggled);
+        let g1 = profile_generation();
+        assert!(g1 > g0, "changed set_profile must bump generation");
+        set_profile(prev);
+        assert!(profile_generation() > g1, "restoring profile must bump generation");
     }
 }

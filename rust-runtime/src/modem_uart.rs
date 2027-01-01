@@ -82,6 +82,37 @@ impl Uart {
         }
     }
 
+    /// Pushes unsolicited QMI NAS indications over H5 UART when `modem_usb::set_profile()`
+    /// updates cellular data / registration / RAT state mid-session on MDM9615.
+    pub fn sync_runtime_profile(&mut self, build: &str) {
+        let current_gen = crate::modem_usb::profile_generation();
+        if !self.qmi.needs_profile_sync(current_gen) {
+            return;
+        }
+        let Some(dialect) = crate::modem_mdm9615::dialect(build) else { return; };
+        let Some(peer) = self.peer.as_ref().and_then(std::rc::Weak::upgrade) else { return; };
+        let Some(link) = self.h5.as_mut() else { return; };
+        if !self.qmi.sync_runtime_profile(dialect) {
+            return;
+        }
+        let inds = self.qmi.take_indications();
+        if inds.is_empty() {
+            return;
+        }
+        for (_, ind) in inds {
+            if std::env::var_os("ARMV7_TRACE_DEVICES").is_some() {
+                eprintln!("bb-qmi IND interface=uart-profile bytes={} ind={:02x?}", ind.len(), ind);
+            }
+            for chunk in ind.chunks(crate::modem_h5::MAX_PAYLOAD) {
+                link.send(chunk.to_vec());
+            }
+        }
+        let wire = link.flush();
+        if !wire.is_empty() {
+            let _ = peer.write(&wire);
+        }
+    }
+
     /// Resets the UART link and its H5/QMI state when the MDM9615 baseband is hard-reset.
     pub fn reset(&mut self) {
         self.received.clear();

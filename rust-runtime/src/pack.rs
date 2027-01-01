@@ -2278,6 +2278,69 @@ fn hard_link_duplicates_regular_file_and_enforces_posix_errors() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn network_helpers_publish_commcenter_wwan_entity_and_patch_cleanly() -> Result<()> {
+    let targets: &[(Device, &str)] = &[
+        (Device::IPhone4_1, "10A403"),
+        (Device::IPhone4_1, "10B329"),
+        (Device::IPhone4_1, "9B206"),
+        (Device::IPhone4_1, "9A334"),
+        (Device::IPod5_1, "10B329"),
+        (Device::IPod5_1, "10A406"),
+        (Device::IPod4_1, "10B329"),
+        (Device::IPhone3_1, "10B329"),
+        (Device::IPhone3_2, "10B329"),
+        (Device::IPhone3_3, "10B329"),
+        (Device::IPhone3_1, "10A403"),
+        (Device::IPhone3_1, "9B206"),
+        (Device::IPhone3_1, "9A334"),
+        (Device::IPhone3_2, "10A403"),
+        (Device::IPhone3_3, "10A403"),
+        (Device::IPhone3_3, "9B206"),
+        (Device::IPhone3_3, "9A334"),
+        (Device::IPod4_1, "10A403"),
+        (Device::IPod4_1, "9B206"),
+        (Device::IPod4_1, "9A334"),
+        (Device::IPod4_1, "8L1"),
+        (Device::IPod4_1, "8B118"),
+        (Device::IPhone5_1, "10A405"),
+        (Device::IPhone5_1, "10B329"),
+        (Device::IPhone5_2, "10A405"),
+        (Device::IPhone5_2, "10B329"),
+    ];
+    let wwan_key =
+        b"Setup:/Network/Service/A1740000-0000-4000-8000-000000000003/com.apple.CommCenter\0";
+    let iface_key =
+        b"Setup:/Network/Service/A1740000-0000-4000-8000-000000000003/Interface\0";
+    let legacy_ppp = b"PPPSerial\0";
+    for &(device, build) in targets {
+        let raw = network_helper(device, build)?;
+        assert!(
+            raw.windows(wwan_key.len()).any(|w| w == wwan_key),
+            "{} {build} missing CommCenter WWAN DynamicStore key",
+            device.product_type()
+        );
+        assert!(
+            raw.windows(iface_key.len()).any(|w| w == iface_key),
+            "{} {build} missing cellular Interface DynamicStore key",
+            device.product_type()
+        );
+        assert!(
+            !raw.windows(legacy_ppp.len()).any(|w| w == legacy_ppp),
+            "{} {build} still contains legacy PPPSerial marker",
+            device.product_type()
+        );
+        let patched = patch_network_helper(raw, [192, 168, 50, 22], [255, 255, 255, 0], [192, 168, 50, 1])?;
+        assert!(
+            patched.windows(b"192.168.50.22\0".len()).any(|w| w == b"192.168.50.22\0"),
+            "{} {build} patch_network_helper failed to relocate IP",
+            device.product_type()
+        );
+    }
+    Ok(())
+}
+
 #[cfg(all(test, target_os = "macos"))]
 #[test]
 #[ignore = "boots the iOS 5 guest; requires ARMV7_PACK"]

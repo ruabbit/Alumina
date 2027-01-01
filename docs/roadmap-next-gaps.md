@@ -1,0 +1,122 @@
+# Alumina 下一阶段未收尾目标与缺陷清单
+
+2027-01-01 · 基线版本：`main@80e9ae5236bccc6a7fa9f4a10c548d56539a5d84`（已安装签名包 `candidate274`）。
+
+本清单承接已结项的[四阶段性能/开发/MCP 路线图](roadmap-perf-dev-mcp.md)与[设备管理与硬件模拟改进清单（第 01–10 项）](roadmap-device-emulation.md)，完整保留上述两份历史文档及既有结论不做改写，仅用于梳理下一阶段尚未收尾的缺陷、证据缺口、可选增强项与客观不可验证边界。
+
+---
+
+## 一、全局纪律与验收门控
+
+1. **逐项单线推进与独立审计**：Wave 1 内各项严格按既定顺序逐项实现、提交脱敏证据并由独立审计复核通过（PASS）后，方可进入下一项；未通过不得跳过或提前开工下一项。
+2. **后台隔离无头红线**：Wave 1 的 `M1` / `M2` / `M3` 仅允许后台隔离副本与无头/离屏验证；严禁拉起可见桌面窗口、抢占焦点、操作用户鼠标键盘、重测触摸板、触碰真实用户数据卷或真实 Donor 记录、修改真实宿主网络配置。
+3. **空间与保留红线（`AGENTS.md`）**：全项目测试产物以 **60 GB** 为日常目标、**120 GB** 为硬上限，整机空闲低于 **100 GB** 暂停非必要批量测试与大型构建。`00` 受控清理仅允许回收可重建临时缓存与已淘汰候选包，严格保护全部已通过验收证据、`candidate273`、`candidate274`、当前已安装包、唯一只读官方镜像/IPSW、用户卷、Donor 记录与源码。
+4. **暂缓与显式放行项**：
+   - `M4`（可见窗口 60 FPS 终验）暂缓至 Wave 1 结项后，单独向用户/审计请求放行；
+   - `O3` 中的公网蜂窝数据实测与宿主 `HostMac`（CoreWLAN）模式暂缓，公网访问与宿主系统权限不可默认使用。
+5. **脱敏要求**：所有对外文档、路线图与验收报告均不得包含真实设备序列号、UDID、IMEI、ICCID、真实手机号或真实 Donor 凭证。
+
+---
+
+## 二、分批推进顺序（Wave 1 – Wave 4）
+
+| 批次 | 编号 | 事项 | 分类 | 状态 / 门控 | 验证方式与边界 |
+|---|---|---|---|---|---|
+| **Wave 1** | `00` | 受控清理（将测试产物压回 `<= 60 GB` 日常目标） | 纪律前置 | **已完成（独立审计 PASS）** | `work/` `65G -> 50G`、`target` `12G -> 6.0G`，合计 `56G`；孤儿进程 PID 32634 干净退出 |
+| **Wave 1** | `M1` | 动态关闭蜂窝数据时主动刷新状态栏旧 `3G` 图标 | A · 必须修复 | **已完成（独立审计 PASS，`candidate275`）** | 全后台隔离无头，同实例零重启 7 态实测通过 |
+| **Wave 1** | `M2` | `SCNetworkReachabilityFlags` 的 `IsWWAN (0x40000)` 定位与修复 | A · 必须修复 | **已完成（独立审计 PASS，`candidate276`）** | 全后台隔离无头，`iPhone4,1` 6.1.3 同实例 5 态实测通过 |
+| **Wave 1** | `M3` | iOS 5 实时 GPS 回放 + 开启 Baseband 的蜂窝定位补证 | A · 必须修复 | **已完成（独立审计 PASS，`candidate277`）** | 全后台隔离无头，iOS 5.1.1 GPS 8/8 + iOS 6.1.3 Baseband `cl_type=6`/`4` 8/8 全过 |
+| **Wave 2** | `M4` | 60 FPS 可见窗口目标实测与交互长尾收尾 | A · 必须修复 | **暂缓**（待 Wave 1 结项后单独请求放行） | 无头剖析先行；可见窗口终验需单独放行或用户亲测 |
+| **Wave 3** | `O1` | 原版 `Messages.app` 原生 MO SMS 协议链路打通 | B · 可选增强 | 待逐项立项 | 全后台隔离无头（不绕过系统 entitlement 校验） |
+| **Wave 3** | `O2` | 其他机型（`Mav5` → `ICE3` → `Phoenix`）多开语音短信矩阵 | B · 可选增强 | 待逐项立项 | 全后台隔离无头，按协议族分步推进 |
+| **Wave 3** | `O3` | 外部 DNS 抓包证据、公网蜂窝数据与 `HostMac` CoreWLAN | B · 可选增强 | **公网/宿主权限暂缓** | 本地可控 DNS 可无头测；公网蜂窝与 `HostMac` 须单独放行 |
+| **Wave 4** | `O4` | `iPhone 3GS` 与 `iPhone 3G` 适配（强制拆项） | B · 可选增强 | 待独立立项 | 先评估 `iPhone 3GS (ARMv7)`；`iPhone 3G (ARMv6 + MBX)` 单独预研 |
+| **Wave 4** | `O5` | 宿主 / Guest 真实音频硬件接入 | B · 可选增强 | 待独立专题立项 | 保留默认合成 PCM，显式开关才接宿主硬件 |
+
+---
+
+## 三、A 类 · 必须修复与核心待收尾项
+
+### `00` · 受控磁盘清理（Wave 1 前置）
+- **现状**：只读盘点 `work/` `65 GB` + `rust-runtime/target` `12 GB` = **`77 GB`**（未超 120 GB 硬上限，略超 60 GB 日常目标；主机空闲 `308 GiB`）。
+- **目标**：先产出精确删除清单与前后占用估算并经审计批准后再执行，确保压回 `<= 60 GB`，不误删任何已通过验收证据、回退包、官方唯一镜像、用户卷或 Donor 数据。
+- **验证要求**：清理前后 `du -sh` 对比、进程核查、保留项完整性抽检。
+- [x] **验收**：2027-01-01 独立审计 PASS。31 项前置复核与删后核验全部通过，孤儿进程 `PID 32634` `0.3s` `SIGTERM` 退出；`work/` `65G -> 50G`、`rust-runtime/target` `12G -> 6.0G`（合计 `56G <= 60 GB`），`~/Applications/Alumina.app`（`candidate274`）签名与双哈希不变，全部保留项 31/31 完好。证据见 `work/perf-opt/reclaim-plan-wave1-00.md`、`work/perf-opt/reclaim-exec-wave1-00.log`。
+
+### `M1` · 动态关闭蜂窝数据时状态栏旧 `3G` 未主动刷新
+- **现状**：[control_socket.rs](../rust-runtime/src/control_socket.rs) 的 `cellular_set(enabled=false)` 在运行中立即关闭 `pdp_ip0` 并阻断蜂窝外发流量（`ENETUNREACH`），但未通过 [modem_usb.rs](../rust-runtime/src/modem_usb.rs) 向已注册 QMI NAS / WDS 客户端推送主动 indication，导致 Guest 状态栏仍残留旧 `3G` 图标。
+- **证据缺口**：运行中不重启实例执行 `cellular_set(enabled=false -> true)` 的 QMI NAS / WDS 主动报文记录、`SpringBoard` 状态栏前后截图对比、以及 `locationd` 4/4 无基带复位证据。
+- **验证边界**：全后台隔离无头验证；不得破坏第 09 项蜂窝断连重连及第 10 项“蜂窝数据关闭下语音/短信解耦可用”的既定行为。
+- [x] **验收**：2027-01-01 独立审计 PASS（`candidate275`：`armv7-runtime` `35dc2cf3fc72d6ea69e73fb0be75d4ea8c03cdaab412d667b0c04d3c8c57c2a7` / `alumina-mcp` `62693d2ea9cba6cc6fe0aacb82546a8e63d8a11dedaead6123923d0f8244d38b`）。全量发布版单测 **463 passed / 0 failed / 5 ignored**；`iPhone4,1` 6.1.3 同实例零重启连续 7 态验证通过（状态栏 `3G` 实时消失/恢复、`CTRegistrationGetDataAttached` `1 ↔ 0`、`DataIndicator` `3G ↔ None`、HTTP `200 ↔ ENETUNREACH`、`voice_sms_ready=true` 保持解耦、6 次 QMI live refresh、`locationd` 4/4、`0` 基带复位、`exit=0`）。证据见 `work/perf-opt/wave1-m1/REPORT.md`、`SHA256SUMS`（15/15）、`cargo-test-m1.log`、`headless-e2e/results.json`、`headless-e2e/statusbar_compare.png`。保留边界：`iPhone5,1`/`5,2` MDM9615 H5 UART 同步逻辑已实现并通过单测，尚未单独跑 iPhone 5 实时切换截图。
+
+### `M2` · `SCNetworkReachabilityFlags` 的 `IsWWAN (0x40000)` 标志位缺失
+- **现状**：Wi-Fi 关闭且蜂窝开启时，[cellular_net.rs](../rust-runtime/src/cellular_net.rs) 在 `NET_RT_IFLIST` 中返回 `IFT_CELLULAR (0xff)`，[netconfig.c](../rust-runtime/guest-network/netconfig.c) 将 `pdp_ip0` 注册为 `Type=PPP / SubType=PPPSerial / Hardware=Modem`，但 iOS 6 Guest `SCNetworkReachabilityGetFlags` 返回 `0x3`（`Reachable | TransientConnection`，`is_wwan=0`）。依赖 `kSCNetworkReachabilityFlagsIsWWAN` 识别蜂窝网络的第三方 App 无法将其识别为 WWAN。
+- **证据缺口**：使用 [netinfo_trace.rs](../rust-runtime/src/netinfo_trace.rs)（`ALUMINA_TRACE_NETD`）定位 `configd` `reach_get_flags` / `nwi_update` 对 `IsWWAN` 的确切判定依据；修复后提供 Wi-Fi OFF（置位 `0x40000`）与 Wi-Fi ON（清零 `0x40000`）的双向探针原始输出及 `MobileSafari` 回归。
+- **验证边界**：全后台隔离无头验证，仅使用宿主机可控本地测试服务，不依赖外网。
+- [x] **验收**：2027-01-01 独立审计 PASS（`candidate276`：`armv7-runtime` `c632bbf6a49ff6aab7cfb79c3d1a927c4a699e39468215cd314a5576391cd3a8` / `alumina-mcp` `aa5e8ec0164db3cdefe7f3e4f1dc184d531f37aab2004473a4dff0b087377594`）。经 `ALUMINA_TRACE_NETD=1` 与 iOS 6.1.3 `SystemConfiguration.framework`（`0x32f3f3a4`）反汇编定位：`SCNetworkReachability` 需在 `SCDynamicStore` 中检测到 `Setup:/Network/Service/<serviceID>/com.apple.CommCenter` 才置位 `0x40000 | 0x1`。已在 `netconfig.c` 改为 `com.apple.CommCenter` 并由 `maintain_link()` 持续保活，同步在 `macho.py`/`build.py` 预留 `tail_pad=256` 重编全部 26 份 `netconfig.macho`；全量发布版单测 **464 passed / 0 failed / 5 ignored**；`iPhone4,1` 6.1.3 同实例零重启 5 态实测全过（蜂窝 `0x40003` / Wi-Fi `0x2` / 离线 `0x0`、`MobileSafari` 零 Wi-Fi 字节渲染、`configd` 14 次 `reach_got_flags=0x40003`、`locationd` 4/4、0 基带复位、`exit=0`）。证据见 `work/perf-opt/wave1-m2/REPORT.md`、`SHA256SUMS`（13/13）、`cargo-test-m2.log`、`netd-trace-before.log`、`headless-e2e/results.json`、`headless-e2e/guest-m2-netd-trace.log` 及 `01..06.png`。保留边界：其余 25 份固件 `netconfig.macho` 已全量重编并通过静态键与 `patch_network_helper` 单测，未逐机启动实测。
+
+### `M3` · iOS 5 实时 GPS 回放与开启 Baseband 时的蜂窝定位实机补证
+- **现状**：第 07 项实测仅覆盖 iOS 6.1.3（`iPhone4,1` 基带关、`iPod5,1` Wi-Fi）；iOS 5.1.1（`9B206`）仅静态确认 `com.apple.locationd.simulation` MIG ID 区间（`854683..854703`）；蜂窝定位仅由 [location_sim.rs](../rust-runtime/src/location_sim.rs) 单测覆盖，未在开启 `--baseband-emulation` 的独立 Guest 中实测回调。
+- **证据缺口**：
+  1. `iPhone4,1` iOS 5.1.1（`9B206`）隔离无头实测 `locationd` 4/4 服务、MIG `RetCode=0` 与 `AluminaLocProbe` 固定点/GPX/信号丢失回调日志及截图；
+  2. `iPhone4,1` iOS 6.1.3 开启 `--baseband-emulation` 下 `source=cellular` 触发真实蜂窝定位回调，且基带切为 `no_service` 时如实降级 `unavailable` 并停止回调的原始证据。
+- **验证边界**：全后台隔离无头验证；若实测暴露 iOS 5 MIG 或基带耦合问题则按实测根因最小修复。
+- [x] **验收**：2027-01-01 独立审计 PASS（`candidate277`：`armv7-runtime` `95dd703bf69fe986705337a22f949bd312bd3810aa6741ebddeafa31affd0745` / `alumina-mcp` `0e302372af680d554419b048be522e39bf9de381eba44ca22d36ac2335e6c892`）。实测并反汇编原版固件 `/usr/libexec/locationd`（`9B206` `0x1b0fea`、`10B329` `0x1fa740` `subs r0, #1; tbb [pc, r0]`）证实 `cl_location_type()` 存在真实 off-by-one 枚举错位（`cl_type=5` 为 iOS 6 遗留未订阅 `CLSkyhookLocationProvider` 导致丢点、`3` 为 `CLAccessoryLocationProvider`），已在 [location_config.rs](../rust-runtime/src/location_config.rs) 修正为 `Gps=1` / `Wifi=4`（`CLWifiLocationProvider`）/ `Cellular=6`（`CLUnifiedCellLocationProvider`），并在 [machine.rs](../rust-runtime/src/machine.rs) 改用 `sim_is_present()` 判定蜂窝驻网。全量发布版单测 **465 passed / 0 failed / 5 ignored**；后台隔离无头端到端 **16/16 PASS**：`iPhone4,1` iOS 5.1.1（`9B206`）真实 `locationd` 4/4、MIG `853/0`、权限弹窗、北京→东京固定点、GPX 4 航点、信号丢失（0 条）与恢复（7 条）、`0` 基带复位；`iPhone4,1` iOS 6.1.3 开启 `--baseband-emulation` 下 `locationd` 4/4、MIG `1028/0`、蜂窝 `cl_type=6` 真实回调（上海 6 条）、`no_service` 如实降级 `unavailable` 且 0 条回调、恢复 `registered`（深圳 8 条 `cl_type=6`）、Wi-Fi `cl_type=4` 回归（7 条）、`0` 基带复位、`exit=0`。证据见 `work/perf-opt/wave1-m3/REPORT.md`、`SHA256SUMS`（23/23，SHA-256 `cf742b93e74e5b2e1ed3aa0989524f63791bf9c79ccffe8cdeb8be1ddc8a802d`）、`cargo-test-m3.log`、`headless-e2e/results.json`、`ios5_loc_probe.log`、`ios6_loc_probe.log` 及 `01..07` / `10..15.png`。保留边界：`iPod5,1` 未另行启动实测（`cl_type=4` Wi-Fi 回归在 `iPhone4,1` 6.1.3 完成）；iOS 5.1.1 实测为默认无基带 GPS 回放（静态反汇编确认 `0x1b0fea` 跳转表一致）；蜂窝与 Wi-Fi 定位回调的 `speed=-1, course=-1` 为原版 iOS 6 Provider 真实行为。
+
+### `M4` · 60 FPS 可见窗口目标实测与交互长尾收尾（暂缓至 Wave 1 结项后）
+- **现状**：P1（`candidate244`）仅证实单核吞吐与无头首用流畅度提升，60 FPS 目标仍未证实，且保留“返回桌面变慢、Safari 尾部波动”待解决；第 04 项仅做离屏 `egui` CPU 布局计时与无头 framebuffer 采样。
+- **证据缺口**：
+  1. 交互动画期间（解锁、Spotlight、Safari 地址栏、返回桌面）的 Guest 有效像素变化帧间隔 p50/p90/p99 与长尾根因；
+  2. 真实可见窗口下宿主 Present FPS 与 Guest 有效帧率分离口径的同步采样数据。
+- **门控与边界**：Wave 1 结项前不启动；后续先做无头剖析，涉及拉起可见窗口的 60 FPS 终验须单独向用户/审计请求放行或由用户亲测确认。
+
+---
+
+## 四、B 类 · 可选增强项
+
+### `O1` · 原版 `Messages.app` 原生 MO SMS 链路打通
+- **现状**：[telephony_bus.rs](../rust-runtime/src/telephony_bus.rs) 与 [modem_usb.rs](../rust-runtime/src/modem_usb.rs) 已实现 QMI WMS `RAW_SEND (0x0020)` GSM-7/UCS-2 PDU 解码与单测；但无私有 entitlement 的第三方 CLI 调用 `CTMessageCenter sendSMSWithText:` 会被原版 iOS 6 拒绝（返回 `0`），且原生 `CommCenter` MO SMS 链路还查询 `QMI_WMS_GET_TRANSPORT_LAYER_INFO (0x0043)` 并由具备系统 entitlement 的 `Messages.app` / `imagent` 发起。
+- **证据缺口**：在不破坏 iOS 6 权限校验的前提下，补齐 `0x0043` 与发送回调应答，获取通过真实 `Messages.app` 界面发送触发 `CommCenter -> QMI 0x0020 -> telephony_bus` 并落盘对端 `sms.db` 与 UI 的端到端证据。
+
+### `O2` · 其他机型（`Mav5` / `ICE3` / `Phoenix`）多开语音短信矩阵
+- **现状**：第 10 项双实例语音/短信仅在 `iPhone4,1`（MDM6610 USB-QMI，iOS 6.1.3）实测；
+  - `Mav5`（`iPhone5,1` / `iPhone5,2`，[modem_mdm9615.rs](../rust-runtime/src/modem_mdm9615.rs)）复用 `modem_usb.rs` QMI 主循环，优先度最高、改造量最小；
+  - `ICE3`（`iPhone3,1` / `iPhone3,2`，[modem_ice3.rs](../rust-runtime/src/modem_ice3.rs)）尚未实现语音/短信 AT 命令集（`ATD`/`ATA`/`ATH`/`AT+CLCC`/`RING`/`AT+CMGS`/`+CMT`）；
+  - `Phoenix`（`iPhone3,3`，[modem_phoenix.rs](../rust-runtime/src/modem_phoenix.rs)）尚未接入 `telephony_bus` 的 SPI-QMUX VOICE/WMS 请求与主动 indication。
+- **证据缺口**：各协议族对应的协议单测 + 隔离双实例语音/短信实测日志、`call_history.db` 与 `sms.db` 证据。
+
+### `O3` · 外部 DNS 抓包证据、公网蜂窝数据与 `HostMac` CoreWLAN（公网与宿主权限暂缓）
+- **现状**：第 06 项自定义 DNS 已核对写入 `SCDynamicStore` 但缺实际 UDP/TCP 53 查询报文证据；第 09 项蜂窝数据仅在宿主机局域网 HTTP 闭环验证，无公网样本；[wifi.m](../rust-runtime/macos/wifi.m) 的 `HostMac`（CoreWLAN）因系统定位权限未做实机验证。
+- **证据缺口**：
+  1. 指向本地可控测试 DNS 监听端的实际查询报文与切换对比证据（无头可测）；
+  2. **暂缓项**：公网蜂窝连通样本与 `HostMac` 实机扫描（必须等待明确授权，默认禁止访问公网或触碰宿主网络/TCC 权限）。
+
+### `O4` · `iPhone 3GS` 与 `iPhone 3G` 适配（强制拆项）
+- **现状**：[pack.rs](../rust-runtime/src/pack.rs) 当前支持 8 款 ARMv7/ARMv7s 机型（`iPhone3,*`–`5,*`、`iPod4,1/5,1`），CPU 翻译目标默认 `armv7-none`（[cpu_config.rs](../rust-runtime/src/cpu_config.rs)）。
+  - **`iPhone 3GS`（`iPhone2,1` / `N88AP`）**：S5L8920 Cortex-A8（ARMv7）+ SGX535（GLES 2.0）+ Infineon ICE2 UART 基带 + 320×480 非 Retina 屏，与现有引擎底座兼容度高，建议单独先行立项；
+  - **`iPhone 3G`（`iPhone1,2` / `N82AP`）**：S5L8900 ARM1176JZF-S（**ARMv6**，无 Thumb-2/NEON）+ PowerVR MBX Lite（**GLES 1.1**）+ iOS 2.0–4.2.1，存在架构断层，必须单独立项做可行性预研，不与 3GS 捆绑。
+- **证据缺口**：3GS 官方 IPSW 清单、非 Retina 显示/触控缩放清单与 ICE2 基带差异调研；3G ARMv6/MBX 架构可行性报告。
+
+### `O5` · 宿主 / Guest 真实音频硬件接入
+- **现状**：[Cargo.toml](../rust-runtime/Cargo.toml) 未接入宿主音频后端，Guest `mediaserverd` / `IOAudio2Device` 音频帧未桥接至宿主 CoreAudio；当前语音流为本地总线 8 kHz 16-bit 合成 PCM。
+- **证据缺口**：`mediaserverd` / `IOAudio2Device` 音频帧出入口设计、延迟与回声处理方案；未来若实现须保留默认合成 PCM（零硬件依赖、兼容无头自动化），仅在显式开关下桥接宿主麦克风/扬声器。
+
+### `O6` · 其他低优遗留（备查，不纳入 Wave 1）
+- 跨平台滞后：[windows_ui.rs](../rust-runtime/src/windows_ui.rs) 面板同步、Windows/Linux 预编译翻译产物更新、`.planning/app-qa/findings.md` Windows QA 挂起项（按 `AGENTS.md` 当前仍以 macOS 为先）；
+- 多实例压测：3+ 实例或低内存宿主场景、双 `usbmuxd` 真实 `libimobiledevice` 并发流量；
+- 历史杂项：同卷重启 `lockdownd` 基带就绪二次评估、原生相机 H4ISP 传感器预览、加速度计/陀螺仪、`stack_snapshot`（syscall 365）。
+
+---
+
+## 五、C 类 · 外部服务下线与客观边界导致的不可验证 / 受限项
+
+1. **iOS 6 原生 Maps 矢量瓦片与 2012 Yahoo Weather 远端接口已永久下线**
+   - 本地 `locationd` 授权、状态栏定位箭头与追踪状态已验证；原版远端底图瓦片空白与天气 `Unknown Location / Weather unavailable` 属外部服务下线所致，不可验证且不为旧外站伪造内容。
+2. **Apple 设备级云服务（iCloud / iMessage / FaceTime / APNs 真实签发）**
+   - 合成虚拟身份无工厂私钥与官方激活证书，且旧版 iOS TLS 协议栈与现行 Apple 服务端不兼容，属客观不可验证项。
+3. **无头自动化下的 `HostMac` CoreWLAN 授权流程（关联 `O3`）**
+   - [wifi.m](../rust-runtime/macos/wifi.m) 读取宿主 SSID/BSSID 依赖 `kCLAuthorizationStatusAuthorizedAlways` 弹窗授权；在禁止抢桌面/操作 GUI 的自动化约束下不可自动完成授权，仅能自动验证未授权降级路径，或在用户预先授权后执行只读核验。
+4. **无私有 entitlement 的第三方 Guest CLI 直调 `CTMessageCenter` 发短信（关联 `O1`）**
+   - 返回 `0` 是原版 iOS 6 的安全权限边界，不得通过破坏系统权限校验来绕过；MO SMS 验证应走具备系统 entitlement 的 `Messages.app` 或合法测试签名路径。
+5. **可见窗口 60 FPS 终验与宿主真实音频硬件验收的自动化边界（关联 `M4`、`O5`）**
+   - 在禁止拉起可见窗口/抢焦点、不触碰宿主音视频硬件的纪律下，后台无头测试仅能产出前置证据，最终窗口帧率与宿主音视频体验需经用户/审计单独放行或人工复核。

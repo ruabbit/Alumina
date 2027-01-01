@@ -446,6 +446,14 @@ impl LocationSimBridge {
         self.sim_port
     }
 
+    /// True when the bridge has unapplied local state (initial device setup, or
+    /// `com.apple.locationd.simulation` just checked in and has not synced yet).
+    #[inline]
+    pub fn needs_sync(&self, device: Device) -> bool {
+        self.device != Some(device)
+            || (self.sim_port.is_some() && self.last_synced_availability.is_none())
+    }
+
     pub fn ensure_reply_port(&mut self, alloc: impl FnOnce() -> u32) -> u32 {
         *self.reply_port.get_or_insert_with(alloc)
     }

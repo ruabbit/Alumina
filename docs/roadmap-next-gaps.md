@@ -26,7 +26,7 @@
 | **Wave 1** | `M1` | 动态关闭蜂窝数据时主动刷新状态栏旧 `3G` 图标 | A · 必须修复 | **已完成（独立审计 PASS，`candidate275`）** | 全后台隔离无头，同实例零重启 7 态实测通过 |
 | **Wave 1** | `M2` | `SCNetworkReachabilityFlags` 的 `IsWWAN (0x40000)` 定位与修复 | A · 必须修复 | **已完成（独立审计 PASS，`candidate276`）** | 全后台隔离无头，`iPhone4,1` 6.1.3 同实例 5 态实测通过 |
 | **Wave 1** | `M3` | iOS 5 实时 GPS 回放 + 开启 Baseband 的蜂窝定位补证 | A · 必须修复 | **已完成（独立审计 PASS，`candidate277`）** | 全后台隔离无头，iOS 5.1.1 GPS 8/8 + iOS 6.1.3 Baseband `cl_type=6`/`4` 8/8 全过 |
-| **Wave 2** | `M4` | 60 FPS 可见窗口目标实测与交互长尾收尾 | A · 必须修复 | **进行中（基线 + Opt-1 独立审计与装后冒烟 PASS，`candidate278` 已安装；Opt-2/3 待后续单测）** | 严格 `en_US` 可见窗口 A/B 验证宿主静止空转已消除；Guest 侧长尾与 60 FPS 仍待后续单变量项 |
+| **Wave 2** | `M4` | 60 FPS 可见窗口目标实测与交互长尾收尾 | A · 必须修复 | **进行中（基线 + Opt-1 + Opt-2 验收通过，`candidate279` 已安装；Opt-3 与 60 FPS 仍未完成）** | Opt-1 消除 144 Hz 宿主空转、Opt-2 消除每片无线/定位全局锁；Safari 440 ms 长尾、VM/switch 与 60 FPS 待续 |
 | **Wave 3** | `O1` | 原版 `Messages.app` 原生 MO SMS 协议链路打通 | B · 可选增强 | 待逐项立项 | 全后台隔离无头（不绕过系统 entitlement 校验） |
 | **Wave 3** | `O2` | 其他机型（`Mav5` → `ICE3` → `Phoenix`）多开语音短信矩阵 | B · 可选增强 | 待逐项立项 | 全后台隔离无头，按协议族分步推进 |
 | **Wave 3** | `O3` | 外部 DNS 抓包证据、公网蜂窝数据与 `HostMac` CoreWLAN | B · 可选增强 | **公网/宿主权限暂缓** | 本地可控 DNS 可无头测；公网蜂窝与 `HostMac` 须单独放行 |
@@ -76,8 +76,14 @@
     - 同卷严格 `en_US` 可见窗口 A/B（`A_clean`/`B_clean`/`A_full`/`B_full_rep1`/`B_full_rep2` + `B_liveness`）：10s 静止主线程 CPU `14.2%–14.4% → 0.5%–0.6%`（**-95.8% ~ -96.5%**），总 CPU `25.6%–26.1% → 5.8%–7.7%`（**-69.9% ~ -77.8%**），动画期 R1 主线程 `15.8% → 5.7%–6.3%`；`sample` 静止主线程 `nextEventMatchingMask` 休眠 `0.1% → 97.6%`、`glBufferSubData` `41.0% → 1.1%`；全部 10/10 场景宿主呈现延迟 `present→ui` p50 由 `4.5–8.3 ms` 降至 **`0.56–4.41 ms`**；20 场景段 `window_frame_commit == ui_frame` 100% 匹配，`B_liveness` 4 段真实 macOS 窗口截屏像素变化 `23.57% / 27.24% / 27.44%`（`no_freeze_verified=true`）。
     - 本机装后隔离冒烟 **5/5 PASS**：签名与双哈希一致、`candidate277` 回退完整、`alumina-mcp` 29 工具初始化、已安装包亮屏静止主线程 `0.7%` / `97.2%` `sample` 休眠 / 点击跳转 `Country or Region`（`seq 364→390`）/ 干净退出、`iPhone4,1` iOS 6.1.3 M1–M3（11/11）与 iOS 5.1.1 M3（5/5）全通过。
     - 证据：`work/perf-opt/wave2-m4/opt1/REPORT.md`、`SHA256SUMS`（44/44）、`post-install-smoke/results.json`、`post-install-smoke/SHA256SUMS`（11/11）。
-- [ ] **尚未收尾边界（待后续单变量评估）**：
-  - 60 FPS 持续帧率目标仍未全面达成；Opt-2（调度外层循环与 `pool.collect` 原子门控）、Opt-3（非依赖后台进程如 `assetsd` 交互期节流）及 Guest 侧长尾（Safari 440 ms `fixupMethodList`、Spotlight 首用 ICU/lift）均未改动，后续逐项单变量评估验证。
+  - [x] **Opt-2 单变量优化与综合验收**（`candidate279`，已安装至 `~/Applications/Alumina.app`，保留 `candidate278` 回退）：
+    - 9 轮独立可见样本按 `[t_in, t_ui]` 切分证实首用 Spotlight 波动主要来自前台 `SpringBoard` 首启相位，放弃后台进程名单限流假设；改在 [location_sim.rs](../rust-runtime/src/location_sim.rs) 增加 O(1) `needs_sync()` 并在 [machine.rs](../rust-runtime/src/machine.rs) 新增 `RadioLocationPollGate`，用原子代号变更零延迟唤醒 + `50 ms` 稳态周期刷新替代每片 32k 指令无条件锁 `wireless`/`modem_usb`/`location_sim` 与堆克隆。
+    - 单线程 release 单测：`cargo test --release -- --test-threads=1` **467 passed / 0 failed / 5 ignored**；`candidate279` `codesign --verify --strict --deep` PASS（`armv7-runtime` `d017227918bafa7cb268583e8d2e39029fdbbe014e39af6724e6e0433a38e677`、`alumina-mcp` `11b01d5e75bbb03134fee6996cc0748d0b3f913fbdb02df689be3bbec0927539`）。
+    - **证据类别 1（同字节哈希 `candidate279` 严格 `en_US` 交错可见窗口 A/B，`A1 → B1 → A2 → B2`）**：两对交错一致同向改善——启动 `loop_ms` `-24.6%`（`562.6 → 424.0 ms`）、R1 `loop_ms` `-11.9%`、R2 温态 `loop_ms` `-14.8%`（`602.6 → 513.3 ms`）、全交互后 `loop_ms` `-13.5%`（`-334.1 ms` / `-1.03 pp` 活跃墙钟）、R2 活跃 MIPS `+2.0%`（`63.30 → 64.59`）、R1 总 CPU `-3.8%`；Opt-1 10s 静止收益完整保留（可见主线程 `0.6% / 0.8%`，总 CPU `0.91s → 0.84s`），40/40 场景段 `window_frame_commit == ui_frame` 100% 匹配；`candidate279` 隔离无头 `iPhone4,1` iOS 6.1.3 M1–M3 **11/11 PASS**、iOS 5.1.1 M3 **5/5 PASS**。
+    - **证据类别 2（本机安装至 `~/Applications/Alumina.app` 后隔离冒烟）**：验签与双哈希一致、`candidate278` 回退完整、`alumina-mcp` 29 工具初始化 PASS、`iPhone4,1` iOS 6.1.3 M1–M3 **11/11 PASS**、iOS 5.1.1 M3 **5/5 PASS**、`iPod5,1` iOS 6.1.3 启动到亮屏语言页→10s 静止 `seq_delta=0`→点击跳转 `Country or Region`（`seq 371→398`）→干净退出 `rc=0` PASS；注：因冒烟期间桌面在用（`mouse_idle=0.53s`）自动切至 `headless_fallback`，GUI 专属检查未在安装路径执行（原始 `results.json` 保留 `all_passed=false`，因脚本将 GUI `<3%` 阈值误用于无头 VM 主线程），由同哈希 `B1/B2` 可见窗口证据覆盖静止按需重绘验收。
+    - 证据：`work/perf-opt/wave2-m4/opt2/REPORT.md`、`SHA256SUMS`（34/34）、`post-install-smoke/results.json`、`post-install-smoke/SHA256SUMS`（9/9）。
+- [ ] **尚未收尾边界（M4 未完成，继续推进 Opt-3）**：
+  - 60 FPS 持续帧率目标仍未达成；Safari 地址栏 440 ms 长尾（Guest 侧 `fixupMethodList`）、VM 单核执行（`60%–65%`）、线程切换 `switch_ms`（`7%–9%`）、首用 Sleigh lift（R1 `15%`）及剩余 `loop_ms`（`5%–7%`）仍待后续单变量深入剖析与优化。
 
 ---
 

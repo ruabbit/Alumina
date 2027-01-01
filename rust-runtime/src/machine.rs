@@ -1233,6 +1233,8 @@ impl Machine {
         let mut last_perf_total = 0u64;
         let mut last_perf_calls = 0u64;
         let mut last_perf_frames = 0u64;
+        #[cfg(target_os = "macos")]
+        let mut radio_loc_gate = RadioLocationPollGate::default();
         let mut bprof = BootProfile::new();
         let mut tracker = crate::perf_trace::FrameTracker::new();
         // Per-second per-process wall/instruction split for interactive spike attribution.
@@ -1636,37 +1638,56 @@ impl Machine {
                     self.world.wifi_config_gen.set(wifi_gen);
                     self.sync_wifi_link_events(&crate::wireless::snapshot());
                 }
-                let wifi_connected = crate::wireless::outbound_traffic_allowed(self.world.wifi_power.get());
-                let cellular_registered = self.pack.device.has_baseband()
-                    && crate::modem_usb::enabled()
-                    && crate::modem_usb::active_profile().is_camped(crate::modem_usb::sim_is_present());
-                let reply_port = self
-                    .world
-                    .location_sim
-                    .borrow_mut()
-                    .ensure_reply_port(|| self.rights.alloc("locationSimReply"));
-                let guest_unix_now = self
-                    .world
-                    .clock
-                    .calendar()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs_f64())
-                    .unwrap_or(crate::location_config::CF_ABSOLUTE_TIME_OFFSET);
-                let (sim_port, sim_msgs) = {
-                    let mut bridge = self.world.location_sim.borrow_mut();
-                    let msgs = bridge.poll_pending_messages(
-                        self.pack.device,
-                        reply_port,
-                        wifi_connected,
-                        wifi_gen,
-                        cellular_registered,
-                        guest_unix_now,
-                    );
-                    (bridge.sim_port(), msgs)
+                let wifi_power = self.world.wifi_power.get();
+                let modem_enabled = self.pack.device.has_baseband() && crate::modem_usb::enabled();
+                let modem_gen = if modem_enabled {
+                    crate::modem_usb::profile_generation()
+                } else {
+                    0
                 };
-                if let Some(port) = sim_port {
-                    for msg in sim_msgs {
-                        let _ = self.rights.enqueue_location_sim(port, msg);
+                let loc_gen = crate::location_sim::config_generation();
+                let bridge_needs_sync = self.world.location_sim.borrow().needs_sync(self.pack.device);
+                if radio_loc_gate.should_poll(
+                    now,
+                    wifi_gen,
+                    wifi_power,
+                    modem_enabled,
+                    modem_gen,
+                    loc_gen,
+                    bridge_needs_sync,
+                ) {
+                    let wifi_connected = crate::wireless::outbound_traffic_allowed(wifi_power);
+                    let cellular_registered = modem_enabled
+                        && crate::modem_usb::active_profile()
+                            .is_camped(crate::modem_usb::sim_is_present());
+                    let reply_port = self
+                        .world
+                        .location_sim
+                        .borrow_mut()
+                        .ensure_reply_port(|| self.rights.alloc("locationSimReply"));
+                    let guest_unix_now = self
+                        .world
+                        .clock
+                        .calendar()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(crate::location_config::CF_ABSOLUTE_TIME_OFFSET);
+                    let (sim_port, sim_msgs) = {
+                        let mut bridge = self.world.location_sim.borrow_mut();
+                        let msgs = bridge.poll_pending_messages(
+                            self.pack.device,
+                            reply_port,
+                            wifi_connected,
+                            wifi_gen,
+                            cellular_registered,
+                            guest_unix_now,
+                        );
+                        (bridge.sim_port(), msgs)
+                    };
+                    if let Some(port) = sim_port {
+                        for msg in sim_msgs {
+                            let _ = self.rights.enqueue_location_sim(port, msg);
+                        }
                     }
                 }
             }
@@ -3403,9 +3424,83 @@ impl Machine {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct RadioLocationPollGate {
+    last_polled_at: Option<Instant>,
+    last_wifi_gen: u64,
+    last_wifi_power: bool,
+    last_modem_enabled: bool,
+    last_modem_gen: u64,
+    last_loc_gen: u64,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl RadioLocationPollGate {
+    const PERIODIC_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+    #[inline]
+    fn should_poll(
+        &mut self,
+        now: Instant,
+        wifi_gen: u64,
+        wifi_power: bool,
+        modem_enabled: bool,
+        modem_gen: u64,
+        loc_gen: u64,
+        bridge_needs_sync: bool,
+    ) -> bool {
+        let due = self.last_polled_at.is_none()
+            || bridge_needs_sync
+            || wifi_gen != self.last_wifi_gen
+            || wifi_power != self.last_wifi_power
+            || modem_enabled != self.last_modem_enabled
+            || modem_gen != self.last_modem_gen
+            || loc_gen != self.last_loc_gen
+            || self
+                .last_polled_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= Self::PERIODIC_INTERVAL);
+        if due {
+            self.last_polled_at = Some(now);
+            self.last_wifi_gen = wifi_gen;
+            self.last_wifi_power = wifi_power;
+            self.last_modem_enabled = modem_enabled;
+            self.last_modem_gen = modem_gen;
+            self.last_loc_gen = loc_gen;
+        }
+        due
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radio_location_poll_gate_coalesces_steady_slices_and_wakes_immediately_on_deltas() {
+        let t0 = Instant::now();
+        let mut gate = RadioLocationPollGate::default();
+        // Initial slice always polls.
+        assert!(gate.should_poll(t0, 1, true, true, 10, 100, false));
+        // Steady-state slice within 50ms skips all mutexes/clones.
+        assert!(!gate.should_poll(
+            t0 + std::time::Duration::from_millis(10),
+            1, true, true, 10, 100, false
+        ));
+        // Every individual delta wakes immediately (< 50ms).
+        let t1 = t0 + std::time::Duration::from_millis(12);
+        assert!(gate.should_poll(t1, 2, true, true, 10, 100, false));
+        assert!(!gate.should_poll(t1 + std::time::Duration::from_millis(5), 2, true, true, 10, 100, false));
+        assert!(gate.should_poll(t1 + std::time::Duration::from_millis(6), 2, false, true, 10, 100, false));
+        assert!(gate.should_poll(t1 + std::time::Duration::from_millis(7), 2, false, false, 10, 100, false));
+        assert!(gate.should_poll(t1 + std::time::Duration::from_millis(8), 2, false, false, 11, 100, false));
+        assert!(gate.should_poll(t1 + std::time::Duration::from_millis(9), 2, false, false, 11, 101, false));
+        assert!(gate.should_poll(t1 + std::time::Duration::from_millis(10), 2, false, false, 11, 101, true));
+        // Periodic 50ms refresh fires automatically for Fixed 1s / GPX steps / HostMac scans.
+        let t2 = t1 + std::time::Duration::from_millis(10);
+        assert!(!gate.should_poll(t2 + std::time::Duration::from_millis(49), 2, false, false, 11, 101, false));
+        assert!(gate.should_poll(t2 + std::time::Duration::from_millis(50), 2, false, false, 11, 101, false));
+    }
     fn fixture() -> Result<Machine> {
         let mut m = Machine::empty(
             Pack::empty(),

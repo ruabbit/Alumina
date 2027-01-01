@@ -335,6 +335,11 @@ pub struct World {
     pub wifi_link_sinks: RefCell<Vec<std::rc::Weak<crate::files::OpenFile>>>,
     #[cfg(target_os = "macos")]
     pub wifi_rssi_reported: Cell<Option<i32>>,
+    #[cfg(target_os = "macos")]
+    pub wifi_associated_key: RefCell<Option<(String, String)>>,
+    #[cfg(target_os = "macos")]
+    pub wifi_config_gen: Cell<u64>,
+    pub location_sim: RefCell<crate::location_sim::LocationSimBridge>,
     pub compiler: std::cell::OnceCell<crate::startup::Pool>,
     pub task_queries: RefCell<Vec<crate::task_info::TaskQuery>>,
     pub remaps: RefCell<Vec<crate::remap::RemoteRequest>>,
@@ -414,6 +419,9 @@ impl Default for World {
             #[cfg(target_os = "macos")] wifi_link_reported: Cell::new(false),
             #[cfg(target_os = "macos")] wifi_link_sinks: Default::default(),
             #[cfg(target_os = "macos")] wifi_rssi_reported: Cell::new(None),
+            #[cfg(target_os = "macos")] wifi_associated_key: RefCell::new(None),
+            #[cfg(target_os = "macos")] wifi_config_gen: Cell::new(0),
+            location_sim: Default::default(),
             compiler: Default::default(),
             task_queries: Default::default(),
             remaps: Default::default(),
@@ -630,6 +638,9 @@ impl Machine {
         self.cache_mapped = false;
         self.staged_cache = next.staged_cache;
         self.program = path.to_owned();
+        if self.program.ends_with("/locationd") {
+            self.world.location_sim.borrow_mut().note_locationd_exec(self.process.pid);
+        }
         self.process.executable = next.process.executable.clone();
         self.process.firmware_entitlements = next.process.firmware_entitlements.clone();
         self.process.signing_id = next.process.signing_id.clone();

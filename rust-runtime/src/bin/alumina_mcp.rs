@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! Standard stdio Model Context Protocol (MCP) server for Alumina (`alumina-mcp`).
 //!
 //! Bridges MCP JSON-RPC 2.0 over stdin/stdout to Alumina's `--control-socket`
@@ -9,6 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, BufRead, BufReader, Write},
     net::TcpListener,
@@ -122,16 +124,26 @@ fn classify_exit_status(
 const SERVER_NAME: &str = "alumina-mcp";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+const DEFAULT_INSTANCE_ID: &str = "default";
+
 #[derive(Clone, Debug)]
 struct BootConfig {
+    instance_id: String,
+    instance_name: Option<String>,
+    profile: Option<String>,
     device: String,
     ios: String,
     headless: bool,
+    background: bool,
     ssh: bool,
     ssh_port: Option<u16>,
     ssh_authorized_key: Option<PathBuf>,
     dev_overlay: Option<PathBuf>,
     home_dir: Option<PathBuf>,
+    usbmuxd_socket: Option<PathBuf>,
+    gdb: Option<String>,
+    gdb_target: Option<String>,
+    log_file: Option<PathBuf>,
     offline_baseband: bool,
     hactivate: Option<bool>,
     extra_args: Vec<String>,
@@ -146,51 +158,78 @@ enum ManagedChildState {
 }
 
 struct ManagedSession {
+    instance_id: String,
+    instance_name: String,
     child: Option<Child>,
     reaped_status: Option<(u32, ExitStatus)>,
     #[cfg(test)]
     injected_query_error: Option<(Option<u32>, String)>,
     socket_path: PathBuf,
     temp_dir: Option<PathBuf>,
+    log_file: Option<PathBuf>,
     ssh_port: Option<u16>,
     ssh_key: Option<PathBuf>,
+    gdb_addr: Option<String>,
+    usbmuxd_socket: Option<PathBuf>,
     boot_config: Option<BootConfig>,
     attached: bool,
 }
 
 impl ManagedSession {
-    fn new_attached(socket_path: PathBuf, ssh_port: Option<u16>, ssh_key: Option<PathBuf>) -> Self {
+    fn new_attached(
+        instance_id: String,
+        socket_path: PathBuf,
+        ssh_port: Option<u16>,
+        ssh_key: Option<PathBuf>,
+    ) -> Self {
+        let instance_name = instance_id.clone();
         Self {
+            instance_id,
+            instance_name,
             child: None,
             reaped_status: None,
             #[cfg(test)]
             injected_query_error: None,
             socket_path,
             temp_dir: None,
+            log_file: None,
             ssh_port,
             ssh_key,
+            gdb_addr: None,
+            usbmuxd_socket: None,
             boot_config: None,
             attached: true,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_managed(
+        instance_id: String,
+        instance_name: String,
         child: Child,
         socket_path: PathBuf,
         temp_dir: Option<PathBuf>,
+        log_file: Option<PathBuf>,
         ssh_port: Option<u16>,
         ssh_key: Option<PathBuf>,
+        gdb_addr: Option<String>,
+        usbmuxd_socket: Option<PathBuf>,
         boot_config: Option<BootConfig>,
     ) -> Self {
         Self {
+            instance_id,
+            instance_name,
             child: Some(child),
             reaped_status: None,
             #[cfg(test)]
             injected_query_error: None,
             socket_path,
             temp_dir,
+            log_file,
             ssh_port,
             ssh_key,
+            gdb_addr,
+            usbmuxd_socket,
             boot_config,
             attached: false,
         }
@@ -452,15 +491,19 @@ struct Server {
     default_socket: Option<PathBuf>,
     default_ssh_port: Option<u16>,
     default_ssh_key: Option<PathBuf>,
-    session: Option<ManagedSession>,
+    sessions: BTreeMap<String, ManagedSession>,
+    default_instance_id: String,
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        if let Some(mut sess) = self.session.take()
-            && !sess.attached
-        {
-            let _ = sess.stop_child(15.0, true);
+        let keys: Vec<String> = self.sessions.keys().cloned().collect();
+        for key in keys {
+            if let Some(mut sess) = self.sessions.remove(&key)
+                && !sess.attached
+            {
+                let _ = sess.stop_child(15.0, true);
+            }
         }
     }
 }
@@ -472,65 +515,222 @@ impl Server {
         default_ssh_port: Option<u16>,
         default_ssh_key: Option<PathBuf>,
     ) -> Self {
-        let session = default_socket
-            .as_ref()
-            .map(|sock| ManagedSession::new_attached(sock.clone(), default_ssh_port, default_ssh_key.clone()));
+        let mut sessions = BTreeMap::new();
+        if let Some(sock) = default_socket.as_ref() {
+            sessions.insert(
+                DEFAULT_INSTANCE_ID.to_owned(),
+                ManagedSession::new_attached(
+                    DEFAULT_INSTANCE_ID.to_owned(),
+                    sock.clone(),
+                    default_ssh_port,
+                    default_ssh_key.clone(),
+                ),
+            );
+        }
         Self {
             runtime_bin,
             default_socket,
             default_ssh_port,
             default_ssh_key,
-            session,
+            sessions,
+            default_instance_id: DEFAULT_INSTANCE_ID.to_owned(),
         }
     }
 
-    fn active_socket(&mut self) -> Result<PathBuf> {
-        if let Some(sess) = &mut self.session {
+    fn target_instance_id(&self, args: &Value) -> String {
+        if let Some(id) = args
+            .get("instance_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return id.to_owned();
+        }
+        if self.sessions.contains_key(&self.default_instance_id) {
+            return self.default_instance_id.clone();
+        }
+        if self.sessions.len() == 1
+            && let Some(only) = self.sessions.keys().next()
+        {
+            return only.clone();
+        }
+        DEFAULT_INSTANCE_ID.to_owned()
+    }
+
+    fn active_socket(&mut self, instance_id: &str) -> Result<PathBuf> {
+        if let Some(sess) = self.sessions.get_mut(instance_id) {
             if sess.attached {
                 if sess.socket_path.exists() {
                     return Ok(sess.socket_path.clone());
                 }
-                bail!("attached control socket {} does not exist", sess.socket_path.display());
+                bail!(
+                    "attached control socket {} for instance {instance_id:?} does not exist",
+                    sess.socket_path.display()
+                );
             }
             match sess.probe_child() {
                 ManagedChildState::Running(_) => return Ok(sess.socket_path.clone()),
                 ManagedChildState::Exited { pid, status } => {
                     let out = classify_exit_status(status, pid, false, false, None, DEFAULT_STOP_TIMEOUT_S, 0);
                     bail!(
-                        "managed Alumina instance pid={pid} already exited (state={}, exit_code={:?}, signal={:?})",
+                        "managed Alumina instance {instance_id:?} pid={pid} already exited (state={}, exit_code={:?}, signal={:?})",
                         out.state.as_str(),
                         out.exit_code,
                         out.signal
                     );
                 }
                 ManagedChildState::QueryFailed { pid, error } => {
-                    bail!("failed to query managed Alumina instance pid={pid:?} status: {error}");
+                    bail!(
+                        "failed to query managed Alumina instance {instance_id:?} pid={pid:?} status: {error}"
+                    );
                 }
                 ManagedChildState::NoInstance => {}
             }
         }
-        if let Some(sock) = &self.default_socket
+        if instance_id == DEFAULT_INSTANCE_ID
+            && let Some(sock) = &self.default_socket
             && sock.exists()
         {
             return Ok(sock.clone());
         }
-        bail!("no active Alumina instance; call 'boot' first or attach with --socket")
+        bail!(
+            "no active Alumina instance {instance_id:?}; call 'boot' first, pass a valid instance_id (see 'list_instances'), or attach with --socket"
+        )
     }
 
-    fn active_ssh(&self) -> Result<(u16, PathBuf)> {
-        if let Some(sess) = &self.session
+    fn active_ssh(&self, instance_id: &str) -> Result<(u16, PathBuf)> {
+        if let Some(sess) = self.sessions.get(instance_id)
             && let (Some(port), Some(key)) = (sess.ssh_port, sess.ssh_key.as_ref())
         {
             return Ok((port, key.clone()));
         }
-        if let (Some(port), Some(key)) = (self.default_ssh_port, self.default_ssh_key.as_ref()) {
+        if instance_id == DEFAULT_INSTANCE_ID
+            && let (Some(port), Some(key)) = (self.default_ssh_port, self.default_ssh_key.as_ref())
+        {
             return Ok((port, key.clone()));
         }
-        bail!("SSH is not enabled on the active instance; boot with ssh=true or pass --ssh-port/--ssh-key")
+        bail!(
+            "SSH is not enabled on instance {instance_id:?}; boot with ssh=true or pass --ssh-port/--ssh-key"
+        )
+    }
+
+    fn list_instances_snapshot(&mut self, storage_dir: Option<&Path>) -> Value {
+        let mut managed = Vec::new();
+        let keys: Vec<String> = self.sessions.keys().cloned().collect();
+        for key in keys {
+            let Some(sess) = self.sessions.get_mut(&key) else { continue };
+            let (state, alive, pid, exit_code, signal, error) = if sess.attached {
+                let exists = sess.socket_path.exists();
+                (
+                    if exists { "attached" } else { "detached" }.to_owned(),
+                    exists,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            } else {
+                match sess.probe_child() {
+                    ManagedChildState::Running(p) => ("running".to_owned(), true, Some(p), None, None, None),
+                    ManagedChildState::NoInstance => ("no_instance".to_owned(), false, None, None, None, None),
+                    ManagedChildState::Exited { pid, status } => {
+                        let out = classify_exit_status(
+                            status,
+                            pid,
+                            false,
+                            false,
+                            None,
+                            DEFAULT_STOP_TIMEOUT_S,
+                            0,
+                        );
+                        (
+                            out.state.as_str().to_owned(),
+                            false,
+                            Some(pid),
+                            out.exit_code,
+                            out.signal,
+                            None,
+                        )
+                    }
+                    ManagedChildState::QueryFailed { pid, error } => {
+                        ("query_failed".to_owned(), false, pid, None, None, Some(error))
+                    }
+                }
+            };
+            managed.push(json!({
+                "instance_id": sess.instance_id,
+                "instance_name": sess.instance_name,
+                "managed": !sess.attached,
+                "alive": alive,
+                "state": state,
+                "pid": pid,
+                "exit_code": exit_code,
+                "signal": signal,
+                "error": error,
+                "device": sess.boot_config.as_ref().map(|b| b.device.clone()),
+                "ios": sess.boot_config.as_ref().map(|b| b.ios.clone()),
+                "profile": sess.boot_config.as_ref().and_then(|b| b.profile.clone()),
+                "mode": sess.boot_config.as_ref().map(|b| if b.headless { "headless" } else { "gui" }),
+                "background": sess.boot_config.as_ref().map(|b| b.background).unwrap_or(false),
+                "socket_path": sess.socket_path.display().to_string(),
+                "ssh_port": sess.ssh_port,
+                "gdb_addr": sess.gdb_addr,
+                "usbmuxd_socket": sess.usbmuxd_socket.as_ref().map(|p| p.display().to_string()),
+                "log_file": sess.log_file.as_ref().map(|p| p.display().to_string()),
+            }));
+        }
+        let mut discovered = Vec::new();
+        if let Some(root) = storage_dir {
+            let dir = root.join("instances");
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                        continue;
+                    }
+                    let Ok(raw) = fs::read_to_string(&path) else { continue };
+                    let Ok(mut rec) = serde_json::from_str::<Value>(&raw) else { continue };
+                    let Some(id) = rec.get("instance_id").and_then(Value::as_str).map(str::to_owned) else {
+                        continue;
+                    };
+                    let lock_path = dir.join(format!("{id}.lock"));
+                    let alive = fs::File::options()
+                        .read(true)
+                        .write(true)
+                        .open(&lock_path)
+                        .ok()
+                        .map(|f| match f.try_lock() {
+                            Ok(()) => {
+                                let _ = f.unlock();
+                                false
+                            }
+                            Err(_) => true,
+                        })
+                        .unwrap_or(false);
+                    if !alive
+                        && matches!(
+                            rec.get("state").and_then(Value::as_str),
+                            Some("starting" | "running" | "stopping")
+                        )
+                    {
+                        rec["state"] = Value::String("crashed".into());
+                    }
+                    rec["alive"] = Value::Bool(alive);
+                    discovered.push(rec);
+                }
+            }
+        }
+        json!({
+            "count": managed.len(),
+            "default_instance_id": self.default_instance_id,
+            "instances": managed,
+            "discovered_registry": discovered,
+        })
     }
 
     fn boot_instance(&mut self, cfg: BootConfig, wait_ready_s: f64, wait_frame: bool) -> Result<Value> {
-        if let Some(mut existing) = self.session.take() {
+        let target_id = cfg.instance_id.clone();
+        if let Some(mut existing) = self.sessions.remove(&target_id) {
             if !existing.attached {
                 match existing.probe_child() {
                     ManagedChildState::NoInstance => {
@@ -550,9 +750,9 @@ impl Server {
                             existing.reaped_status = None;
                             existing.cleanup_managed_files();
                         } else {
-                            self.session = Some(existing);
+                            self.sessions.insert(target_id.clone(), existing);
                             bail!(
-                                "refusing replacement boot: previous managed runtime pid={pid} already exited abnormally (state={}, exit_code={:?}, signal={:?}); call 'stop' to acknowledge and clear the failed session before booting again",
+                                "refusing replacement boot for instance {target_id:?}: previous managed runtime pid={pid} already exited abnormally (state={}, exit_code={:?}, signal={:?}); call 'stop' to acknowledge and clear the failed session before booting again",
                                 outcome.state.as_str(),
                                 outcome.exit_code,
                                 outcome.signal
@@ -560,19 +760,19 @@ impl Server {
                         }
                     }
                     ManagedChildState::QueryFailed { pid, error } => {
-                        self.session = Some(existing);
+                        self.sessions.insert(target_id.clone(), existing);
                         bail!(
-                            "refusing replacement boot: failed to query previous managed runtime pid={pid:?} status ({error})"
+                            "refusing replacement boot for instance {target_id:?}: failed to query previous managed runtime pid={pid:?} status ({error})"
                         );
                     }
                     ManagedChildState::Running(_) => {
                         let outcome = existing.stop_child(DEFAULT_STOP_TIMEOUT_S, false)?;
                         if !outcome.clean_exit {
                             if !outcome.exited {
-                                self.session = Some(existing);
+                                self.sessions.insert(target_id.clone(), existing);
                             }
                             bail!(
-                                "refusing replacement boot: previous managed runtime did not exit cleanly (state={}, exit_code={:?}, signal={:?}, timed_out={})",
+                                "refusing replacement boot for instance {target_id:?}: previous managed runtime did not exit cleanly (state={}, exit_code={:?}, signal={:?}, timed_out={})",
                                 outcome.state.as_str(),
                                 outcome.exit_code,
                                 outcome.signal,
@@ -595,10 +795,34 @@ impl Server {
         let temp_dir = std::env::temp_dir().join(format!("alumina-mcp-{tag}"));
         fs::create_dir_all(&temp_dir)?;
         let socket_path = temp_dir.join("control.sock");
+        let inst_label = cfg
+            .instance_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| target_id.clone());
 
         let mut cmd = Command::new(&self.runtime_bin);
         cmd.args(["--device", &cfg.device, "--ios", &cfg.ios]);
         cmd.arg("--control-socket").arg(&socket_path);
+        cmd.arg("--instance").arg(&inst_label);
+        if let Some(profile) = &cfg.profile {
+            cmd.arg("--profile").arg(profile);
+        }
+        if cfg.background {
+            cmd.arg("--background");
+        }
+        if let Some(usbmuxd) = &cfg.usbmuxd_socket {
+            cmd.arg("--usbmuxd").arg(usbmuxd);
+        }
+        if let Some(gdb) = &cfg.gdb {
+            cmd.arg("--gdb").arg(gdb);
+            if let Some(target) = &cfg.gdb_target {
+                cmd.arg("--gdb-target").arg(target);
+            }
+        }
+        if let Some(log_file) = &cfg.log_file {
+            cmd.arg("--log-file").arg(log_file);
+        }
         if cfg.offline_baseband {
             cmd.arg("--offline-baseband");
         }
@@ -704,31 +928,79 @@ impl Server {
             );
         };
 
-        self.session = Some(ManagedSession::new_managed(
-            child,
-            socket_path.clone(),
-            Some(temp_dir),
-            active_ssh_port,
-            active_ssh_key,
-            Some(cfg.clone()),
-        ));
+        let reported_log = cfg.log_file.clone().unwrap_or(log_file_path);
+        self.sessions.insert(
+            target_id.clone(),
+            ManagedSession::new_managed(
+                target_id.clone(),
+                inst_label.clone(),
+                child,
+                socket_path.clone(),
+                Some(temp_dir),
+                Some(reported_log.clone()),
+                active_ssh_port,
+                active_ssh_key,
+                cfg.gdb.clone(),
+                cfg.usbmuxd_socket.clone(),
+                Some(cfg.clone()),
+            ),
+        );
+        if self.sessions.len() == 1 {
+            self.default_instance_id = target_id.clone();
+        }
 
         Ok(json!({
             "booted": true,
+            "instance_id": target_id,
+            "instance_name": inst_label,
             "pid": pid,
             "mode": if cfg.headless { "headless" } else { "gui" },
             "device": cfg.device,
             "ios": cfg.ios,
+            "profile": cfg.profile,
+            "background": cfg.background,
             "socket_path": socket_path.display().to_string(),
             "ssh_port": active_ssh_port,
+            "gdb_addr": cfg.gdb,
+            "usbmuxd_socket": cfg.usbmuxd_socket.as_ref().map(|p| p.display().to_string()),
+            "log_file": reported_log.display().to_string(),
             "status": status,
         }))
     }
 
     fn call_tool(&mut self, name: &str, args: &Value) -> Result<Value> {
         match name {
+            "list_instances" => {
+                let storage_dir = args
+                    .get("storage_dir")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        args.get("home_dir")
+                            .and_then(Value::as_str)
+                            .map(|h| PathBuf::from(h).join("Library/Application Support/Alumina"))
+                    });
+                let snap = self.list_instances_snapshot(storage_dir.as_deref());
+                Ok(text_result(&snap))
+            }
             "boot" => {
+                let instance_id = args
+                    .get("instance_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(DEFAULT_INSTANCE_ID)
+                    .to_owned();
                 let cfg = BootConfig {
+                    instance_id,
+                    instance_name: args
+                        .get("instance_name")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    profile: args
+                        .get("profile")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
                     device: args
                         .get("device")
                         .and_then(Value::as_str)
@@ -740,6 +1012,7 @@ impl Server {
                         .unwrap_or("6.1.3")
                         .to_owned(),
                     headless: args.get("headless").and_then(Value::as_bool).unwrap_or(true),
+                    background: args.get("background").and_then(Value::as_bool).unwrap_or(false),
                     ssh: args.get("ssh").and_then(Value::as_bool).unwrap_or(false),
                     ssh_port: args
                         .get("ssh_port")
@@ -757,9 +1030,23 @@ impl Server {
                         .get("home_dir")
                         .and_then(Value::as_str)
                         .map(PathBuf::from),
+                    usbmuxd_socket: args
+                        .get("usbmuxd_socket")
+                        .and_then(Value::as_str)
+                        .map(PathBuf::from),
+                    gdb: args.get("gdb").and_then(Value::as_str).map(str::to_owned),
+                    gdb_target: args
+                        .get("gdb_target")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    log_file: args
+                        .get("log_file")
+                        .and_then(Value::as_str)
+                        .map(PathBuf::from),
                     offline_baseband: args
-                        .get("offline_baseband")
+                        .get("baseband_emulation")
                         .and_then(Value::as_bool)
+                        .or_else(|| args.get("offline_baseband").and_then(Value::as_bool))
                         .unwrap_or(false),
                     hactivate: args.get("hactivate").and_then(Value::as_bool),
                     extra_args: args
@@ -784,15 +1071,48 @@ impl Server {
                     .and_then(Value::as_f64)
                     .unwrap_or(DEFAULT_STOP_TIMEOUT_S);
                 let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
-                if let Some(mut sess) = self.session.take() {
+                let stop_all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+                if stop_all {
+                    let keys: Vec<String> = self.sessions.keys().cloned().collect();
+                    let mut results = serde_json::Map::new();
+                    let mut any_err = false;
+                    for key in keys {
+                        if let Some(mut sess) = self.sessions.remove(&key) {
+                            let outcome = sess.stop_child(timeout_s, force)?;
+                            if (!outcome.exited && !sess.attached) || sess.attached {
+                                self.sessions.insert(key.clone(), sess);
+                            }
+                            if outcome.state == StopState::TimedOut
+                                || (outcome.managed && outcome.state == StopState::Unconfirmed)
+                            {
+                                any_err = true;
+                            }
+                            results.insert(key, outcome.to_json());
+                        }
+                    }
+                    let payload = json!({
+                        "all": true,
+                        "results": results,
+                    });
+                    return Ok(json!({
+                        "content": [{
+                            "type": "text",
+                            "text": serde_json::to_string_pretty(&payload)?,
+                        }],
+                        "isError": any_err,
+                    }));
+                }
+                let target_id = self.target_instance_id(args);
+                if let Some(mut sess) = self.sessions.remove(&target_id) {
                     let outcome = sess.stop_child(timeout_s, force)?;
                     if !outcome.exited && !sess.attached {
                         // Still alive: keep tracking the managed child so future calls can retry or force-stop.
-                        self.session = Some(sess);
+                        self.sessions.insert(target_id.clone(), sess);
                     } else if sess.attached {
-                        self.session = Some(sess);
+                        self.sessions.insert(target_id.clone(), sess);
                     }
-                    let payload = outcome.to_json();
+                    let mut payload = outcome.to_json();
+                    payload["instance_id"] = Value::String(target_id);
                     if outcome.state == StopState::TimedOut
                         || (outcome.managed && outcome.state == StopState::Unconfirmed)
                     {
@@ -805,7 +1125,8 @@ impl Server {
                         }));
                     }
                     Ok(text_result(&payload))
-                } else if let Some(sock) = &self.default_socket
+                } else if target_id == DEFAULT_INSTANCE_ID
+                    && let Some(sock) = &self.default_socket
                     && sock.exists()
                 {
                     let rpc_ok = control_rpc(sock, "stop", json!({}), Duration::from_secs(5)).is_ok();
@@ -826,7 +1147,9 @@ impl Server {
                             "attached session does not own the runtime process; stop RPC was requested but exit cannot be confirmed".into(),
                         ),
                     };
-                    Ok(text_result(&outcome.to_json()))
+                    let mut payload = outcome.to_json();
+                    payload["instance_id"] = Value::String(target_id);
+                    Ok(text_result(&payload))
                 } else {
                     let outcome = StopOutcome {
                         state: StopState::AlreadyStopped,
@@ -841,28 +1164,31 @@ impl Server {
                         forced_signal: None,
                         graceful_timeout_s: timeout_s.clamp(0.2, 120.0),
                         elapsed_ms: 0,
-                        note: Some("no active instance".into()),
+                        note: Some(format!("no active instance {target_id:?}")),
                     };
-                    Ok(text_result(&outcome.to_json()))
+                    let mut payload = outcome.to_json();
+                    payload["instance_id"] = Value::String(target_id);
+                    Ok(text_result(&payload))
                 }
             }
             "reboot" => {
+                let target_id = self.target_instance_id(args);
                 let wait_ready_s = args.get("wait_ready_s").and_then(Value::as_f64).unwrap_or(60.0);
                 let wait_frame = args.get("wait_frame").and_then(Value::as_bool).unwrap_or(false);
                 let stop_timeout_s = args
                     .get("stop_timeout_s")
                     .and_then(Value::as_f64)
                     .unwrap_or(DEFAULT_STOP_TIMEOUT_S);
-                if let Some(sess) = &self.session
+                if let Some(sess) = self.sessions.get(&target_id)
                     && !sess.attached
                     && let Some(cfg) = sess.boot_config.clone()
                 {
-                    let mut old = self.session.take().unwrap();
+                    let mut old = self.sessions.remove(&target_id).unwrap();
                     let stop_outcome = match old.probe_child() {
                         ManagedChildState::QueryFailed { pid, error } => {
-                            self.session = Some(old);
+                            self.sessions.insert(target_id.clone(), old);
                             bail!(
-                                "reboot aborted: failed to query managed runtime pid={pid:?} status ({error})"
+                                "reboot aborted for instance {target_id:?}: failed to query managed runtime pid={pid:?} status ({error})"
                             );
                         }
                         ManagedChildState::Exited { pid, status } => {
@@ -876,9 +1202,9 @@ impl Server {
                                 0,
                             );
                             if !outcome.clean_exit {
-                                self.session = Some(old);
+                                self.sessions.insert(target_id.clone(), old);
                                 bail!(
-                                    "reboot aborted: managed runtime pid={pid} already exited abnormally (state={}, exit_code={:?}, signal={:?})",
+                                    "reboot aborted for instance {target_id:?}: managed runtime pid={pid} already exited abnormally (state={}, exit_code={:?}, signal={:?})",
                                     outcome.state.as_str(),
                                     outcome.exit_code,
                                     outcome.signal
@@ -892,10 +1218,10 @@ impl Server {
                             let outcome = old.stop_child(stop_timeout_s, false)?;
                             if !outcome.clean_exit {
                                 if !outcome.exited {
-                                    self.session = Some(old);
+                                    self.sessions.insert(target_id.clone(), old);
                                 }
                                 bail!(
-                                    "reboot aborted: managed runtime did not exit cleanly before restart (state={}, exit_code={:?}, signal={:?}, timed_out={})",
+                                    "reboot aborted for instance {target_id:?}: managed runtime did not exit cleanly before restart (state={}, exit_code={:?}, signal={:?}, timed_out={})",
                                     outcome.state.as_str(),
                                     outcome.exit_code,
                                     outcome.signal,
@@ -911,9 +1237,10 @@ impl Server {
                     }
                     return Ok(text_result(&booted));
                 }
-                let sock = self.active_socket()?;
+                let sock = self.active_socket(&target_id)?;
                 let rpc = control_rpc(&sock, "reboot", json!({}), Duration::from_secs(5))?;
                 Ok(text_result(&json!({
+                    "instance_id": target_id,
                     "reboot_requested": true,
                     "managed": false,
                     "state": "unconfirmed",
@@ -922,13 +1249,15 @@ impl Server {
                 })))
             }
             "status" => {
-                if let Some(sess) = &mut self.session
+                let target_id = self.target_instance_id(args);
+                if let Some(sess) = self.sessions.get_mut(&target_id)
                     && !sess.attached
                 {
                     match sess.probe_child() {
                         ManagedChildState::Running(_) => {}
                         ManagedChildState::NoInstance => {
                             return Ok(text_result(&json!({
+                                "instance_id": target_id,
                                 "running": false,
                                 "state": "no_instance",
                                 "runtime_bin": self.runtime_bin.display().to_string(),
@@ -945,6 +1274,7 @@ impl Server {
                                 0,
                             );
                             return Ok(text_result(&json!({
+                                "instance_id": target_id,
                                 "running": false,
                                 "state": out.state.as_str(),
                                 "pid": pid,
@@ -956,6 +1286,7 @@ impl Server {
                         }
                         ManagedChildState::QueryFailed { pid, error } => {
                             return Ok(text_result(&json!({
+                                "instance_id": target_id,
                                 "running": false,
                                 "state": "query_failed",
                                 "pid": pid,
@@ -965,10 +1296,11 @@ impl Server {
                         }
                     }
                 }
-                let sock = match self.active_socket() {
+                let sock = match self.active_socket(&target_id) {
                     Ok(s) => s,
                     Err(_) => {
                         return Ok(text_result(&json!({
+                            "instance_id": target_id,
                             "running": false,
                             "state": "no_instance",
                             "runtime_bin": self.runtime_bin.display().to_string(),
@@ -977,10 +1309,12 @@ impl Server {
                 };
                 match control_rpc(&sock, "status", json!({}), Duration::from_secs(5)) {
                     Ok(mut st) => {
+                        st["mcp_instance_id"] = Value::String(target_id);
                         st["socket_path"] = Value::String(sock.display().to_string());
                         Ok(text_result(&st))
                     }
                     Err(e) => Ok(text_result(&json!({
+                        "instance_id": target_id,
                         "running": false,
                         "socket_path": sock.display().to_string(),
                         "error": format!("{e:#}"),
@@ -988,7 +1322,8 @@ impl Server {
                 }
             }
             "screenshot" => {
-                let sock = self.active_socket()?;
+                let target_id = self.target_instance_id(args);
+                let sock = self.active_socket(&target_id)?;
                 let save_path = args.get("save_path").and_then(Value::as_str);
                 let include_image = args
                     .get("include_image")
@@ -1016,6 +1351,7 @@ impl Server {
                 let mut meta = res.clone();
                 if let Some(obj) = meta.as_object_mut() {
                     obj.remove("png_base64");
+                    obj.insert("instance_id".into(), Value::String(target_id));
                 }
                 content.push(json!({
                     "type": "text",
@@ -1023,12 +1359,20 @@ impl Server {
                 }));
                 Ok(json!({ "content": content, "isError": false }))
             }
-            "tap" | "long_press" | "swipe" | "type_text" | "button" | "logs" | "perf_snapshot" => {
-                let sock = self.active_socket()?;
-                let res = control_rpc(&sock, name, args.clone(), Duration::from_secs(30))?;
+            "tap" | "long_press" | "swipe" | "type_text" | "button" | "logs" | "perf_snapshot"
+            | "cellular_get" | "cellular_set" | "network_status"
+            | "telephony_status" | "telephony_dial" | "telephony_answer" | "telephony_reject"
+            | "telephony_hangup" | "telephony_mute" | "telephony_set_tone" | "telephony_send_sms" => {
+                let target_id = self.target_instance_id(args);
+                let sock = self.active_socket(&target_id)?;
+                let mut res = control_rpc(&sock, name, args.clone(), Duration::from_secs(30))?;
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("instance_id".into(), Value::String(target_id));
+                }
                 Ok(text_result(&res))
             }
             "install_app" => {
+                let target_id = self.target_instance_id(args);
                 let app_path = args
                     .get("path")
                     .and_then(Value::as_str)
@@ -1043,8 +1387,8 @@ impl Server {
 
                 // Attached (--socket) sessions do not own the runtime process and cannot
                 // guarantee clean shutdown / volume flush before writing user-volume.bin.
-                if self.session.as_ref().is_some_and(|s| s.attached)
-                    || self.default_socket.is_some()
+                if self.sessions.get(&target_id).is_some_and(|s| s.attached)
+                    || (target_id == DEFAULT_INSTANCE_ID && self.default_socket.is_some())
                 {
                     bail!(
                         "install_app (including auto_reboot={auto_reboot}) is rejected in --socket attach mode: attached client does not own the runtime lifecycle and cannot confirm clean process exit before writing the user volume; stop the runtime externally or use a managed alumina-mcp session"
@@ -1053,7 +1397,7 @@ impl Server {
 
                 let mut saved_boot: Option<BootConfig> = None;
                 let mut stop_result = Value::Null;
-                if let Some(mut existing) = self.session.take() {
+                if let Some(mut existing) = self.sessions.remove(&target_id) {
                     match existing.probe_child() {
                         ManagedChildState::NoInstance => {
                             existing.cleanup_managed_files();
@@ -1061,16 +1405,16 @@ impl Server {
                         ManagedChildState::Running(_) => {
                             if auto_reboot {
                                 let Some(cfg) = existing.boot_config.clone() else {
-                                    self.session = Some(existing);
-                                    bail!("cannot auto_reboot: missing boot configuration for active session");
+                                    self.sessions.insert(target_id.clone(), existing);
+                                    bail!("cannot auto_reboot: missing boot configuration for instance {target_id:?}");
                                 };
                                 let outcome = existing.stop_child(stop_timeout_s, false)?;
                                 if !outcome.clean_exit {
                                     if !outcome.exited {
-                                        self.session = Some(existing);
+                                        self.sessions.insert(target_id.clone(), existing);
                                     }
                                     bail!(
-                                        "install_app auto_reboot aborted before writing user volume: managed runtime did not exit cleanly (state={}, exit_code={:?}, signal={:?}, timed_out={})",
+                                        "install_app auto_reboot aborted for instance {target_id:?} before writing user volume: managed runtime did not exit cleanly (state={}, exit_code={:?}, signal={:?}, timed_out={})",
                                         outcome.state.as_str(),
                                         outcome.exit_code,
                                         outcome.signal,
@@ -1080,9 +1424,9 @@ impl Server {
                                 stop_result = outcome.to_json();
                                 saved_boot = Some(cfg);
                             } else {
-                                self.session = Some(existing);
+                                self.sessions.insert(target_id.clone(), existing);
                                 bail!(
-                                    "cannot write user volume while guest is running; stop first or pass auto_reboot=true"
+                                    "cannot write user volume while instance {target_id:?} is running; stop first or pass auto_reboot=true"
                                 );
                             }
                         }
@@ -1097,9 +1441,9 @@ impl Server {
                                 0,
                             );
                             if !outcome.clean_exit {
-                                self.session = Some(existing);
+                                self.sessions.insert(target_id.clone(), existing);
                                 bail!(
-                                    "install_app (auto_reboot={auto_reboot}) aborted before writing user volume: previous managed runtime pid={pid} already exited abnormally (state={}, exit_code={:?}, signal={:?}); call 'stop' to acknowledge and clear the failed session before modifying the volume",
+                                    "install_app (auto_reboot={auto_reboot}) aborted for instance {target_id:?} before writing user volume: previous managed runtime pid={pid} already exited abnormally (state={}, exit_code={:?}, signal={:?}); call 'stop' to acknowledge and clear the failed session before modifying the volume",
                                     outcome.state.as_str(),
                                     outcome.exit_code,
                                     outcome.signal
@@ -1113,9 +1457,9 @@ impl Server {
                             stop_result = outcome.to_json();
                         }
                         ManagedChildState::QueryFailed { pid, error } => {
-                            self.session = Some(existing);
+                            self.sessions.insert(target_id.clone(), existing);
                             bail!(
-                                "install_app (auto_reboot={auto_reboot}) aborted before writing user volume: failed to query managed runtime pid={pid:?} status ({error})"
+                                "install_app (auto_reboot={auto_reboot}) aborted for instance {target_id:?} before writing user volume: failed to query managed runtime pid={pid:?} status ({error})"
                             );
                         }
                     }
@@ -1132,6 +1476,11 @@ impl Server {
                     .map(str::to_owned)
                     .or_else(|| saved_boot.as_ref().map(|b| b.ios.clone()))
                     .unwrap_or_else(|| "6.1.3".into());
+                let profile = args
+                    .get("profile")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| saved_boot.as_ref().and_then(|b| b.profile.clone()));
                 let home_dir = args
                     .get("home_dir")
                     .and_then(Value::as_str)
@@ -1144,7 +1493,11 @@ impl Server {
                     "--install-ipa"
                 };
                 let mut cmd = Command::new(&self.runtime_bin);
-                cmd.args(["--device", &device, "--ios", &ios, flag, app_path]);
+                cmd.args(["--device", &device, "--ios", &ios]);
+                if let Some(prof) = &profile {
+                    cmd.args(["--profile", prof]);
+                }
+                cmd.args([flag, app_path]);
                 if let Some(home) = &home_dir {
                     cmd.env("HOME", home);
                 }
@@ -1161,9 +1514,11 @@ impl Server {
                     rebooted = self.boot_instance(cfg, wait_ready_s, wait_frame)?;
                 }
                 Ok(text_result(&json!({
+                    "instance_id": target_id,
                     "installed": true,
                     "flag": flag,
                     "path": app_path,
+                    "profile": profile,
                     "stdout": stdout,
                     "stderr": stderr,
                     "stop_result": stop_result,
@@ -1171,7 +1526,8 @@ impl Server {
                 })))
             }
             "launch_app" => {
-                let (port, key) = self.active_ssh()?;
+                let target_id = self.target_instance_id(args);
+                let (port, key) = self.active_ssh(&target_id)?;
                 let url = args.get("url").and_then(Value::as_str);
                 let bundle_id = args.get("bundle_id").and_then(Value::as_str);
                 let target_url = if let Some(u) = url {
@@ -1185,6 +1541,7 @@ impl Server {
                 let (rc, stdout, stderr) = run_ssh_exec(port, &key, &format!("/usr/bin/uiopen {escaped}"), 20)?;
                 ensure!(rc == 0, "uiopen {target_url} failed (rc={rc}): {stderr}");
                 Ok(text_result(&json!({
+                    "instance_id": target_id,
                     "launched": true,
                     "url": target_url,
                     "bundle_id": bundle_id,
@@ -1194,20 +1551,23 @@ impl Server {
                 })))
             }
             "exec" => {
+                let target_id = self.target_instance_id(args);
                 let command = args
                     .get("command")
                     .and_then(Value::as_str)
                     .context("exec requires string param 'command'")?;
                 let timeout_s = args.get("timeout_s").and_then(Value::as_u64).unwrap_or(30).clamp(1, 300);
-                let (port, key) = self.active_ssh()?;
+                let (port, key) = self.active_ssh(&target_id)?;
                 let (rc, stdout, stderr) = run_ssh_exec(port, &key, command, timeout_s)?;
                 Ok(text_result(&json!({
+                    "instance_id": target_id,
                     "exit_code": rc,
                     "stdout": stdout,
                     "stderr": stderr,
                 })))
             }
             "push_file" => {
+                let target_id = self.target_instance_id(args);
                 let local = args
                     .get("local_path")
                     .and_then(Value::as_str)
@@ -1216,7 +1576,7 @@ impl Server {
                     .get("remote_path")
                     .and_then(Value::as_str)
                     .context("push_file requires 'remote_path'")?;
-                let (port, key) = self.active_ssh()?;
+                let (port, key) = self.active_ssh(&target_id)?;
                 let bytes = fs::read(local).with_context(|| format!("read {local}"))?;
                 let sha = hex_lower(&Sha256::digest(&bytes));
                 let out = Command::new("/usr/bin/scp")
@@ -1245,6 +1605,7 @@ impl Server {
                     String::from_utf8_lossy(&out.stderr).trim()
                 );
                 Ok(text_result(&json!({
+                    "instance_id": target_id,
                     "pushed": true,
                     "local_path": local,
                     "remote_path": remote,
@@ -1253,6 +1614,7 @@ impl Server {
                 })))
             }
             "pull_file" => {
+                let target_id = self.target_instance_id(args);
                 let remote = args
                     .get("remote_path")
                     .and_then(Value::as_str)
@@ -1261,7 +1623,7 @@ impl Server {
                     .get("local_path")
                     .and_then(Value::as_str)
                     .context("pull_file requires 'local_path'")?;
-                let (port, key) = self.active_ssh()?;
+                let (port, key) = self.active_ssh(&target_id)?;
                 if let Some(parent) = Path::new(local).parent()
                     && !parent.as_os_str().is_empty()
                 {
@@ -1295,6 +1657,7 @@ impl Server {
                 let bytes = fs::read(local).with_context(|| format!("read downloaded {local}"))?;
                 let sha = hex_lower(&Sha256::digest(&bytes));
                 Ok(text_result(&json!({
+                    "instance_id": target_id,
                     "pulled": true,
                     "remote_path": remote,
                     "local_path": local,
@@ -1495,20 +1858,40 @@ fn resolve_runtime_bin(explicit: Option<PathBuf>) -> PathBuf {
 fn tool_definitions() -> Value {
     json!([
         {
-            "name": "boot",
-            "description": "Boot an Alumina iOS instance (visible GUI window or headless) with --control-socket and optional isolated OpenSSH dev overlay.",
+            "name": "list_instances",
+            "description": "List all Alumina instances managed or attached in this MCP server (plus optional lock-verified registry entries under storage_dir/home_dir) with Device, iOS, Profile, Instance Name, State, PID, ports, sockets, and log paths.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "storage_dir": { "type": "string", "description": "Optional Alumina storage directory to also scan for sibling registered instances." },
+                    "home_dir": { "type": "string", "description": "Optional isolated HOME directory whose Library/Application Support/Alumina/instances registry should also be scanned." }
+                }
+            }
+        },
+        {
+            "name": "boot",
+            "description": "Boot an Alumina iOS instance (visible GUI window or headless) with isolated --control-socket, optional --profile, --instance, --usbmuxd, --gdb, --log-file, and OpenSSH dev overlay. Pass distinct instance_id values to run 2+ instances in parallel.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instance_id": { "type": "string", "description": "Logical instance key for multi-instance orchestration (default 'default'). Distinct IDs run in parallel without stopping siblings." },
+                    "instance_name": { "type": "string", "description": "Human-readable instance display name." },
+                    "profile": { "type": "string", "description": "Explicit managed profile ID (--profile) so sibling instances use independent data volumes." },
                     "device": { "type": "string", "description": "Guest device model (default iPod5,1, e.g. iPhone4,1, iPhone5,1, iPod5,1)" },
                     "ios": { "type": "string", "description": "Guest iOS version (default 6.1.3)" },
                     "headless": { "type": "boolean", "description": "Run headless via --run /sbin/launchd (true) or open a visible GUI window (false). Default: true." },
+                    "background": { "type": "boolean", "description": "Pass --background to scale background JIT/translator workers conservatively while a foreground instance runs." },
                     "ssh": { "type": "boolean", "description": "Enable isolated in-memory OpenSSH dev overlay for exec/push_file/pull_file/launch_app. Default: false." },
                     "ssh_port": { "type": "integer", "description": "Optional localhost TCP port for SSH (default: ephemeral free port when ssh=true)." },
                     "ssh_authorized_key": { "type": "string", "description": "Optional public key path (default: auto-generated ephemeral Ed25519 key)." },
                     "dev_overlay": { "type": "string", "description": "Optional directory containing openssh.tar.gz / openssl.tar.gz / freeze.tar.gz." },
                     "home_dir": { "type": "string", "description": "Optional isolated HOME directory so tests never touch user volumes." },
-                    "offline_baseband": { "type": "boolean", "description": "Enable virtual offline baseband." },
+                    "usbmuxd_socket": { "type": "string", "description": "Optional isolated virtual usbmuxd Unix socket path (--usbmuxd)." },
+                    "gdb": { "type": "string", "description": "Optional GDB RSP listen address [HOST:]PORT (--gdb)." },
+                    "gdb_target": { "type": "string", "description": "Optional GDB process substring filter (--gdb-target)." },
+                    "log_file": { "type": "string", "description": "Optional isolated log file path (--log-file)." },
+                    "baseband_emulation": { "type": "boolean", "description": "Enable virtual baseband emulation (legacy alias: offline_baseband)." },
+                    "offline_baseband": { "type": "boolean", "description": "Legacy alias for baseband_emulation." },
                     "hactivate": { "type": "boolean", "description": "Explicitly pass --hactivate (true) or --no-hactivate (false)." },
                     "extra_args": { "type": "array", "items": { "type": "string" }, "description": "Additional CLI arguments for armv7-runtime." },
                     "wait_ready_s": { "type": "number", "description": "Seconds to wait for control socket readiness (default 60)." },
@@ -1518,10 +1901,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "stop",
-            "description": "Cleanly stop the running Alumina instance (saves user volume and JIT cache, reports explicit exit state: exited_cleanly / exited_nonzero / terminated_by_signal / timed_out / unconfirmed).",
+            "description": "Cleanly stop one running Alumina instance (by instance_id, default 'default') or all managed instances (all=true), saving user volume and JIT cache without disturbing sibling instances.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "instance_id": { "type": "string", "description": "Target instance ID (default 'default')." },
+                    "all": { "type": "boolean", "description": "Stop all managed instances tracked by this server (default false)." },
                     "timeout_s": { "type": "number", "description": "Graceful stop timeout in seconds (default 30)." },
                     "force": { "type": "boolean", "description": "If graceful timeout expires on a managed instance, send SIGTERM/SIGKILL and report terminated_by_signal (default false)." }
                 }
@@ -1529,10 +1914,11 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "reboot",
-            "description": "Cleanly reboot the active Alumina instance using the same device, profile, and options (aborts if managed process does not exit cleanly).",
+            "description": "Cleanly reboot the target Alumina instance (by instance_id) using its same device, profile, and options without disturbing sibling instances.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "instance_id": { "type": "string", "description": "Target instance ID (default 'default')." },
                     "wait_ready_s": { "type": "number", "description": "Seconds to wait after reboot (default 60)." },
                     "wait_frame": { "type": "boolean", "description": "Wait for first rendered frame after reboot (default false)." },
                     "stop_timeout_s": { "type": "number", "description": "Graceful stop timeout before relaunching (default 30)." }
@@ -1541,15 +1927,21 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "status",
-            "description": "Query active instance status (running, pid, mode gui/headless, device, iOS/build, screen size, frame sequence, asleep, ssh_port, uptime).",
-            "inputSchema": { "type": "object", "properties": {} }
-        },
-        {
-            "name": "screenshot",
-            "description": "Capture the current guest framebuffer as a PNG image (returns MCP image content block plus metadata, optionally saving to disk).",
+            "description": "Query target instance status (running, pid, mode gui/headless, device, iOS/build, profile, instance_name, screen size, frame sequence, asleep, ssh_port, bg_workers, uptime).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "instance_id": { "type": "string", "description": "Target instance ID (default 'default')." }
+                }
+            }
+        },
+        {
+            "name": "screenshot",
+            "description": "Capture the target instance's guest framebuffer as a PNG image (returns MCP image content block plus metadata, optionally saving to disk).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instance_id": { "type": "string", "description": "Target instance ID (default 'default')." },
                     "save_path": { "type": "string", "description": "Optional host file path to save the PNG." },
                     "include_image": { "type": "boolean", "description": "Include base64 PNG image block in MCP response (default true)." }
                 }
@@ -1557,10 +1949,11 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "tap",
-            "description": "Tap the guest screen at logical UIKit points (e.g. 320x568 on 4-inch, 320x480 on 3.5-inch).",
+            "description": "Tap the target instance's guest screen at logical UIKit points (e.g. 320x568 on 4-inch, 320x480 on 3.5-inch).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "instance_id": { "type": "string", "description": "Target instance ID (default 'default')." },
                     "x": { "type": "number" },
                     "y": { "type": "number" },
                     "hold_ms": { "type": "integer", "description": "Touch hold duration in ms (default 80)." }
@@ -1570,10 +1963,11 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "long_press",
-            "description": "Press and hold on the guest screen at logical UIKit points.",
+            "description": "Press and hold on the target instance's guest screen at logical UIKit points.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "instance_id": { "type": "string", "description": "Target instance ID (default 'default')." },
                     "x": { "type": "number" },
                     "y": { "type": "number" },
                     "duration_ms": { "type": "integer", "description": "Hold duration in ms (default 800)." }
@@ -1583,10 +1977,11 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "swipe",
-            "description": "Swipe smoothly between two logical UIKit point coordinates (e.g. unlock slider 40,520 -> 290,520).",
+            "description": "Swipe smoothly between two logical UIKit point coordinates on the target instance.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "instance_id": { "type": "string", "description": "Target instance ID (default 'default')." },
                     "x1": { "type": "number" },
                     "y1": { "type": "number" },
                     "x2": { "type": "number" },
@@ -1599,10 +1994,11 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "type_text",
-            "description": "Type text into the focused guest input field via native /dev/tlinput keyboard events (supports ASCII, Unicode, newline, backspace).",
+            "description": "Type text into the focused guest input field of the target instance via native /dev/tlinput keyboard events.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "instance_id": { "type": "string", "description": "Target instance ID (default 'default')." },
                     "text": { "type": "string" },
                     "delay_ms": { "type": "integer", "description": "Per-character pacing in ms (default 35)." }
                 },
@@ -1611,10 +2007,11 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "button",
-            "description": "Press a hardware button on the guest device (home, lock/power/sleep/wake).",
+            "description": "Press a hardware button on the target instance (home, lock/power/sleep/wake).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "instance_id": { "type": "string", "description": "Target instance ID (default 'default')." },
                     "name": { "type": "string", "enum": ["home", "lock", "power", "sleep", "wake"] },
                     "hold_ms": { "type": "integer", "description": "Press duration in ms (default 120)." }
                 },
@@ -1623,13 +2020,15 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "install_app",
-            "description": "Install an ARMv7 .app directory or .ipa archive into the target profile's persistent user volume (rejected in --socket attach mode; requires stopped guest or auto_reboot=true on a managed session).",
+            "description": "Install an ARMv7 .app directory or .ipa archive into the target instance/profile's persistent user volume (rejected in --socket attach mode; requires stopped guest or auto_reboot=true on a managed session).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "instance_id": { "type": "string", "description": "Target instance ID (default 'default')." },
                     "path": { "type": "string", "description": "Host path to .app bundle directory or .ipa archive." },
                     "device": { "type": "string" },
                     "ios": { "type": "string" },
+                    "profile": { "type": "string", "description": "Optional explicit managed profile ID (--profile)." },
                     "home_dir": { "type": "string" },
                     "auto_reboot": { "type": "boolean", "description": "If managed guest is running, confirm clean exit -> install -> reboot automatically (default false)." },
                     "stop_timeout_s": { "type": "number", "description": "Graceful stop timeout before writing volume when auto_reboot=true (default 30)." },
@@ -1641,10 +2040,11 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "launch_app",
-            "description": "Launch an app inside the running guest via URL scheme or bundle ID (requires SSH dev overlay enabled).",
+            "description": "Launch an app inside the target running instance via URL scheme or bundle ID (requires SSH dev overlay enabled).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "instance_id": { "type": "string", "description": "Target instance ID (default 'default')." },
                     "bundle_id": { "type": "string", "description": "App bundle identifier (e.g. dev.alumina.hello, com.apple.mobilesafari)." },
                     "url": { "type": "string", "description": "Explicit URL to open via uiopen (e.g. aluminahello://, maps://, prefs:root=General)." }
                 }
@@ -1652,10 +2052,11 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "exec",
-            "description": "Execute a shell command inside the guest over SSH (requires ssh=true).",
+            "description": "Execute a shell command inside the target instance over SSH (requires ssh=true).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "instance_id": { "type": "string", "description": "Target instance ID (default 'default')." },
                     "command": { "type": "string" },
                     "timeout_s": { "type": "integer", "description": "Connect/command timeout in seconds (default 30)." }
                 },
@@ -1664,10 +2065,11 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "push_file",
-            "description": "Upload a local host file into the guest via SCP (requires ssh=true).",
+            "description": "Upload a local host file into the target instance via SCP (requires ssh=true).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "instance_id": { "type": "string", "description": "Target instance ID (default 'default')." },
                     "local_path": { "type": "string" },
                     "remote_path": { "type": "string" }
                 },
@@ -1676,10 +2078,11 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "pull_file",
-            "description": "Download a file from the guest to the host via SCP (requires ssh=true).",
+            "description": "Download a file from the target instance to the host via SCP (requires ssh=true).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "instance_id": { "type": "string", "description": "Target instance ID (default 'default')." },
                     "remote_path": { "type": "string" },
                     "local_path": { "type": "string" }
                 },
@@ -1688,10 +2091,11 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "logs",
-            "description": "Read buffered guest console logs from the control socket (supports limit, since_seq incremental polling, and substring filter).",
+            "description": "Read buffered guest console logs from the target instance's control socket.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "instance_id": { "type": "string", "description": "Target instance ID (default 'default')." },
                     "limit": { "type": "integer", "description": "Max lines to return (default 200)." },
                     "since_seq": { "type": "integer", "description": "Return lines with seq >= since_seq." },
                     "filter": { "type": "string", "description": "Optional substring filter." }
@@ -1700,8 +2104,147 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "perf_snapshot",
-            "description": "Read live guest performance telemetry (FPS, frame_ms, MIPS, syscalls/s, JIT blocks/hit rates, process count, frames, elapsed_secs).",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "Read live guest performance telemetry from the target instance.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instance_id": { "type": "string", "description": "Target instance ID (default 'default')." }
+                }
+            }
+        },
+        {
+            "name": "cellular_get",
+            "description": "Read live cellular data plane status (pdp_ip0), simulated PS attach state, APN, RAT shaping, and TX/RX counters.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instance_id": { "type": "string", "description": "Target instance ID (default 'default')." }
+                }
+            }
+        },
+        {
+            "name": "cellular_set",
+            "description": "Live-update cellular data settings (enabled, data_roaming, apn, registration, rat, downlink_kbps, uplink_kbps, latency_ms, shaping_enabled, reset_telemetry).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instance_id": { "type": "string", "description": "Target instance ID (default 'default')." },
+                    "enabled": { "type": "boolean" },
+                    "data_roaming": { "type": "boolean" },
+                    "apn": { "type": "string" },
+                    "registration": { "type": "string", "enum": ["registered", "searching", "no_service", "roaming"] },
+                    "rat": { "type": "string", "enum": ["gsm", "gprs", "edge", "umts", "hspa", "cdma", "lte"] },
+                    "downlink_kbps": { "type": ["integer", "null"] },
+                    "uplink_kbps": { "type": ["integer", "null"] },
+                    "latency_ms": { "type": ["integer", "null"] },
+                    "shaping_enabled": { "type": "boolean" },
+                    "reset_telemetry": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "network_status",
+            "description": "Read unified Wi-Fi (en0) vs Cellular (pdp_ip0) active transport, failover count, and real socket byte telemetry.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instance_id": { "type": "string", "description": "Target instance ID (default 'default')." }
+                }
+            }
+        },
+        {
+            "name": "telephony_status",
+            "description": "Read local simulated inter-instance Voice & SMS status (virtual number, peers, active call, bidirectional synthetic PCM audio telemetry, call/SMS history). Strictly local simulated instances only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instance_id": { "type": "string", "description": "Target instance ID (default 'default')." }
+                }
+            }
+        },
+        {
+            "name": "telephony_dial",
+            "description": "Dial another local simulated Alumina instance by its virtual number (e.g. '5550102'). Never dials real phone numbers.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instance_id": { "type": "string" },
+                    "number": { "type": "string", "description": "Target local simulated virtual number." },
+                    "tone_hz": { "type": "number", "description": "Optional synthetic TX PCM sine-wave frequency (200..2000 Hz)." }
+                },
+                "required": ["number"]
+            }
+        },
+        {
+            "name": "telephony_answer",
+            "description": "Answer an incoming local simulated call and start bidirectional synthetic 8 kHz PCM audio streaming (no host mic/speaker).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instance_id": { "type": "string" },
+                    "call_id": { "type": "integer" },
+                    "tone_hz": { "type": "number" }
+                }
+            }
+        },
+        {
+            "name": "telephony_reject",
+            "description": "Reject an incoming ringing local simulated call.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instance_id": { "type": "string" },
+                    "call_id": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "telephony_hangup",
+            "description": "Hang up an active, dialing, alerting, or incoming local simulated call.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instance_id": { "type": "string" },
+                    "call_id": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "telephony_mute",
+            "description": "Mute or unmute the synthetic TX PCM audio stream during a local simulated call.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instance_id": { "type": "string" },
+                    "muted": { "type": "boolean" }
+                },
+                "required": ["muted"]
+            }
+        },
+        {
+            "name": "telephony_set_tone",
+            "description": "Set the synthetic TX PCM sine-wave tone frequency (200..2000 Hz) for local voice audio verification.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instance_id": { "type": "string" },
+                    "tone_hz": { "type": "number" }
+                },
+                "required": ["tone_hz"]
+            }
+        },
+        {
+            "name": "telephony_send_sms",
+            "description": "Send a local simulated SMS (ASCII GSM-7 or Unicode/Chinese UCS-2) to another local Alumina instance over the local telephony bus.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instance_id": { "type": "string" },
+                    "number": { "type": "string", "description": "Target local simulated virtual number." },
+                    "text": { "type": "string", "description": "SMS body text." }
+                },
+                "required": ["number", "text"]
+            }
         }
     ])
 }
@@ -1848,7 +2391,7 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn mcp_initialize_and_tools_list_cover_all_17_tools() {
+    fn mcp_initialize_and_tools_list_cover_all_18_tools() {
         let mut srv = Server::new(PathBuf::from("/nonexistent"), None, None, None);
         let init = handle_mcp_request(
             &mut srv,
@@ -1865,13 +2408,16 @@ mod tests {
         let tools = list["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
-            "boot", "stop", "reboot", "status",
+            "list_instances", "boot", "stop", "reboot", "status",
             "screenshot", "tap", "long_press", "swipe", "type_text", "button",
             "install_app", "launch_app", "exec", "push_file", "pull_file", "logs", "perf_snapshot",
+            "cellular_get", "cellular_set", "network_status",
+            "telephony_status", "telephony_dial", "telephony_answer", "telephony_reject",
+            "telephony_hangup", "telephony_mute", "telephony_set_tone", "telephony_send_sms",
         ] {
             assert!(names.contains(&expected), "missing MCP tool {expected}");
         }
-        assert_eq!(names.len(), 17);
+        assert_eq!(names.len(), 29);
     }
 
     #[test]
@@ -1945,18 +2491,46 @@ mod tests {
 
     fn dummy_boot_cfg() -> BootConfig {
         BootConfig {
+            instance_id: DEFAULT_INSTANCE_ID.into(),
+            instance_name: Some("Default Test".into()),
+            profile: None,
             device: "iPod5,1".into(),
             ios: "6.1.3".into(),
             headless: true,
+            background: false,
             ssh: false,
             ssh_port: None,
             ssh_authorized_key: None,
             dev_overlay: None,
             home_dir: None,
+            usbmuxd_socket: None,
+            gdb: None,
+            gdb_target: None,
+            log_file: None,
             offline_baseband: false,
             hactivate: None,
             extra_args: Vec::new(),
         }
+    }
+
+    fn insert_managed(srv: &mut Server, id: &str, child: Child, sock: PathBuf, cfg: BootConfig) {
+        let name = cfg.instance_name.clone().unwrap_or_else(|| id.to_owned());
+        srv.sessions.insert(
+            id.to_owned(),
+            ManagedSession::new_managed(
+                id.to_owned(),
+                name,
+                child,
+                sock,
+                None,
+                None,
+                cfg.ssh_port,
+                None,
+                cfg.gdb.clone(),
+                cfg.usbmuxd_socket.clone(),
+                Some(cfg),
+            ),
+        );
     }
 
     #[test]
@@ -1990,14 +2564,7 @@ mod tests {
         let pid = child.id();
 
         let mut srv = Server::new(PathBuf::from("/nonexistent"), None, None, None);
-        srv.session = Some(ManagedSession::new_managed(
-            child,
-            sock.clone(),
-            None,
-            None,
-            None,
-            Some(dummy_boot_cfg()),
-        ));
+        insert_managed(&mut srv, DEFAULT_INSTANCE_ID, child, sock.clone(), dummy_boot_cfg());
 
         let res = srv.call_tool("stop", &json!({ "timeout_s": 5.0 })).unwrap();
         assert_eq!(res["isError"], false);
@@ -2031,14 +2598,7 @@ mod tests {
             .spawn()
             .unwrap();
         let mut srv = Server::new(PathBuf::from("/nonexistent-runtime"), None, None, None);
-        srv.session = Some(ManagedSession::new_managed(
-            child,
-            sock.clone(),
-            None,
-            None,
-            None,
-            Some(dummy_boot_cfg()),
-        ));
+        insert_managed(&mut srv, DEFAULT_INSTANCE_ID, child, sock.clone(), dummy_boot_cfg());
 
         // install_app(auto_reboot=true) MUST abort before touching the volume or running runtime_bin.
         let err = srv
@@ -2056,14 +2616,7 @@ mod tests {
             .args(["-c", "sleep 0.1; exit 9"])
             .spawn()
             .unwrap();
-        srv.session = Some(ManagedSession::new_managed(
-            child2,
-            sock.clone(),
-            None,
-            None,
-            None,
-            Some(dummy_boot_cfg()),
-        ));
+        insert_managed(&mut srv, DEFAULT_INSTANCE_ID, child2, sock.clone(), dummy_boot_cfg());
         let err2 = srv
             .call_tool("reboot", &json!({ "stop_timeout_s": 3.0 }))
             .unwrap_err();
@@ -2089,14 +2642,7 @@ mod tests {
         let pid = child.id();
 
         let mut srv = Server::new(PathBuf::from("/nonexistent-runtime"), None, None, None);
-        srv.session = Some(ManagedSession::new_managed(
-            child,
-            sock.clone(),
-            None,
-            None,
-            None,
-            Some(dummy_boot_cfg()),
-        ));
+        insert_managed(&mut srv, DEFAULT_INSTANCE_ID, child, sock.clone(), dummy_boot_cfg());
 
         // 1. Default force=false: MUST report timed_out, stopped=false, clean_exit=false, isError=true, and keep child alive.
         let res = srv
@@ -2111,7 +2657,7 @@ mod tests {
         assert_eq!(body["stopped"], false);
         assert_eq!(body["pid"], pid);
         assert!(
-            matches!(srv.session.as_mut().unwrap().probe_child(), ManagedChildState::Running(_)),
+            matches!(srv.sessions.get_mut(DEFAULT_INSTANCE_ID).unwrap().probe_child(), ManagedChildState::Running(_)),
             "timed-out child must remain tracked as Running"
         );
 
@@ -2124,7 +2670,7 @@ mod tests {
             .unwrap_err();
         assert!(format!("{err:#}").contains("timed_out"), "unexpected error: {err:#}");
         assert!(matches!(
-            srv.session.as_mut().unwrap().probe_child(),
+            srv.sessions.get_mut(DEFAULT_INSTANCE_ID).unwrap().probe_child(),
             ManagedChildState::Running(_)
         ));
 
@@ -2247,14 +2793,7 @@ mod tests {
         let pid = child.id();
 
         let mut srv = Server::new(fake_rt, None, None, None);
-        srv.session = Some(ManagedSession::new_managed(
-            child,
-            sock,
-            None,
-            None,
-            None,
-            Some(dummy_boot_cfg()),
-        ));
+        insert_managed(&mut srv, DEFAULT_INSTANCE_ID, child, sock, dummy_boot_cfg());
 
         // 1. status reports exited_nonzero with exit_code=7 (without losing reaped exit status).
         let st_res = srv.call_tool("status", &json!({})).unwrap();
@@ -2334,14 +2873,7 @@ mod tests {
         let pid = child.id();
 
         let mut srv = Server::new(fake_rt.clone(), None, None, None);
-        srv.session = Some(ManagedSession::new_managed(
-            child,
-            sock.clone(),
-            None,
-            None,
-            None,
-            Some(dummy_boot_cfg()),
-        ));
+        insert_managed(&mut srv, DEFAULT_INSTANCE_ID, child, sock.clone(), dummy_boot_cfg());
 
         // 1. status reports exited_cleanly with exit_code=0, clean_exit=true.
         let st_res = srv.call_tool("status", &json!({})).unwrap();
@@ -2369,14 +2901,7 @@ mod tests {
 
         // 3. Control for replacement boot after clean exit: passes gate and reaches runtime_bin spawn.
         let child2 = spawn_and_wait_until_already_exited(0);
-        srv.session = Some(ManagedSession::new_managed(
-            child2,
-            sock,
-            None,
-            None,
-            None,
-            Some(dummy_boot_cfg()),
-        ));
+        insert_managed(&mut srv, DEFAULT_INSTANCE_ID, child2, sock, dummy_boot_cfg());
         let err_spawn = srv
             .call_tool("boot", &json!({ "device": "iPod5,1", "ios": "6.1.3", "headless": true }))
             .unwrap_err();
@@ -2405,8 +2930,13 @@ mod tests {
         let child = spawn_and_wait_until_already_exited(0);
         let pid = child.id();
         let mut sess = ManagedSession::new_managed(
+            DEFAULT_INSTANCE_ID.into(),
+            "Default Test".into(),
             child,
             sock,
+            None,
+            None,
+            None,
             None,
             None,
             None,
@@ -2415,7 +2945,7 @@ mod tests {
         sess.injected_query_error = Some((Some(pid), "ECHILD: simulated waitpid failure".into()));
 
         let mut srv = Server::new(fake_rt, None, None, None);
-        srv.session = Some(sess);
+        srv.sessions.insert(DEFAULT_INSTANCE_ID.into(), sess);
 
         // 1. status surfaces query_failed without swallowing the OS error.
         let st_res = srv.call_tool("status", &json!({})).unwrap();
@@ -2453,12 +2983,141 @@ mod tests {
         assert!(stop_body["note"].as_str().unwrap().contains("ECHILD"));
 
         // Clean up the dummy child handle before Drop so no zombie remains.
-        if let Some(s) = &mut srv.session {
+        if let Some(s) = srv.sessions.get_mut(DEFAULT_INSTANCE_ID) {
             s.injected_query_error = None;
             if let Some(mut c) = s.child.take() {
                 let _ = c.wait();
             }
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_instance_parallel_tracking_directed_rpc_and_isolated_stop_and_crash() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = temp_test_dir("multi-inst");
+        let sock_a = dir.join("alpha.sock");
+        let sock_b = dir.join("beta.sock");
+        let stop_a = Arc::new(AtomicBool::new(false));
+        let stop_b = Arc::new(AtomicBool::new(false));
+        let (sd_a, h_a) = spawn_mock_control_socket(&sock_a, stop_a.clone());
+        let (sd_b, h_b) = spawn_mock_control_socket(&sock_b, stop_b.clone());
+
+        let marker_a = dir.join("stop_a.flag");
+        let marker_a_bg = marker_a.clone();
+        let stop_a_bg = stop_a.clone();
+        let notifier_a = thread::spawn(move || {
+            for _ in 0..200 {
+                if stop_a_bg.load(Ordering::Acquire) {
+                    let _ = fs::write(&marker_a_bg, b"stop");
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let child_a = Command::new("/bin/sh")
+            .args([
+                "-c",
+                &format!("while [ ! -f '{}' ]; do sleep 0.02; done; exit 0", marker_a.display()),
+            ])
+            .spawn()
+            .unwrap();
+        let child_b = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid_a = child_a.id();
+        let pid_b = child_b.id();
+
+        let mut cfg_a = dummy_boot_cfg();
+        cfg_a.instance_id = "alpha".into();
+        cfg_a.instance_name = Some("Alpha iPhone 4s".into());
+        cfg_a.device = "iPhone4,1".into();
+        cfg_a.ios = "6.1.3".into();
+        cfg_a.profile = Some("env-alpha".into());
+        cfg_a.ssh_port = Some(2201);
+
+        let mut cfg_b = dummy_boot_cfg();
+        cfg_b.instance_id = "beta".into();
+        cfg_b.instance_name = Some("Beta iPod 5".into());
+        cfg_b.device = "iPod5,1".into();
+        cfg_b.ios = "6.0".into();
+        cfg_b.profile = Some("env-beta".into());
+        cfg_b.ssh_port = Some(2202);
+        cfg_b.background = true;
+
+        let mut srv = Server::new(PathBuf::from("/nonexistent-runtime"), None, None, None);
+        insert_managed(&mut srv, "alpha", child_a, sock_a.clone(), cfg_a);
+        insert_managed(&mut srv, "beta", child_b, sock_b.clone(), cfg_b);
+
+        // 1. list_instances reports BOTH live instances with distinct PIDs, ports, and metadata.
+        let list_res = srv.call_tool("list_instances", &json!({})).unwrap();
+        let list_body: Value = serde_json::from_str(list_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(list_body["count"], 2);
+        let insts = list_body["instances"].as_array().unwrap();
+        assert_eq!(insts[0]["instance_id"], "alpha");
+        assert_eq!(insts[0]["pid"], pid_a);
+        assert_eq!(insts[0]["ssh_port"], 2201);
+        assert_eq!(insts[0]["alive"], true);
+        assert_eq!(insts[1]["instance_id"], "beta");
+        assert_eq!(insts[1]["pid"], pid_b);
+        assert_eq!(insts[1]["ssh_port"], 2202);
+        assert_eq!(insts[1]["background"], true);
+        assert_eq!(insts[1]["alive"], true);
+
+        // 2. Directed RPC routes strictly to the named instance.
+        let tap_b = srv.call_tool("tap", &json!({ "instance_id": "beta", "x": 100, "y": 200 })).unwrap();
+        let tap_b_body: Value = serde_json::from_str(tap_b["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(tap_b_body["instance_id"], "beta");
+        assert_eq!(tap_b_body["ok"], true);
+
+        // 3. Stopping ONLY alpha leaves beta completely untouched and alive!
+        let stp_a = srv.call_tool("stop", &json!({ "instance_id": "alpha", "timeout_s": 5.0 })).unwrap();
+        let stp_a_body: Value = serde_json::from_str(stp_a["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(stp_a_body["instance_id"], "alpha");
+        assert_eq!(stp_a_body["state"], "exited_cleanly");
+        assert!(stop_a.load(Ordering::Acquire));
+        assert!(!stop_b.load(Ordering::Acquire), "stopping alpha must never touch beta");
+        assert!(matches!(
+            srv.sessions.get_mut("beta").unwrap().probe_child(),
+            ManagedChildState::Running(_)
+        ));
+
+        // 4. Simulate abnormal crash (SIGKILL) on beta -> status truthfully classifies terminated_by_signal,
+        //    and replacement boot on beta is gated while a new sibling gamma is NOT blocked!
+        unsafe { libc::kill(pid_b as libc::pid_t, libc::SIGKILL); }
+        for _ in 0..50 {
+            if !matches!(srv.sessions.get_mut("beta").unwrap().probe_child(), ManagedChildState::Running(_)) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let st_b = srv.call_tool("status", &json!({ "instance_id": "beta" })).unwrap();
+        let st_b_body: Value = serde_json::from_str(st_b["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(st_b_body["running"], false);
+        assert_eq!(st_b_body["state"], "terminated_by_signal");
+        assert_eq!(st_b_body["signal"], libc::SIGKILL);
+
+        let err_beta_boot = srv
+            .call_tool("boot", &json!({ "instance_id": "beta", "device": "iPod5,1", "ios": "6.1.3" }))
+            .unwrap_err();
+        assert!(format!("{err_beta_boot:#}").contains("terminated_by_signal"));
+
+        // Sibling gamma hits runtime_bin missing check (not blocked by beta's crash).
+        let err_gamma_boot = srv
+            .call_tool("boot", &json!({ "instance_id": "gamma", "device": "iPhone4,1", "ios": "6.1.3" }))
+            .unwrap_err();
+        assert!(format!("{err_gamma_boot:#}").contains("binary not found"));
+
+        // Acknowledge/clear crashed beta via stop.
+        let clr_b = srv.call_tool("stop", &json!({ "instance_id": "beta" })).unwrap();
+        let clr_b_body: Value = serde_json::from_str(clr_b["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(clr_b_body["state"], "terminated_by_signal");
+        assert!(srv.sessions.is_empty());
+
+        sd_a.store(true, Ordering::Release);
+        sd_b.store(true, Ordering::Release);
+        let _ = h_a.join();
+        let _ = h_b.join();
+        let _ = notifier_a.join();
         let _ = fs::remove_dir_all(&dir);
     }
 }

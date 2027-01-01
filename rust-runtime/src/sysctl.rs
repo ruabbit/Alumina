@@ -92,7 +92,14 @@ impl Machine {
             let index = self.u32(name + 20)?;
             self.interface_list(family, index)
         } else if cfg!(target_os="macos") && n==6 && key==[4,17] && matches!(self.u32(name+16)?,1|2) {
-            let af=self.u32(name+12)?;let mask=self.u32(name+20)?;if matches!(af,0|2) && (self.u32(name+16)?==1||mask==0||mask&0x803!=0){crate::wireless::route_message(0,0,[0;4])}else{vec![]}
+            let af=self.u32(name+12)?;let mask=self.u32(name+20)?;
+            if matches!(af,0|2) && (self.u32(name+16)?==1||mask==0||mask&0x803!=0) {
+                match crate::cellular_net::active_transport(self.world.wifi_power.get()) {
+                    crate::cellular_net::ActiveTransport::Wifi => crate::wireless::route_message(0,0,[0;4]),
+                    crate::cellular_net::ActiveTransport::Cellular => crate::cellular_net::pdp_route_message(0,0,[0;4]),
+                    crate::cellular_net::ActiveTransport::Offline => vec![],
+                }
+            } else { vec![] }
         } else if n == 4 && key == [1, 14] && self.u32(name + 8)? == 1 {
             if input != 0 { return Ok(1); }
             let pid = self.u32(name + 12)?;
@@ -291,6 +298,14 @@ impl Machine {
     fn interface_list(&self, family: u32, index: u32) -> Vec<u8> {
         #[cfg(target_os="macos")]
         if index==2{return crate::wireless::interface_record(family, crate::wireless::interface_flags(self.world.wifi_power.get()));}
+        #[cfg(target_os="macos")]
+        if index==3{
+            return if self.pack.device.has_baseband() {
+                crate::cellular_net::pdp_interface_record(family)
+            } else {
+                Vec::new()
+            };
+        }
         if index > 1 {
             return Vec::new();
         }
@@ -318,7 +333,12 @@ impl Machine {
             records.extend(destination);
         }
         #[cfg(target_os="macos")]
-        if index==0{records.extend(crate::wireless::interface_record(family, crate::wireless::interface_flags(self.world.wifi_power.get())));}
+        if index==0{
+            records.extend(crate::wireless::interface_record(family, crate::wireless::interface_flags(self.world.wifi_power.get())));
+            if self.pack.device.has_baseband() {
+                records.extend(crate::cellular_net::pdp_interface_record(family));
+            }
+        }
         records
     }
 }

@@ -248,6 +248,22 @@ impl DeviceTree {
             mac.copy_from_slice(&address);
         }
     }
+    /// Apply an explicit per-environment Device Wi-Fi MAC override to WLAN
+    /// device-tree nodes in memory without altering Bluetooth MAC, serial,
+    /// UDID, or Donor identity files on disk.
+    pub fn set_wlan_mac_override(&mut self, address: [u8; 6]) {
+        for path in [
+            "IODeviceTree:/hsic/wlan",
+            "IODeviceTree:/arm-io/usb-complex/usb-ehci/wlan",
+            "IODeviceTree:/arm-io/sdio",
+        ] {
+            if let Some(index) = self.find(path) {
+                self.nodes[index]
+                    .props
+                    .insert("local-mac-address".into(), address.to_vec());
+            }
+        }
+    }
     pub fn platform_serial(&self) -> Option<&str> {
         let bytes = self.nodes.first()?.props.get("serial-number")?.split(|b| *b == 0).next()?;
         std::str::from_utf8(bytes).ok().filter(|s| !s.is_empty())

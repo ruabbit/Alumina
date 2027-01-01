@@ -74,7 +74,16 @@ pub struct RuntimeMeta {
     pub device: String,
     pub ios: String,
     pub build: String,
+    pub instance_id: String,
+    pub instance_name: String,
+    pub profile_id: Option<String>,
+    pub profile_name: Option<String>,
+    pub volume_dir: Option<String>,
+    pub log_path: Option<String>,
     pub ssh_port: Option<u16>,
+    pub gdb_addr: Option<String>,
+    pub usbmuxd_socket: Option<String>,
+    pub bg_workers: usize,
     pub port_forwards: Vec<String>,
     pub started_unix_ms: u64,
 }
@@ -104,9 +113,7 @@ impl ControlServer {
             fs::create_dir_all(parent)
                 .with_context(|| format!("create control socket dir {}", parent.display()))?;
         }
-        if socket_path.exists() {
-            let _ = fs::remove_file(socket_path);
-        }
+        crate::instances::ensure_unix_socket_available(socket_path, "control socket")?;
         let listener = UnixListener::bind(socket_path)
             .with_context(|| format!("bind control socket {}", socket_path.display()))?;
         listener
@@ -270,12 +277,21 @@ fn handle_method(method: &str, params: &Value, state: &ControlState) -> Result<V
                 "device": state.meta.device,
                 "ios": state.meta.ios,
                 "build": state.meta.build,
+                "instance_id": state.meta.instance_id,
+                "instance_name": state.meta.instance_name,
+                "profile_id": state.meta.profile_id,
+                "profile_name": state.meta.profile_name,
+                "volume_dir": state.meta.volume_dir,
+                "log_path": state.meta.log_path,
                 "screen_px": px,
                 "screen_pt": pt,
                 "frame_sequence": f.sequence,
                 "has_frame": f.pixels.is_some(),
                 "asleep": f.asleep,
                 "ssh_port": state.meta.ssh_port,
+                "gdb_addr": state.meta.gdb_addr,
+                "usbmuxd_socket": state.meta.usbmuxd_socket,
+                "bg_workers": state.meta.bg_workers,
                 "port_forwards": state.meta.port_forwards,
                 "started_unix_ms": state.meta.started_unix_ms,
                 "uptime_s": (state.started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
@@ -452,6 +468,239 @@ fn handle_method(method: &str, params: &Value, state: &ControlState) -> Result<V
                 "asleep": frame.asleep,
             }))
         }
+        "wifi_get" => {
+            let cfg = crate::wireless::config();
+            let snap = crate::wireless::snapshot();
+            let ip = crate::wireless::ipv4_address();
+            let gw = crate::wireless::ipv4_router();
+            let dns: Vec<String> = crate::wireless::dns_servers()
+                .into_iter()
+                .map(|o| format!("{}.{}.{}.{}", o[0], o[1], o[2], o[3]))
+                .collect();
+            Ok(json!({
+                "config": cfg.to_json(),
+                "effective": {
+                    "source": if snap.simulated { "simulated" } else { "host_mac" },
+                    "ssid": snap.current,
+                    "bssid": snap.current.as_deref().and_then(|s| snap.networks.get(s)).map(|ap| ap.bssid.as_str()),
+                    "rssi_dbm": snap.current.as_deref().and_then(|s| snap.networks.get(s)).map(|ap| ap.rssi),
+                    "channel": snap.current.as_deref().and_then(|s| snap.networks.get(s)).map(|ap| ap.channel),
+                    "security": snap.current.as_deref().and_then(|s| snap.networks.get(s)).map(|ap| ap.security.as_str()),
+                    "state": snap.state.as_str(),
+                    "device_mac": crate::wireless::adapter_mac_string(),
+                    "ipv4": format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]),
+                    "gateway": format!("{}.{}.{}.{}", gw[0], gw[1], gw[2], gw[3]),
+                    "dns": dns,
+                    "outbound_allowed": crate::wireless::outbound_traffic_allowed(true),
+                }
+            }))
+        }
+        "wifi_set" => {
+            let cur = crate::wireless::config();
+            let next = cur
+                .apply_json_patch(params)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            // Live AP / state changes take effect immediately; Device MAC & IP/GW/DNS
+            // apply on next boot without mutating the running adapter MAC when BSSID changes.
+            crate::wireless::set_config(next.clone());
+            Ok(json!({
+                "ok": true,
+                "config": next.to_json(),
+                "device_mac": crate::wireless::adapter_mac_string(),
+                "outbound_allowed": crate::wireless::outbound_traffic_allowed(true),
+            }))
+        }
+        "location_get" => {
+            let cfg = crate::location_sim::runtime_config();
+            let snap = crate::location_sim::runtime_snapshot();
+            Ok(json!({
+                "ok": true,
+                "config": cfg.to_json(),
+                "runtime": snap.to_json(),
+            }))
+        }
+        "location_set" => {
+            let device = crate::pack::Device::ALL
+                .into_iter()
+                .find(|d| d.product_type() == state.meta.device);
+            let mut next = crate::location_sim::runtime_config();
+            next.apply_json_patch(params, device)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            crate::location_sim::set_runtime_config(next.clone());
+            let snap = crate::location_sim::runtime_snapshot();
+            Ok(json!({
+                "ok": true,
+                "config": next.to_json(),
+                "runtime": snap.to_json(),
+            }))
+        }
+        "cellular_get" | "network_status" => {
+            let snap = crate::cellular_net::telemetry_snapshot(true);
+            Ok(cellular_status_json(&snap))
+        }
+        "cellular_set" => {
+            let device = crate::pack::Device::ALL
+                .into_iter()
+                .find(|d| d.product_type() == state.meta.device);
+            let mut rt = crate::modem_usb::active_profile();
+            if let Some(enabled) = params.get("enabled").and_then(Value::as_bool) {
+                rt.data.enabled = enabled;
+            }
+            if let Some(roaming) = params.get("data_roaming").and_then(Value::as_bool) {
+                rt.data.data_roaming = roaming;
+            }
+            if let Some(raw_apn) = params.get("apn").and_then(Value::as_str) {
+                let valid = crate::cellular_net::validate_apn(raw_apn)
+                    .map_err(|e| anyhow::anyhow!("invalid apn: {e}"))?;
+                rt.data.apn = valid;
+            }
+            if let Some(raw_reg) = params.get("registration").and_then(Value::as_str) {
+                let reg = crate::baseband::RegistrationState::parse(raw_reg)
+                    .with_context(|| format!("invalid registration state {raw_reg:?}"))?;
+                rt.registration = reg;
+            }
+            if let Some(raw_rat) = params.get("rat").and_then(Value::as_str) {
+                let rat = crate::baseband::RadioAccessTech::parse(raw_rat)
+                    .with_context(|| format!("invalid RAT {raw_rat:?}"))?;
+                if let Some(dev) = device {
+                    crate::baseband::validate_rat_for_device(dev, rat)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                }
+                rt.rat = rat;
+            }
+            if let Some(v) = params.get("downlink_kbps") {
+                if v.is_null() {
+                    rt.data.downlink_kbps = None;
+                } else if let Some(n) = v.as_u64() {
+                    rt.data.downlink_kbps = Some((n as u32).clamp(16, 200_000));
+                } else {
+                    anyhow::bail!("downlink_kbps must be integer or null");
+                }
+            }
+            if let Some(v) = params.get("uplink_kbps") {
+                if v.is_null() {
+                    rt.data.uplink_kbps = None;
+                } else if let Some(n) = v.as_u64() {
+                    rt.data.uplink_kbps = Some((n as u32).clamp(16, 100_000));
+                } else {
+                    anyhow::bail!("uplink_kbps must be integer or null");
+                }
+            }
+            if let Some(v) = params.get("latency_ms") {
+                if v.is_null() {
+                    rt.data.latency_ms = None;
+                } else if let Some(n) = v.as_u64() {
+                    rt.data.latency_ms = Some((n as u32).min(5000));
+                } else {
+                    anyhow::bail!("latency_ms must be integer or null");
+                }
+            }
+            if let Some(shaping) = params.get("shaping_enabled").and_then(Value::as_bool) {
+                rt.data.shaping_enabled = shaping;
+            }
+            if params.get("reset_telemetry").and_then(Value::as_bool) == Some(true) {
+                crate::cellular_net::reset_telemetry();
+            }
+            let plmn = crate::modem_usb::active_sim()
+                .map(|s| s.carrier)
+                .unwrap_or_else(|| format!("{}{}", crate::baseband::DEFAULT_MCC, crate::baseband::DEFAULT_MNC));
+            let has_bb = device.map_or(crate::cellular_net::device_has_baseband(), |d| d.has_baseband());
+            crate::modem_usb::set_profile(rt.clone());
+            crate::cellular_net::configure_runtime(has_bb, &plmn, &rt.data);
+            crate::telephony_bus::on_registration_changed();
+            let snap = crate::cellular_net::telemetry_snapshot(true);
+            Ok(cellular_status_json(&snap))
+        }
+        "telephony_status" => {
+            let snap = crate::telephony_bus::snapshot();
+            Ok(telephony_status_json(&snap))
+        }
+        "telephony_dial" => {
+            let number = params
+                .get("number")
+                .and_then(Value::as_str)
+                .context("telephony_dial requires string param 'number'")?;
+            let tone_hz = params.get("tone_hz").and_then(Value::as_f64);
+            let call_id = crate::telephony_bus::dial(number, tone_hz)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut out = telephony_status_json(&crate::telephony_bus::snapshot());
+            out["call_id"] = json!(call_id);
+            Ok(out)
+        }
+        "telephony_answer" => {
+            let call_id = params
+                .get("call_id")
+                .and_then(Value::as_u64)
+                .map(|v| v as u8);
+            let tone_hz = params.get("tone_hz").and_then(Value::as_f64);
+            let cid = crate::telephony_bus::answer(call_id, tone_hz)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut out = telephony_status_json(&crate::telephony_bus::snapshot());
+            out["call_id"] = json!(cid);
+            Ok(out)
+        }
+        "telephony_reject" => {
+            let call_id = params
+                .get("call_id")
+                .and_then(Value::as_u64)
+                .map(|v| v as u8);
+            let cid = crate::telephony_bus::reject(call_id)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut out = telephony_status_json(&crate::telephony_bus::snapshot());
+            out["call_id"] = json!(cid);
+            Ok(out)
+        }
+        "telephony_hangup" => {
+            let call_id = params
+                .get("call_id")
+                .and_then(Value::as_u64)
+                .map(|v| v as u8);
+            let cid = crate::telephony_bus::hangup(call_id)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut out = telephony_status_json(&crate::telephony_bus::snapshot());
+            out["call_id"] = json!(cid);
+            Ok(out)
+        }
+        "telephony_mute" => {
+            let muted = params
+                .get("muted")
+                .and_then(Value::as_bool)
+                .context("telephony_mute requires boolean param 'muted'")?;
+            crate::telephony_bus::set_muted(muted);
+            Ok(telephony_status_json(&crate::telephony_bus::snapshot()))
+        }
+        "telephony_set_tone" => {
+            let tone_hz = params
+                .get("tone_hz")
+                .and_then(Value::as_f64)
+                .context("telephony_set_tone requires numeric param 'tone_hz'")?;
+            let applied = crate::telephony_bus::set_tone_hz(tone_hz)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut out = telephony_status_json(&crate::telephony_bus::snapshot());
+            out["applied_tone_hz"] = json!(applied);
+            Ok(out)
+        }
+        "telephony_send_sms" => {
+            let number = params
+                .get("number")
+                .and_then(Value::as_str)
+                .context("telephony_send_sms requires string param 'number'")?;
+            let text = params
+                .get("text")
+                .and_then(Value::as_str)
+                .context("telephony_send_sms requires string param 'text'")?;
+            let rec = crate::telephony_bus::send_sms(number, text)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut out = telephony_status_json(&crate::telephony_bus::snapshot());
+            out["sent_sms"] = json!({
+                "seq": rec.seq,
+                "peer_number": rec.peer_number,
+                "text": rec.text,
+                "timestamp_unix_ms": rec.timestamp_unix_ms,
+                "delivered": rec.delivered,
+            });
+            Ok(out)
+        }
         "stop" => {
             state.external_action.store(ACTION_STOP_QUIT, Ordering::Release);
             state.stop.store(true, Ordering::Release);
@@ -472,6 +721,123 @@ fn handle_method(method: &str, params: &Value, state: &ControlState) -> Result<V
         }
         other => anyhow::bail!("unknown control method {other:?}"),
     }
+}
+
+fn cellular_status_json(snap: &crate::cellular_net::NetworkTelemetrySnapshot) -> Value {
+    let ip = snap.pdp_ipv4;
+    let gw = snap.pdp_gateway;
+    json!({
+        "ok": true,
+        "active_transport": snap.active_transport.as_str(),
+        "active_interface": snap.active_transport.interface_name(),
+        "wifi_up": snap.wifi_up,
+        "baseband_enabled": snap.baseband_enabled,
+        "simulated_ps_attached": snap.simulated_ps_attached,
+        "pdp_ip0_up": snap.pdp_ip0_up,
+        "pdp_ipv4": format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]),
+        "pdp_gateway": format!("{}.{}.{}.{}", gw[0], gw[1], gw[2], gw[3]),
+        "apn": snap.apn,
+        "apn_valid": snap.apn_valid,
+        "rat": snap.link.rat.as_str(),
+        "registration": snap.registration.as_str(),
+        "sim_state": snap.sim_state.as_str(),
+        "data_enabled": snap.data_enabled,
+        "data_roaming": snap.data_roaming,
+        "link": {
+            "downlink_kbps": snap.link.downlink_kbps,
+            "uplink_kbps": snap.link.uplink_kbps,
+            "rtt_ms": snap.link.rtt_ms,
+            "shaping_enabled": snap.link.shaping_enabled,
+        },
+        "telemetry": {
+            "wifi_connects": snap.wifi_connects,
+            "wifi_tx_bytes": snap.wifi_tx_bytes,
+            "wifi_rx_bytes": snap.wifi_rx_bytes,
+            "cellular_connects": snap.cellular_connects,
+            "cellular_tx_bytes": snap.cellular_tx_bytes,
+            "cellular_rx_bytes": snap.cellular_rx_bytes,
+            "blocked_connects": snap.blocked_connects,
+            "failover_count": snap.failover_count,
+            "last_transition_ms": snap.last_transition_ms,
+        }
+    })
+}
+
+fn telephony_status_json(snap: &crate::telephony_bus::TelephonySnapshot) -> Value {
+    let active_call = snap.active_call.as_ref().map(|c| {
+        json!({
+            "call_id": c.call_id,
+            "peer_number": c.peer_number,
+            "direction": c.direction.as_str(),
+            "state": c.state.as_str(),
+            "started_unix_ms": c.started_unix_ms,
+            "answered_unix_ms": c.answered_unix_ms,
+            "duration_ms": c.duration_ms,
+            "audio": {
+                "tx_frames": c.audio.tx_frames,
+                "tx_bytes": c.audio.tx_bytes,
+                "tx_freq_hz": c.audio.tx_freq_hz,
+                "muted": c.audio.muted,
+                "rx_frames": c.audio.rx_frames,
+                "rx_bytes": c.audio.rx_bytes,
+                "rx_rms": c.audio.rx_rms,
+                "rx_recent_rms": c.audio.rx_recent_rms,
+                "rx_dominant_freq_hz": c.audio.rx_dominant_freq_hz,
+                "rx_sha256": c.audio.rx_sha256,
+            }
+        })
+    });
+    let call_history: Vec<Value> = snap
+        .call_history
+        .iter()
+        .map(|h| {
+            json!({
+                "seq": h.seq,
+                "call_id": h.call_id,
+                "peer_number": h.peer_number,
+                "direction": h.direction.as_str(),
+                "answered": h.answered,
+                "duration_ms": h.duration_ms,
+                "end_reason": h.end_reason.as_str(),
+                "started_unix_ms": h.started_unix_ms,
+                "ended_unix_ms": h.ended_unix_ms,
+                "audio_rx_frames": h.audio_rx_frames,
+                "audio_rx_dominant_freq_hz": h.audio_rx_dominant_freq_hz,
+                "audio_tx_frames": h.audio_tx_frames,
+                "audio_tx_freq_hz": h.audio_tx_freq_hz,
+            })
+        })
+        .collect();
+    let sms_history: Vec<Value> = snap
+        .sms_history
+        .iter()
+        .map(|m| {
+            json!({
+                "seq": m.seq,
+                "direction": m.direction.as_str(),
+                "peer_number": m.peer_number,
+                "text": m.text,
+                "timestamp_unix_ms": m.timestamp_unix_ms,
+                "delivered": m.delivered,
+                "error": m.error,
+            })
+        })
+        .collect();
+    json!({
+        "ok": true,
+        "local_simulated_only": true,
+        "active": snap.active,
+        "virtual_number": snap.virtual_number,
+        "bus_dir": snap.bus_dir,
+        "voice_sms_ready": snap.voice_sms_ready,
+        "cellular_data_enabled": snap.cellular_data_enabled,
+        "tx_tone_hz": snap.tx_tone_hz,
+        "muted": snap.muted,
+        "peers": snap.peers,
+        "active_call": active_call,
+        "call_history": call_history,
+        "sms_history": sms_history,
+    })
 }
 
 fn req_f32(params: &Value, key: &str) -> Result<f32> {
@@ -747,7 +1113,16 @@ mod tests {
                     device: "iPod5,1".into(),
                     ios: "6.1.3".into(),
                     build: "10B329".into(),
+                    instance_id: "test-inst".into(),
+                    instance_name: "Test iPod".into(),
+                    profile_id: Some("virtual-iPod5,1".into()),
+                    profile_name: Some("Virtual iPod touch 5".into()),
+                    volume_dir: None,
+                    log_path: None,
                     ssh_port: Some(2222),
+                    gdb_addr: None,
+                    usbmuxd_socket: None,
+                    bg_workers: 2,
                     port_forwards: vec!["127.0.0.1:2222->22".into()],
                     started_unix_ms: now_unix_ms(),
                 },
@@ -807,6 +1182,63 @@ mod tests {
         server.stop();
         let _ = fs::remove_file(&png_out);
         assert!(!sock.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn second_control_server_rejects_live_socket_without_unlinking() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("alumina-ctl-conflict-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let sock = dir.join("shared.sock");
+
+        let mk_state = |inst_id: &str| ControlState {
+            input: Input::default(),
+            screen: Monitor::default(),
+            stop: Arc::new(AtomicBool::new(false)),
+            external_action: Arc::new(AtomicU8::new(ACTION_NONE)),
+            logs: Arc::new(Mutex::new(LogRing::default())),
+            meta: RuntimeMeta {
+                mode: "headless",
+                device: "iPhone4,1".into(),
+                ios: "6.1.3".into(),
+                build: "10B329".into(),
+                instance_id: inst_id.into(),
+                instance_name: inst_id.into(),
+                profile_id: None,
+                profile_name: None,
+                volume_dir: None,
+                log_path: None,
+                ssh_port: None,
+                gdb_addr: None,
+                usbmuxd_socket: None,
+                bg_workers: 1,
+                port_forwards: Vec::new(),
+                started_unix_ms: now_unix_ms(),
+            },
+            started: Instant::now(),
+        };
+
+        let first = ControlServer::start(&sock, mk_state("first"))?;
+        let err = ControlServer::start(&sock, mk_state("second"))
+            .err()
+            .expect("second control server on live socket must fail");
+        assert!(
+            format!("{err:#}").contains("control socket conflict"),
+            "unexpected error: {err:#}"
+        );
+
+        // First server must remain alive and respond to ping.
+        let mut stream = UnixStream::connect(&sock)?;
+        stream.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"status\",\"params\":{}}\n")?;
+        stream.flush()?;
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line)?;
+        let resp: Value = serde_json::from_str(&line)?;
+        assert_eq!(resp["result"]["instance_id"], "first");
+
+        first.stop();
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

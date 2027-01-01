@@ -323,8 +323,65 @@ impl Ice3Channel {
         self.dispatch_one(body)
     }
 
+    fn active_carrier_and_profile(&self) -> (String, String, String, crate::baseband::BasebandRuntime) {
+        let profile = crate::modem_usb::active_profile();
+        if let Some(sim) = crate::modem_usb::active_sim() {
+            (sim.carrier.clone(), sim.iccid_digits(), sim.imsi_digits(), profile)
+        } else {
+            (
+                "46007".to_owned(),
+                "89860070191234567890".to_owned(),
+                "460070123456789".to_owned(),
+                profile,
+            )
+        }
+    }
+
+    fn reg_stat_code(profile: &crate::baseband::BasebandRuntime) -> u8 {
+        use crate::baseband::{RegistrationState, SimCardState};
+        if profile.sim_state != SimCardState::Inserted {
+            return 0;
+        }
+        match profile.registration {
+            RegistrationState::Registered => 1,
+            RegistrationState::Searching => 2,
+            RegistrationState::NoService => 0,
+            RegistrationState::Roaming => 5,
+        }
+    }
+
+    fn xsigstr_urc(profile: &crate::baseband::BasebandRuntime) -> String {
+        if !profile.is_camped(true) {
+            return String::new();
+        }
+        let rat = profile.rat.ice3_sig_rat();
+        if rat == 0 {
+            // 2G GSM/GPRS/EDGE: derive level from RSSI only (RSCP/Ec/Io N/A on 2G).
+            let rssi_idx = ((i32::from(profile.signal.rssi_dbm) + 113).clamp(0, 63)) as u8;
+            return format!("\r\n+XSIGSTR: 0,{rssi_idx},0\r\n");
+        }
+        let rscp_idx = ((i32::from(profile.signal.rscp_dbm) + 116).clamp(0, 91)) as u8;
+        let ecn0_idx = ((i32::from(profile.signal.ecio_db) * 2 + 52).clamp(0, 49)) as u8;
+        if profile.signal == crate::baseband::SignalCellConfig::default() && rat == 2 {
+            "\r\n+XSIGSTR: 2,60,46\r\n".into()
+        } else {
+            format!("\r\n+XSIGSTR: {rat},{rscp_idx},{ecn0_idx}\r\n")
+        }
+    }
+
     /// Returns `(synchronous_response_on_self, unsolicited_urc_for_chatty)`.
     fn dispatch_one(&self, cmd: &str) -> (String, String) {
+        let (carrier, iccid, imsi, profile) = self.active_carrier_and_profile();
+        let sim_state = profile.sim_state;
+        let stat = Self::reg_stat_code(&profile);
+        let act = profile.rat.ice3_act();
+        let lac_hex = format!("{:04X}", profile.signal.lac);
+        let cid_hex = if profile.signal.cell_id == crate::baseband::DEFAULT_CELL_ID {
+            "00056789".to_owned()
+        } else {
+            format!("{:08X}", profile.signal.cell_id)
+        };
+        let sig_urc = Self::xsigstr_urc(&profile);
         // --- Firmware / hardware identity (iPhone 4 iOS 6.1.3 ICE3_04.12.05_BOOT_02.13) ---
         // CommCenterClassic @ 0x70b1e..0x70cb6 parses:
         //   strchr(',') -> strchr('"') -> strstr("ICE") -> skip "ICE3" -> first digit -> up to '"' => "04.12.05"
@@ -360,30 +417,43 @@ impl Ice3Channel {
             return ("\r\nOK\r\n".into(), String::new());
         }
 
-        // --- SIM state & identity (46007 test SIM) ---
+        // --- SIM state & identity ---
         if cmd == "+XSIMSTATE=1" {
+            let st = u8::from(sim_state != crate::baseband::SimCardState::NotInserted);
             return (
-                "\r\nOK\r\n\r\n+XSIMSTATE: 1\r\n".into(),
+                format!("\r\nOK\r\n\r\n+XSIMSTATE: {st}\r\n"),
                 String::new(),
             );
         }
         if cmd == "+XSIMSTATE?" {
-            return ("\r\n+XSIMSTATE: 1,1\r\n\r\nOK\r\n".into(), String::new());
+            let st = u8::from(sim_state != crate::baseband::SimCardState::NotInserted);
+            return (format!("\r\n+XSIMSTATE: 1,{st}\r\n\r\nOK\r\n"), String::new());
         }
         if cmd == "+CPIN?" {
-            return ("\r\n+CPIN: READY\r\n\r\nOK\r\n".into(), String::new());
+            return match sim_state {
+                crate::baseband::SimCardState::Inserted => ("\r\n+CPIN: READY\r\n\r\nOK\r\n".into(), String::new()),
+                crate::baseband::SimCardState::PinLocked => ("\r\n+CPIN: SIM PIN\r\n\r\nOK\r\n".into(), String::new()),
+                crate::baseband::SimCardState::NotInserted => ("\r\n+CME ERROR: 10\r\n".into(), String::new()),
+            };
         }
         if cmd == "+XPINCNT" {
             return ("\r\n+XPINCNT: 3,3,10,10\r\n\r\nOK\r\n".into(), String::new());
         }
         if cmd == "+CCID" || cmd == "+CCID?" {
+            if sim_state == crate::baseband::SimCardState::NotInserted {
+                return ("\r\n+CME ERROR: 10\r\n".into(), String::new());
+            }
             return (
-                "\r\n+CCID: 89860070191234567890\r\n\r\nOK\r\n".into(),
+                format!("\r\n+CCID: {iccid}\r\n\r\nOK\r\n"),
                 String::new(),
             );
         }
         if cmd == "+CIMI" {
-            return ("\r\n460070123456789\r\n\r\nOK\r\n".into(), String::new());
+            if sim_state != crate::baseband::SimCardState::Inserted {
+                let err = if sim_state == crate::baseband::SimCardState::PinLocked { 11 } else { 10 };
+                return (format!("\r\n+CME ERROR: {err}\r\n"), String::new());
+            }
+            return (format!("\r\n{imsi}\r\n\r\nOK\r\n"), String::new());
         }
         if cmd == "+CNUM" {
             return ("\r\nOK\r\n".into(), String::new());
@@ -392,22 +462,28 @@ impl Ice3Channel {
             return ("\r\n+CLCK: 0\r\n\r\nOK\r\n".into(), String::new());
         }
         if let Some(args) = cmd.strip_prefix("+CRSM=") {
-            return (Self::handle_crsm(args), String::new());
+            return (Self::handle_crsm(args, &carrier, &iccid, &imsi, &profile), String::new());
         }
 
-        // --- Network registration & carrier (46007, UMTS/3G) ---
+        // --- Network registration & carrier ---
         if cmd == "+CREG?" {
             let m = *self.creg_mode.borrow();
-            return (
-                format!("\r\n+CREG: {m},1,\"1234\",\"00056789\",2\r\n\r\nOK\r\n"),
-                String::new(),
-            );
+            let line = if matches!(stat, 1 | 5) {
+                format!("\r\n+CREG: {m},{stat},\"{lac_hex}\",\"{cid_hex}\",{act}\r\n\r\nOK\r\n")
+            } else {
+                format!("\r\n+CREG: {m},{stat}\r\n\r\nOK\r\n")
+            };
+            return (line, String::new());
         }
         if let Some(rest) = cmd.strip_prefix("+CREG=") {
             let m = rest.parse::<u8>().unwrap_or(2);
             *self.creg_mode.borrow_mut() = m;
             let urc = if m >= 1 {
-                "\r\n+CREG: 2,1,\"1234\",\"00056789\",2\r\n".into()
+                if matches!(stat, 1 | 5) {
+                    format!("\r\n+CREG: 2,{stat},\"{lac_hex}\",\"{cid_hex}\",{act}\r\n")
+                } else {
+                    format!("\r\n+CREG: 2,{stat}\r\n")
+                }
             } else {
                 String::new()
             };
@@ -415,16 +491,24 @@ impl Ice3Channel {
         }
         if cmd == "+CGREG?" {
             let m = *self.cgreg_mode.borrow();
-            return (
-                format!("\r\n+CGREG: {m},1,\"1234\",\"00056789\",2\r\n\r\nOK\r\n"),
-                String::new(),
-            );
+            let ps_stat = if profile.ps_attached(true) { stat } else { 0 };
+            let line = if matches!(ps_stat, 1 | 5) {
+                format!("\r\n+CGREG: {m},{ps_stat},\"{lac_hex}\",\"{cid_hex}\",{act}\r\n\r\nOK\r\n")
+            } else {
+                format!("\r\n+CGREG: {m},{ps_stat}\r\n\r\nOK\r\n")
+            };
+            return (line, String::new());
         }
         if let Some(rest) = cmd.strip_prefix("+CGREG=") {
             let m = rest.parse::<u8>().unwrap_or(2);
             *self.cgreg_mode.borrow_mut() = m;
+            let ps_stat = if profile.ps_attached(true) { stat } else { 0 };
             let urc = if m >= 1 {
-                "\r\n+CGREG: 2,1,\"1234\",\"00056789\",2\r\n".into()
+                if matches!(ps_stat, 1 | 5) {
+                    format!("\r\n+CGREG: 2,{ps_stat},\"{lac_hex}\",\"{cid_hex}\",{act}\r\n")
+                } else {
+                    format!("\r\n+CGREG: 2,{ps_stat}\r\n")
+                }
             } else {
                 String::new()
             };
@@ -432,13 +516,13 @@ impl Ice3Channel {
         }
         if cmd == "+XREG?" {
             let m = *self.xreg_mode.borrow();
-            return (format!("\r\n+XREG: {m},1,2\r\n\r\nOK\r\n"), String::new());
+            return (format!("\r\n+XREG: {m},{stat},{act}\r\n\r\nOK\r\n"), String::new());
         }
         if let Some(rest) = cmd.strip_prefix("+XREG=") {
             let m = rest.parse::<u8>().unwrap_or(1);
             *self.xreg_mode.borrow_mut() = m;
             let urc = if m >= 1 {
-                "\r\n+XREG: 1,2\r\n".into()
+                format!("\r\n+XREG: {stat},{act}\r\n")
             } else {
                 String::new()
             };
@@ -446,10 +530,17 @@ impl Ice3Channel {
         }
         if cmd == "+COPS?" {
             let fmt = *self.cops_format.borrow();
-            let op = if fmt == 2 { "46007" } else { "46007" };
+            if !matches!(stat, 1 | 5) {
+                return ("\r\n+COPS: 0\r\n\r\nOK\r\n".into(), String::new());
+            }
+            let op = if fmt == 2 {
+                carrier.as_str()
+            } else {
+                profile.effective_long_name(Some(carrier.as_str())).unwrap_or(carrier.as_str())
+            };
             return (
-                format!("\r\n+COPS: 0,{fmt},\"{op}\",2\r\n\r\nOK\r\n"),
-                "\r\n+XSIGSTR: 2,60,46\r\n".into(),
+                format!("\r\n+COPS: 0,{fmt},\"{op}\",{act}\r\n\r\nOK\r\n"),
+                sig_urc,
             );
         }
         if let Some(rest) = cmd.strip_prefix("+COPS=") {
@@ -461,22 +552,26 @@ impl Ice3Channel {
                 return ("\r\nOK\r\n".into(), String::new());
             }
             if parts.first().copied() == Some("0") {
-                // Automatic registration: emit 5-field registered UMTS URCs + 5-bar +XSIGSTR
-                // (+CREG: <n=2>,<stat=1>,"<lac>","<ci>",<act=2 UMTS>;
-                //  +XSIGSTR: <rat=2 UMTS>,<rscp_idx=60 => -56 dBm>,<ecn0_idx=46 => -3 dB>).
-                return (
-                    "\r\nOK\r\n".into(),
-                    "\r\n+CREG: 2,1,\"1234\",\"00056789\",2\r\n\r\n+CGREG: 2,1,\"1234\",\"00056789\",2\r\n\r\n+XREG: 1,2\r\n\r\n+XSIGSTR: 2,60,46\r\n".into(),
-                );
+                let ps_stat = if profile.ps_attached(true) { stat } else { 0 };
+                let urc = if matches!(stat, 1 | 5) {
+                    format!(
+                        "\r\n+CREG: 2,{stat},\"{lac_hex}\",\"{cid_hex}\",{act}\r\n\r\n+CGREG: 2,{ps_stat},\"{lac_hex}\",\"{cid_hex}\",{act}\r\n\r\n+XREG: {stat},{act}\r\n{sig_urc}"
+                    )
+                } else {
+                    format!("\r\n+CREG: 2,{stat}\r\n\r\n+CGREG: 2,0\r\n\r\n+XREG: {stat},{act}\r\n")
+                };
+                return ("\r\nOK\r\n".into(), urc);
             }
             return ("\r\nOK\r\n".into(), String::new());
         }
         if let Some(rest) = cmd.strip_prefix("+XCOPS=") {
-            // CommCenterClassic @ 0x80f48..0x80fcc checks field 0 == requested mode (e.g. 9 / 7)
-            // and decodes field 1 via ATResponse::getStringFieldInternal (HEX -> "46007").
             let mode = rest.split(',').next().unwrap_or("9").trim();
+            let op_name = profile
+                .effective_long_name(Some(carrier.as_str()))
+                .unwrap_or(carrier.as_str());
+            let hex_name: String = op_name.bytes().map(|b| format!("{b:02X}")).collect();
             return (
-                format!("\r\n+XCOPS: {mode},\"3436303037\"\r\n\r\nOK\r\n"),
+                format!("\r\n+XCOPS: {mode},\"{hex_name}\"\r\n\r\nOK\r\n"),
                 String::new(),
             );
         }
@@ -488,6 +583,16 @@ impl Ice3Channel {
 
         // --- PDP cellular data context (reject empty-APN activation cleanly so CommCenterClassic
         //     never enters pdp_0 HEX->AT mode-switch timeout & BasebandN90 sel=7 reset loop) ---
+        if cmd == "+CGDCONT?" {
+            let apn = profile.effective_apn();
+            return (
+                format!("\r\n+CGDCONT: 1,\"IP\",\"{apn}\",\"\",0,0\r\n\r\nOK\r\n"),
+                String::new(),
+            );
+        }
+        if cmd.starts_with("+CGDCONT=") {
+            return ("\r\nOK\r\n".into(), String::new());
+        }
         if cmd.starts_with("+CGACT=1") {
             return ("\r\n+CME ERROR: 30\r\n".into(), String::new());
         }
@@ -507,24 +612,36 @@ impl Ice3Channel {
             return ("\r\nCONNECT\r\n".into(), String::new());
         }
 
-        // --- Signal strength (5 full bars: UMTS RSCP=-56 dBm, EcN0=-3 dB) ---
+        // --- Signal strength ---
         if cmd == "+CSQ" {
-            return ("\r\n+CSQ: 31,99\r\n\r\nOK\r\n".into(), String::new());
+            let csq = if matches!(stat, 1 | 5) {
+                if profile.signal == crate::baseband::SignalCellConfig::default() {
+                    31
+                } else {
+                    profile.signal.csq_rssi()
+                }
+            } else {
+                99
+            };
+            return (format!("\r\n+CSQ: {csq},99\r\n\r\nOK\r\n"), String::new());
         }
         if cmd == "+XCSQ" {
-            return ("\r\n+XCSQ: 31,99,255,255\r\n\r\nOK\r\n".into(), String::new());
+            let csq = if matches!(stat, 1 | 5) {
+                if profile.signal == crate::baseband::SignalCellConfig::default() {
+                    31
+                } else {
+                    profile.signal.csq_rssi()
+                }
+            } else {
+                99
+            };
+            return (format!("\r\n+XCSQ: {csq},99,255,255\r\n\r\nOK\r\n"), String::new());
         }
         if cmd == "+XMER=1" {
-            return (
-                "\r\nOK\r\n".into(),
-                "\r\n+XSIGSTR: 2,60,46\r\n".into(),
-            );
+            return ("\r\nOK\r\n".into(), sig_urc);
         }
         if cmd == "+XSIGSTR=1" {
-            return (
-                "\r\nOK\r\n".into(),
-                "\r\n+XSIGSTR: 2,60,46\r\n".into(),
-            );
+            return ("\r\nOK\r\n".into(), sig_urc);
         }
         if cmd == "+XSIGSTR?" {
             return ("\r\n+XSIGSTR: 1\r\n\r\nOK\r\n".into(), String::new());
@@ -547,17 +664,52 @@ impl Ice3Channel {
         ("\r\nOK\r\n".into(), String::new())
     }
 
-    fn handle_crsm(args: &str) -> String {
+    fn handle_crsm(
+        args: &str,
+        carrier: &str,
+        iccid: &str,
+        imsi: &str,
+        profile: &crate::baseband::BasebandRuntime,
+    ) -> String {
+        if profile.sim_state == crate::baseband::SimCardState::NotInserted {
+            return "\r\n+CME ERROR: 10\r\n".into();
+        }
         let parts: Vec<u32> = args
             .split(',')
             .filter_map(|p| p.trim().parse::<u32>().ok())
             .collect();
         let command = parts.first().copied().unwrap_or(0);
         let file_id = parts.get(1).copied().unwrap_or(0);
+        if profile.sim_state == crate::baseband::SimCardState::PinLocked && file_id != 0x2FE2 {
+            // SW=6982 (105, 130): Security status not satisfied while PIN1 locked.
+            return "\r\n+CRSM: 105,130,\"\"\r\n\r\nOK\r\n".into();
+        }
+        let bcd_hex = |digits: &str, prefix_len: bool| -> String {
+            let bytes: Vec<u8> = digits.bytes().filter(|b| b.is_ascii_digit()).collect();
+            let mut out = Vec::new();
+            if prefix_len {
+                let mut stream = Vec::with_capacity(bytes.len() + 1);
+                stream.push(9); // odd-length IMSI parity nibble
+                for b in &bytes {
+                    stream.push(b - b'0');
+                }
+                out.push((stream.len() / 2) as u8);
+                for pair in stream.chunks(2) {
+                    let lo = pair[0] & 0x0f;
+                    let hi = pair.get(1).copied().unwrap_or(0x0f) & 0x0f;
+                    out.push(lo | (hi << 4));
+                }
+            } else {
+                for pair in bytes.chunks(2) {
+                    let lo = (pair[0] - b'0') & 0x0f;
+                    let hi = pair.get(1).map(|b| (b - b'0') & 0x0f).unwrap_or(0x0f);
+                    out.push(lo | (hi << 4));
+                }
+            }
+            out.iter().map(|b| format!("{b:02X}")).collect()
+        };
+        let mnc_len = carrier.len().saturating_sub(3).clamp(2, 3) as u8;
         match (command, file_id) {
-            // GET RESPONSE (192): return GSM 11.11 SELECT status ONLY for modeled EFs;
-            // all unmodeled optional EFs (CPHS VMW 0x6F11, CFF 0x6F13, ON 0x6F14, MWIS 0x6FCA, ...)
-            // return SW=6A82 (File Not Found) so we never fabricate 0xFF flags/voicemails.
             (192, ef @ (0x6FAD | 0x6F46 | 0x2FE2 | 0x6F07)) => {
                 let len = match ef {
                     0x6FAD => 4u16,
@@ -572,19 +724,31 @@ impl Ice3Channel {
                     ef & 0xffff
                 )
             }
-            // READ BINARY (176) EF_AD (0x6FAD): MNC length = 2
-            (176, 0x6FAD) => "\r\n+CRSM: 144,0,\"00000002\"\r\n\r\nOK\r\n".into(),
-            // READ BINARY (176) EF_SPN (0x6F46): "46007"
+            // READ BINARY (176) EF_AD (0x6FAD): MNC length = 2 or 3
+            (176, 0x6FAD) => format!("\r\n+CRSM: 144,0,\"000000{mnc_len:02X}\"\r\n\r\nOK\r\n"),
+            // READ BINARY (176) EF_SPN (0x6F46)
             (176, 0x6F46) => {
-                "\r\n+CRSM: 144,0,\"003436303037FFFFFFFFFFFFFFFFFFFFFF\"\r\n\r\nOK\r\n".into()
+                let mut spn = [0xffu8; 17];
+                spn[0] = 0x00;
+                let name = profile.effective_spn(Some(carrier)).unwrap_or(carrier);
+                let take = name.len().min(16);
+                spn[1..1 + take].copy_from_slice(&name.as_bytes()[..take]);
+                let hex: String = spn.iter().map(|b| format!("{b:02X}")).collect();
+                format!("\r\n+CRSM: 144,0,\"{hex}\"\r\n\r\nOK\r\n")
             }
             // READ BINARY (176) EF_ICCID (0x2FE2)
             (176, 0x2FE2) => {
-                "\r\n+CRSM: 144,0,\"98680007912143658709\"\r\n\r\nOK\r\n".into()
+                let hex = bcd_hex(iccid, false);
+                format!("\r\n+CRSM: 144,0,\"{hex}\"\r\n\r\nOK\r\n")
             }
-            // READ BINARY (176) EF_IMSI (0x6F07): 460070123456789
+            // READ BINARY (176) EF_IMSI (0x6F07)
             (176, 0x6F07) => {
-                "\r\n+CRSM: 144,0,\"084906701032547698\"\r\n\r\nOK\r\n".into()
+                let hex = if imsi == "460070123456789" {
+                    "084906701032547698".to_owned()
+                } else {
+                    bcd_hex(imsi, true)
+                };
+                format!("\r\n+CRSM: 144,0,\"{hex}\"\r\n\r\nOK\r\n")
             }
             // Unmodeled optional SIM/CPHS EFs: SW=6A82 (106, 130) File Not Found.
             _ => "\r\n+CRSM: 106,130,\"\"\r\n\r\nOK\r\n".into(),
@@ -698,5 +862,47 @@ mod tests {
         let mut out256 = [0xBBu8; 256];
         assert_eq!(handle_ioctl(MUX_PATH, ASMIOC_GET_FATAL_ERROR_STR, &mut out256), Some(Ok(256)));
         assert!(out256.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn ice3_honors_sim_states_roaming_no_service_and_three_digit_mnc() {
+        use crate::baseband::{BasebandRuntime, RegistrationState, SimCardState};
+        let (_user, peer) = Endpoint::pair(true);
+        let ch = Ice3Channel::new("/dev/dlci.spi-baseband.reg", peer, "10B329");
+        let prev_sim = crate::modem_usb::active_sim();
+        let prev_prof = crate::modem_usb::active_profile();
+
+        crate::modem_usb::set_sim(Some(crate::modem_usb::Sim::synthetic("310410")));
+        let mut roam = BasebandRuntime::default();
+        roam.registration = RegistrationState::Roaming;
+        crate::modem_usb::set_profile(roam);
+        assert!(ch.dispatch_one("+CREG?").0.contains("+CREG: 2,5,"));
+        assert!(ch.dispatch_one("+CRSM=176,28589,0,0,4").0.contains("00000003"));
+
+        let mut pin = BasebandRuntime::default();
+        pin.sim_state = SimCardState::PinLocked;
+        crate::modem_usb::set_profile(pin);
+        assert!(ch.dispatch_one("+CPIN?").0.contains("+CPIN: SIM PIN"));
+        assert!(ch.dispatch_one("+CREG?").0.contains("+CREG: 2,0"));
+        assert!(ch.dispatch_one("+CRSM=176,28423,0,0,9").0.contains("+CRSM: 105,130"));
+
+        let mut absent = BasebandRuntime::default();
+        absent.sim_state = SimCardState::NotInserted;
+        crate::modem_usb::set_profile(absent);
+        assert!(ch.dispatch_one("+CPIN?").0.contains("+CME ERROR: 10"));
+        assert!(ch.dispatch_one("+CSQ").0.contains("+CSQ: 99,99"));
+
+        // Only-APN readback diff via AT+CGDCONT?.
+        let mut apn1 = BasebandRuntime::default();
+        apn1.data.apn = "cmnet".into();
+        crate::modem_usb::set_profile(apn1);
+        assert!(ch.dispatch_one("+CGDCONT?").0.contains("+CGDCONT: 1,\"IP\",\"cmnet\""));
+        let mut apn2 = BasebandRuntime::default();
+        apn2.data.apn = "test.apn".into();
+        crate::modem_usb::set_profile(apn2);
+        assert!(ch.dispatch_one("+CGDCONT?").0.contains("+CGDCONT: 1,\"IP\",\"test.apn\""));
+
+        crate::modem_usb::set_sim(prev_sim);
+        crate::modem_usb::set_profile(prev_prof);
     }
 }

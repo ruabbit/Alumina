@@ -84,9 +84,7 @@ impl VirtualUsbmuxd {
             fs::create_dir_all(parent)
                 .with_context(|| format!("create usbmuxd dir {}", parent.display()))?;
         }
-        if socket_path.exists() {
-            let _ = fs::remove_file(socket_path);
-        }
+        crate::instances::ensure_unix_socket_available(socket_path, "virtual usbmuxd socket")?;
         let listener = UnixListener::bind(socket_path)
             .with_context(|| format!("bind virtual usbmuxd socket {}", socket_path.display()))?;
         listener

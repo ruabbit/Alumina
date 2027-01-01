@@ -624,109 +624,399 @@ const SIGNAL_ECIO: i16 = -8;
 // never accepts a UMTS RSSI. Measured r53 (model C2K with 5) and r56 (GW
 // with 4, status bar bars drawn).
 const RADIO_UMTS: u8 = 4;
+/// Known carrier metadata `(qmi_network_desc, display_name)` for common PLMNs.
+/// The `qmi_network_desc` strings match Apple's stock iOS 5.1.1 / 6.x
+/// `Carrier Bundles/iPhone/*/carrier.plist` `StatusBarImages[].CarrierName`
+/// entries so `SpringBoard` maps them natively (e.g. `"CHN-UNICOM"` -> `中国联通`,
+/// `"China Mobile"` -> `中国移动` on builds with `CMCC_cn.bundle` and `"China Mobile"`
+/// on stock `9B206` where `46007` falls back to `Unknown.bundle`).
+pub fn known_carrier_names(carrier: &str) -> Option<(&'static str, &'static str)> {
+    match carrier {
+        "46000" | "46002" | "46007" => Some(("China Mobile", "中国移动")),
+        "46001" | "46006" => Some(("CHN-UNICOM", "中国联通")),
+        "46003" | "46005" => Some(("China Telecom", "中国电信")),
+        "310410" | "310150" | "310170" | "310380" | "310980" | "311180" => Some(("at&t", "AT&T")),
+        "310260" => Some(("T-Mobile", "T-Mobile")),
+        "311480" => Some(("Verizon", "Verizon")),
+        _ => None,
+    }
+}
+
 impl Sim {
     fn plmn(&self) -> (u16, u16) {
         let mcc = self.carrier[..3].parse().unwrap_or(0);
         let mnc = self.carrier[3..].parse().unwrap_or(0);
         (mcc, mnc)
     }
-    /// QMI NAS_GET_SERVING_SYSTEM / SERVING_SYSTEM indication TLVs:
-    /// registered on the home network, CS and PS attached, one UMTS radio
-    /// interface, not roaming, with the current PLMN and cell identity. The
-    /// network description is left empty so the carrier bundle names the
-    /// network.
-    fn serving_system(&self) -> Vec<u8> {
-        let (mcc, mnc) = self.plmn();
-        let mut out = Vec::new();
-        // Registration state 1 = registered, CS and PS attached, selected
-        // network 2 = 3GPP, one radio interface (UMTS); roaming indicator
-        // 0 = off (10B329 maps byte 1 of TLV 0x10 onto QMI_NAS_ROAMING).
-        tlv(&mut out, 1, &[1, 1, 1, 2, 1, RADIO_UMTS]);
-        tlv(&mut out, 0x10, &[1]);
-        tlv(&mut out, 0x11, &[3, 5, 3, 4]);
-        let mut plmn = mcc.to_le_bytes().to_vec();
-        plmn.extend(mnc.to_le_bytes());
-        plmn.push(0);
-        tlv(&mut out, 0x12, &plmn);
-        tlv(&mut out, 0x1d, &HOME_LAC.to_le_bytes());
-        tlv(&mut out, 0x1e, &HOME_CID.to_le_bytes());
+    pub fn mnc_len(&self) -> u8 {
+        self.carrier.len().saturating_sub(3).clamp(2, 3) as u8
+    }
+    pub fn qmi_network_desc(&self) -> Option<&'static str> {
+        known_carrier_names(&self.carrier).map(|(desc, _)| desc)
+    }
+    /// 3GPP TS 31.102 EF.AD (0x6FAD): 4 bytes `[UE_mode, add1, add2, mnc_len]`.
+    pub fn ef_ad(&self) -> Vec<u8> {
+        vec![0x00, 0x00, 0x00, self.mnc_len()]
+    }
+    /// 3GPP TS 31.102 EF.SPN (0x6F46): 17 bytes (`display_condition` + 16-byte
+    /// 0xFF-padded ASCII/GSM name).
+    pub fn ef_spn(&self) -> Vec<u8> {
+        let mut out = vec![0xffu8; 17];
+        out[0] = 0x00;
+        if let Some(name) = self.qmi_network_desc() {
+            let bytes = name.as_bytes();
+            let take = bytes.len().min(16);
+            out[1..1 + take].copy_from_slice(&bytes[..take]);
+        }
         out
     }
-    /// QMI NAS_GET_HOME_NETWORK TLVs: the card's own network, named after
-    /// its MCC + MNC as iOS names an unnamed carrier bundle.
-    fn home_network(&self) -> Vec<u8> {
+    /// QMI NAS_GET_SERVING_SYSTEM / SERVING_SYSTEM indication TLVs:
+    /// registered on the home network, CS and PS attached, one UMTS radio
+    /// interface, not roaming, with the current PLMN and cell identity.
+    fn serving_system_with_desc(&self, network_desc: Option<&str>) -> Vec<u8> {
+        self.serving_system_with_profile_inner(network_desc, &crate::baseband::BasebandRuntime::default())
+    }
+    fn serving_system_with_profile_inner(
+        &self,
+        network_desc: Option<&str>,
+        profile: &crate::baseband::BasebandRuntime,
+    ) -> Vec<u8> {
+        use crate::baseband::RegistrationState;
+        let mut out = Vec::new();
+        if !profile.is_camped(true) {
+            let reg_state = match profile.registration {
+                RegistrationState::Searching => 2u8,
+                _ => 0u8,
+            };
+            tlv(&mut out, 1, &[reg_state, 2, 2, 0, 0]);
+            return out;
+        }
+        let (mcc, mnc) = self.plmn();
+        let ps_attach = if profile.ps_attached(true) { 1u8 } else { 2u8 };
+        let selected_network = profile.rat.qmi_selected_network();
+        let radio_if = profile.rat.qmi_radio_if();
+        let roaming_ind = if profile.is_roaming() { 0u8 } else { 1u8 };
+        // Registration state 1 = registered, CS attached, PS attached when data enabled
+        // (and data roaming allowed if roaming), selected network (2=3GPP, 1=3GPP2),
+        // one radio interface; TLV 0x10 roaming indicator: 1 = off (home), 0 = on (roaming).
+        tlv(&mut out, 1, &[1, 1, ps_attach, selected_network, 1, radio_if]);
+        tlv(&mut out, 0x10, &[roaming_ind]);
+        if profile.ps_attached(true) {
+            tlv(&mut out, 0x11, profile.rat.qmi_data_caps());
+        } else {
+            tlv(&mut out, 0x11, &[0]);
+        }
+        let mut plmn = mcc.to_le_bytes().to_vec();
+        plmn.extend(mnc.to_le_bytes());
+        if let Some(desc) = network_desc {
+            let bytes = desc.as_bytes();
+            let len = bytes.len().min(255);
+            plmn.push(len as u8);
+            plmn.extend_from_slice(&bytes[..len]);
+        } else {
+            plmn.push(0);
+        }
+        tlv(&mut out, 0x12, &plmn);
+        if profile.is_roaming() {
+            tlv(&mut out, 0x15, &[1, radio_if, 0]);
+            tlv(&mut out, 0x16, &[0]);
+        }
+        tlv(&mut out, 0x1d, &profile.signal.lac.to_le_bytes());
+        tlv(&mut out, 0x1e, &profile.signal.cell_id.to_le_bytes());
+        out
+    }
+    fn serving_system(&self) -> Vec<u8> {
+        self.serving_system_with_desc(None)
+    }
+    fn serving_system_for_build(&self, build: &str) -> Vec<u8> {
+        self.serving_system_for_build_with_profile(build, &crate::baseband::BasebandRuntime::default())
+    }
+    fn serving_system_for_build_with_profile(
+        &self,
+        build: &str,
+        profile: &crate::baseband::BasebandRuntime,
+    ) -> Vec<u8> {
+        let desc = if build == "9B206" {
+            profile.effective_long_name(self.qmi_network_desc())
+        } else if profile.has_custom_names() {
+            profile.effective_long_name(None)
+        } else {
+            None
+        };
+        self.serving_system_with_profile_inner(desc, profile)
+    }
+    /// QMI NAS_GET_HOME_NETWORK TLVs: the card's own network.
+    fn home_network_with_desc(&self, network_desc: Option<&str>) -> Vec<u8> {
         let (mcc, mnc) = self.plmn();
         let mut out = Vec::new();
         let mut network = mcc.to_le_bytes().to_vec();
         network.extend(mnc.to_le_bytes());
-        network.push(0);
+        if let Some(desc) = network_desc {
+            let bytes = desc.as_bytes();
+            let len = bytes.len().min(255);
+            network.push(len as u8);
+            network.extend_from_slice(&bytes[..len]);
+        } else {
+            network.push(0);
+        }
         tlv(&mut out, 0x01, &network);
-        tlv(&mut out, 0x12, &[1, u8::from(mnc >= 100)]);
+        // Preserves 3-digit MNCs with leading zeros (e.g. "004" -> mnc_len == 3 -> pcs_digit = 1).
+        tlv(&mut out, 0x12, &[1, u8::from(self.mnc_len() == 3)]);
         out
     }
-    /// QMI NAS_GET_SYS_INFO / SYSTEM_INFO indication TLVs: WCDMA service
-    /// available on the home PLMN. The MNC field is three characters; a
-    /// two-digit code ends with 0xff (QMI nas_wcdma_sys_info_type_v01;
-    /// CommCenter 10A405 0x1bcbc4 checks mnc[2] == 0xff).
-    fn system_info(&self) -> Vec<u8> {
-        let (mcc, _) = self.plmn();
+    fn home_network(&self) -> Vec<u8> {
+        self.home_network_with_desc(None)
+    }
+    fn home_network_for_build(&self, build: &str) -> Vec<u8> {
+        self.home_network_for_build_with_profile(build, &crate::baseband::BasebandRuntime::default())
+    }
+    fn home_network_for_build_with_profile(
+        &self,
+        build: &str,
+        profile: &crate::baseband::BasebandRuntime,
+    ) -> Vec<u8> {
+        let desc = if build == "9B206" {
+            profile.effective_long_name(self.qmi_network_desc())
+        } else if profile.has_custom_names() {
+            profile.effective_long_name(None)
+        } else {
+            None
+        };
+        self.home_network_with_desc(desc)
+    }
+    /// QMI_NAS_GET_OPERATOR_NAME_DATA (0x03/0x0039) response TLVs for 9B206
+    /// (`EURQMIGSMController::handleNASGetOperatorNameDataResp`):
+    /// TLV 0x10 `ServiceProviderName = { u8 display_condition, u8 len, bytes }`.
+    fn operator_name_data(&self) -> Vec<u8> {
+        self.operator_name_data_with_profile(&crate::baseband::BasebandRuntime::default())
+    }
+    fn operator_name_data_with_profile(&self, profile: &crate::baseband::BasebandRuntime) -> Vec<u8> {
         let mut out = Vec::new();
-        tlv(&mut out, 0x13, &[2, 2, 1]);
-        let mut wcdma = vec![1, 3, 1, 3, 1, 0, 1, 0, 1];
-        wcdma.extend(HOME_LAC.to_le_bytes());
-        wcdma.push(1);
-        wcdma.extend(HOME_CID.to_le_bytes());
-        wcdma.extend([0, 0, 0, 1]);
-        wcdma.extend(format!("{mcc:03}").bytes());
-        let mnc = &self.carrier[3..];
-        let mut field = [0xffu8; 3];
-        field[..mnc.len()].copy_from_slice(mnc.as_bytes());
-        wcdma.extend(field);
-        // hs_call_status_valid/status (2B) + hs_ind_valid/ind (2B) + psc_valid/psc (3B)
-        // -> 26 + 7 = 33 bytes total (QMI nas_wcdma_sys_info_type_v01).
-        // iOS 6 CommCenter (10A405 0x1dbcc8..0x1dbf40) requires remaining == 0 after
-        // these 33 bytes or clears boost::optional::m_initialized and drops TLV 0x18.
-        wcdma.extend([0; 7]);
-        tlv(&mut out, 0x18, &wcdma);
+        if let Some(name) = profile.effective_spn(self.qmi_network_desc()) {
+            let bytes = name.as_bytes();
+            let len = bytes.len().min(255);
+            let mut spn = Vec::with_capacity(2 + len);
+            spn.push(0x00); // display_condition: display SPN on home PLMN
+            spn.push(len as u8);
+            spn.extend_from_slice(&bytes[..len]);
+            tlv(&mut out, 0x10, &spn);
+        }
+        out
+    }
+    pub fn ef_spn_with_profile(&self, profile: &crate::baseband::BasebandRuntime) -> Vec<u8> {
+        let mut out = vec![0xffu8; 17];
+        out[0] = 0x00;
+        if let Some(name) = profile.effective_spn(self.qmi_network_desc()) {
+            let bytes = name.as_bytes();
+            let take = bytes.len().min(16);
+            out[1..1 + take].copy_from_slice(&bytes[..take]);
+        }
+        out
+    }
+    /// QMI NAS_GET_SYS_INFO / SYSTEM_INFO indication TLVs: service status and
+    /// RAT-specific system info on the home/roaming PLMN. The MNC field is three
+    /// ASCII characters; a two-digit code ends with `0xff` (preserving leading zeros
+    /// for both 2-digit and 3-digit MNCs).
+    fn system_info(&self) -> Vec<u8> {
+        self.system_info_with_profile(&crate::baseband::BasebandRuntime::default())
+    }
+    fn system_info_with_profile(&self, profile: &crate::baseband::BasebandRuntime) -> Vec<u8> {
+        use crate::baseband::RadioAccessTech;
+        let mut out = Vec::new();
+        if !profile.is_camped(true) {
+            match profile.rat {
+                RadioAccessTech::Gsm | RadioAccessTech::Gprs | RadioAccessTech::Edge => {
+                    tlv(&mut out, 0x12, &[0, 0, 0]);
+                }
+                RadioAccessTech::Umts | RadioAccessTech::Hspa => {
+                    tlv(&mut out, 0x13, &[0, 0, 0]);
+                }
+                RadioAccessTech::Lte => {
+                    tlv(&mut out, 0x14, &[0, 0, 0]);
+                }
+                RadioAccessTech::Cdma => {
+                    tlv(&mut out, 0x10, &[0, 0]);
+                }
+            }
+            return out;
+        }
+        let mcc_str = &self.carrier[..3];
+        let mnc_str = &self.carrier[3..];
+        let mut mnc_field = [0xffu8; 3];
+        mnc_field[..mnc_str.len()].copy_from_slice(mnc_str.as_bytes());
+        let srv_domain = if profile.ps_attached(true) { 3u8 } else { 1u8 };
+        let roam_status = u8::from(profile.is_roaming());
+        match profile.rat {
+            RadioAccessTech::Umts | RadioAccessTech::Hspa => {
+                tlv(&mut out, 0x13, &[2, 2, 1]);
+                let mut wcdma = vec![1, srv_domain, 1, 3, 1, roam_status, 1, 0, 1];
+                wcdma.extend(profile.signal.lac.to_le_bytes());
+                wcdma.push(1);
+                wcdma.extend(profile.signal.cell_id.to_le_bytes());
+                wcdma.extend([0, 0, 0, 1]);
+                wcdma.extend(mcc_str.as_bytes());
+                wcdma.extend(mnc_field);
+                // hs_call_status_valid/status (2B) + hs_ind_valid/ind (2B) + psc_valid/psc (3B)
+                // -> 26 + 7 = 33 bytes total (QMI nas_wcdma_sys_info_type_v01).
+                if profile.rat == RadioAccessTech::Hspa {
+                    wcdma.extend([0, 0, 1, 3, 0, 0, 0]);
+                } else {
+                    wcdma.extend([0; 7]);
+                }
+                tlv(&mut out, 0x18, &wcdma);
+            }
+            RadioAccessTech::Gsm | RadioAccessTech::Gprs | RadioAccessTech::Edge => {
+                tlv(&mut out, 0x12, &[2, 2, 1]);
+                let mut gsm = vec![1, srv_domain, 1, 3, 1, roam_status, 1, 0, 1];
+                gsm.extend(profile.signal.lac.to_le_bytes());
+                gsm.push(1);
+                gsm.extend(profile.signal.cell_id.to_le_bytes());
+                gsm.extend([0, 0, 0, 1]);
+                gsm.extend(mcc_str.as_bytes());
+                gsm.extend(mnc_field);
+                let egprs = u8::from(profile.rat == RadioAccessTech::Edge);
+                // egprs_supp_valid/supp (2B) + dtm_supp_valid/supp (2B) -> 30 bytes
+                gsm.extend([1, egprs, 0, 0]);
+                tlv(&mut out, 0x17, &gsm);
+            }
+            RadioAccessTech::Cdma => {
+                tlv(&mut out, 0x10, &[2, 1]);
+                let mut cdma = Vec::with_capacity(42);
+                cdma.extend([1, srv_domain]);
+                cdma.extend([1, 3]);
+                cdma.extend([1, if profile.is_roaming() { 0 } else { 1 }]);
+                cdma.extend([1, 0]);
+                cdma.extend([1, 1]);
+                cdma.extend([1, 6]);
+                cdma.extend([1, 6]);
+                cdma.extend([1, 0]);
+                cdma.push(1);
+                cdma.extend(100u16.to_le_bytes());
+                cdma.extend(1u16.to_le_bytes());
+                cdma.push(1);
+                cdma.extend((profile.signal.cell_id as u16).to_le_bytes());
+                cdma.extend(0i32.to_le_bytes());
+                cdma.extend(0i32.to_le_bytes());
+                cdma.push(1);
+                cdma.extend(0u16.to_le_bytes());
+                cdma.push(1);
+                cdma.extend(mcc_str.as_bytes());
+                let mnc_3 = if mnc_str.len() == 2 {
+                    format!("0{mnc_str}")
+                } else {
+                    mnc_str.to_owned()
+                };
+                cdma.extend(mnc_3.as_bytes());
+                tlv(&mut out, 0x15, &cdma);
+            }
+            RadioAccessTech::Lte => {
+                tlv(&mut out, 0x14, &[2, 2, 1]);
+                let mut lte = vec![1, srv_domain, 1, 3, 1, roam_status, 1, 0, 1];
+                lte.extend(profile.signal.lac.to_le_bytes());
+                lte.push(1);
+                lte.extend(profile.signal.cell_id.to_le_bytes());
+                lte.extend([0, 0, 0, 1]);
+                lte.extend(mcc_str.as_bytes());
+                lte.extend(mnc_field);
+                // tac_valid(1) + tac(2) -> 26 + 3 = 29 bytes exact (QMI nas_lte_sys_info_type_v01).
+                // CommCenter requires remaining == 0 on TLV 0x19; IMS voice support is separate TLV 0x1e.
+                lte.push(1);
+                lte.extend(profile.signal.lac.to_le_bytes());
+                tlv(&mut out, 0x19, &lte);
+            }
+        }
         out
     }
     /// QMI NAS_CURRENT_PLMN_NAME_IND (0x0061) TLVs (0x11 SPN, 0x12 short,
-    /// 0x13 long). Leaving the names empty matches `serving_system()`'s empty
-    /// network description so iOS 6 CommCenter (`0x1bc3c4 -> 0x1bc6ec -> 0x1bc7ba`)
-    /// composes the MCC/MNC operator name and lets the Carrier Bundle display it.
+    /// 0x13 long). Leaving the names empty when no custom name is configured
+    /// lets iOS 6 CommCenter compose the MCC/MNC operator name and lets the
+    /// Carrier Bundle display localized names natively.
     pub(crate) fn current_plmn_name(&self) -> Vec<u8> {
+        self.current_plmn_name_with_profile(&crate::baseband::BasebandRuntime::default())
+    }
+    pub(crate) fn current_plmn_name_with_profile(
+        &self,
+        profile: &crate::baseband::BasebandRuntime,
+    ) -> Vec<u8> {
         let mut out = Vec::new();
-        tlv(&mut out, 0x11, &[0, 0]);
-        tlv(&mut out, 0x12, &[0, 0, 0, 0]);
-        tlv(&mut out, 0x13, &[0, 0, 0, 0]);
+        if !profile.has_custom_names() {
+            tlv(&mut out, 0x11, &[0, 0]);
+            tlv(&mut out, 0x12, &[0, 0, 0, 0]);
+            tlv(&mut out, 0x13, &[0, 0, 0, 0]);
+            return out;
+        }
+        let ucs2_bytes = |s: &str| -> Vec<u8> {
+            let mut b = Vec::with_capacity(s.len() * 2);
+            for u in s.encode_utf16() {
+                b.extend(u.to_be_bytes());
+            }
+            b.truncate(240);
+            b
+        };
+        let spn_raw = profile.effective_spn(None).map(ucs2_bytes).unwrap_or_default();
+        let mut spn = Vec::with_capacity(2 + spn_raw.len());
+        spn.push(u8::from(!spn_raw.is_empty())); // 1 = UCS2
+        spn.push(spn_raw.len() as u8);
+        spn.extend_from_slice(&spn_raw);
+        tlv(&mut out, 0x11, &spn);
+
+        let short_raw = profile.effective_short_name(None).map(ucs2_bytes).unwrap_or_default();
+        let mut short_v = Vec::with_capacity(4 + short_raw.len());
+        short_v.extend([u8::from(!short_raw.is_empty()), 0, 0, short_raw.len() as u8]);
+        short_v.extend_from_slice(&short_raw);
+        tlv(&mut out, 0x12, &short_v);
+
+        let long_raw = profile.effective_long_name(None).map(ucs2_bytes).unwrap_or_default();
+        let mut long_v = Vec::with_capacity(4 + long_raw.len());
+        long_v.extend([u8::from(!long_raw.is_empty()), 0, 0, long_raw.len() as u8]);
+        long_v.extend_from_slice(&long_raw);
+        tlv(&mut out, 0x13, &long_v);
         out
     }
 }
-/// QMI NAS_GET_SIGNAL_STRENGTH TLVs: one UMTS measurement. The stock
-/// TLVs (0x01 strength, 0x10 list) come first; 10B329 CommCenter's
-/// handleNASGetSignalStrengthResp ignores them and reads Apple's TLV
-/// 0x11 RssiList (u16 count, then {u8 |rssi| in dBm, u8 radio} per item;
-/// decoded at 0x41647C/0x416514 as value = -rssi), 0x12 EcioListItem
-/// and 0xa0 LinkQuality. Without 0x11 every Inputs object keeps the
-/// default -113 dBm and the status bar stays at "no signal" (measured
-/// r29-r33: the model getter returned 0xffffff8f on every SpringBoard
-/// query; with 0x11 and radio_if 4 the model reads -57 and the bars are
-/// drawn, r56).
 fn signal_strength() -> Vec<u8> {
+    signal_strength_with_profile(&crate::baseband::BasebandRuntime::default())
+}
+fn signal_strength_with_profile(profile: &crate::baseband::BasebandRuntime) -> Vec<u8> {
+    let radio_if = profile.rat.qmi_radio_if();
+    let rssi = profile.signal.rssi_dbm;
+    let ecio_half = profile.signal.qmi_ecio_half_db();
     let mut out = Vec::new();
-    tlv(&mut out, 1, &[SIGNAL_RSSI as u8, RADIO_UMTS]);
-    tlv(&mut out, 0x10, &[1, 0, SIGNAL_RSSI as u8, RADIO_UMTS]);
-    tlv(&mut out, 0x11, &[1, 0, SIGNAL_RSSI.unsigned_abs(), RADIO_UMTS]);
-    // TLV 0x12 EcioList (u16 count, then {u8 |ecio*2|, u8 radio_if}; decoded as
-    // -0.5 * u8 at 10A405 0x40ead4 / 0x40dbc0). iPhone 5 UMTS signal bars use
-    // RSCP = RSSI + EcIo.
-    tlv(&mut out, 0x12, &[1, 0, SIGNAL_ECIO.unsigned_abs() as u8, RADIO_UMTS]);
+    tlv(&mut out, 1, &[rssi as u8, radio_if]);
+    tlv(&mut out, 0x10, &[1, 0, rssi as u8, radio_if]);
+    tlv(&mut out, 0x11, &[1, 0, rssi.unsigned_abs(), radio_if]);
+    tlv(&mut out, 0x12, &[1, 0, ecio_half.unsigned_abs() as u8, radio_if]);
     out
 }
-/// QMI NAS_GET_SIGNAL_INFO / SIGNAL_INFO indication TLV 0x13.
+/// QMI NAS_GET_SIGNAL_INFO / SIGNAL_INFO indication TLVs by RAT.
 fn signal_info() -> Vec<u8> {
+    signal_info_with_profile(&crate::baseband::BasebandRuntime::default())
+}
+fn signal_info_with_profile(profile: &crate::baseband::BasebandRuntime) -> Vec<u8> {
+    use crate::baseband::RadioAccessTech;
+    let rssi = profile.signal.rssi_dbm;
+    let ecio_half = profile.signal.qmi_ecio_half_db();
     let mut out = Vec::new();
-    tlv(&mut out, 0x13, &[SIGNAL_RSSI as u8, SIGNAL_ECIO as u8, (SIGNAL_ECIO >> 8) as u8]);
+    match profile.rat {
+        RadioAccessTech::Cdma => {
+            tlv(&mut out, 0x10, &[rssi as u8, ecio_half as u8, (ecio_half >> 8) as u8]);
+        }
+        RadioAccessTech::Gsm | RadioAccessTech::Gprs | RadioAccessTech::Edge => {
+            tlv(&mut out, 0x12, &[rssi as u8]);
+        }
+        RadioAccessTech::Umts | RadioAccessTech::Hspa => {
+            tlv(&mut out, 0x13, &[rssi as u8, ecio_half as u8, (ecio_half >> 8) as u8]);
+        }
+        RadioAccessTech::Lte => {
+            // TLV 0x14 LTE signal info: { i8 rssi, i8 rsrq, i16 rsrp, i16 snr }
+            let rsrq: i8 = (profile.signal.ecio_db).clamp(-20, -3);
+            let rsrp: i16 = i16::from(profile.signal.rscp_dbm).clamp(-140, -44);
+            let snr: i16 = ((i16::from(profile.signal.bars) * 40) - 20).clamp(-200, 300);
+            let [rsrp_lo, rsrp_hi] = rsrp.to_le_bytes();
+            let [snr_lo, snr_hi] = snr.to_le_bytes();
+            tlv(&mut out, 0x14, &[rssi as u8, rsrq as u8, rsrp_lo, rsrp_hi, snr_lo, snr_hi]);
+        }
+    }
     out
 }
 /// A QMI indication for the client that sent the request, on its own QMUX
@@ -742,25 +1032,218 @@ fn indication(packet: &[u8], service: u8, msg: u16, body: &[u8]) -> Vec<u8> {
     frame
 }
 
-// The card a launch presents: the active donor dump's, else the experiment's
-// synthetic card when ALUMINA_SIM_PRESENT is set, else no card.
+// The card and baseband profile a launch presents.
 static SIM: std::sync::Mutex<Option<Sim>> = std::sync::Mutex::new(None);
+static PROFILE: std::sync::LazyLock<std::sync::Mutex<crate::baseband::BasebandRuntime>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(crate::baseband::BasebandRuntime::default()));
 pub fn set_sim(sim: Option<Sim>) {
     *SIM.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = sim;
 }
-/// The card a real-identity launch presents: the one its donor dump
-/// describes in `records`, else the synthetic test card on `carrier` when
-/// the dump has no commcenter.plist (older exports), else none for a
+pub fn set_profile(profile: crate::baseband::BasebandRuntime) {
+    *PROFILE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = profile;
+}
+pub fn active_profile() -> crate::baseband::BasebandRuntime {
+    PROFILE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+pub fn active_sim() -> Option<Sim> {
+    sim_card()
+}
+pub fn sim_is_present() -> bool {
+    sim_card().is_some()
+}
+/// Explains where the effective SIM presented at launch came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimSource {
+    /// Loaded read-only from Donor `records/.../com.apple.commcenter.plist`.
+    DonorExport,
+    /// Explicitly overridden with the configured Virtual/Test SIM (Donor records untouched).
+    TestOverride,
+    /// Explicitly configured custom SIM MCC/MNC & operator names (Donor records untouched).
+    Custom,
+    /// Donor profile has no valid exported `com.apple.commcenter.plist`, so fell back to Test SIM.
+    TestFallback,
+    /// Launch presents no SIM (e.g. Virtual Hactivation default or SIM state = NotInserted).
+    Absent,
+}
+
+impl SimSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DonorExport => "donor_export",
+            Self::TestOverride => "test_override",
+            Self::Custom => "custom",
+            Self::TestFallback => "test_fallback",
+            Self::Absent => "absent",
+        }
+    }
+}
+
+/// Complete, read-only SIM resolution result shared by launch and UI display.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedSim {
+    pub sim: Option<Sim>,
+    pub source: SimSource,
+    pub mode: crate::settings::SimSourceMode,
+    pub donor_carrier: Option<String>,
+    pub configured_carrier: String,
+}
+
+/// Read-only inspection of a Donor profile's exported SIM (`com.apple.commcenter.plist`).
+pub fn inspect_donor_sim(records: Option<&std::path::Path>) -> Option<Sim> {
+    let records = records?;
+    std::fs::read(records.join("private/var/root/Library/Lockdown/com.apple.commcenter.plist"))
+        .ok()
+        .and_then(|bytes| Sim::from_commcenter_plist(&bytes).ok())
+}
+
+/// Resolve the effective SIM, its source, and the Donor/configured carrier codes
+/// strictly read-only. Never modifies any file inside `records`.
+pub fn resolve_sim_for_launch(
+    real_identity: bool,
+    records: Option<&std::path::Path>,
+    mode: crate::settings::SimSourceMode,
+    carrier: &str,
+) -> ResolvedSim {
+    let configured_carrier = if crate::settings::valid_sim_carrier(carrier) {
+        carrier.to_owned()
+    } else {
+        crate::settings::DEFAULT_SIM_CARRIER.to_owned()
+    };
+    let donor_sim = inspect_donor_sim(records);
+    let donor_carrier = donor_sim.as_ref().map(|s| s.carrier.clone());
+    if !real_identity {
+        return ResolvedSim {
+            sim: None,
+            source: SimSource::Absent,
+            mode,
+            donor_carrier,
+            configured_carrier,
+        };
+    }
+    match mode {
+        crate::settings::SimSourceMode::TestOverride => ResolvedSim {
+            sim: Some(Sim::synthetic(&configured_carrier)),
+            source: SimSource::TestOverride,
+            mode,
+            donor_carrier,
+            configured_carrier,
+        },
+        crate::settings::SimSourceMode::Auto => {
+            if let Some(sim) = donor_sim {
+                ResolvedSim {
+                    sim: Some(sim),
+                    source: SimSource::DonorExport,
+                    mode,
+                    donor_carrier,
+                    configured_carrier,
+                }
+            } else {
+                ResolvedSim {
+                    sim: Some(Sim::synthetic(&configured_carrier)),
+                    source: SimSource::TestFallback,
+                    mode,
+                    donor_carrier,
+                    configured_carrier,
+                }
+            }
+        }
+    }
+}
+
+/// Resolve the effective SIM using the full Item 05 `BasebandConfig`,
+/// honoring `SimCardSource` (`Donor` / `Virtual` / `Custom`), `SimCardState`
+/// (`Inserted` / `NotInserted` / `PinLocked`), and read-only Donor records.
+pub fn resolve_sim_for_baseband(
+    default_has_card: bool,
+    records: Option<&std::path::Path>,
+    config: &crate::baseband::BasebandConfig,
+) -> ResolvedSim {
+    let plmn = config.carrier.plmn();
+    let configured_carrier = if crate::settings::valid_sim_carrier(&plmn) {
+        plmn
+    } else {
+        crate::settings::DEFAULT_SIM_CARRIER.to_owned()
+    };
+    let legacy_mode = match config.sim_source {
+        crate::baseband::SimCardSource::Donor => crate::settings::SimSourceMode::Auto,
+        crate::baseband::SimCardSource::Virtual | crate::baseband::SimCardSource::Custom => {
+            crate::settings::SimSourceMode::TestOverride
+        }
+    };
+    let donor_sim = inspect_donor_sim(records);
+    let donor_carrier = donor_sim.as_ref().map(|s| s.carrier.clone());
+
+    if config.sim_state == crate::baseband::SimCardState::NotInserted {
+        return ResolvedSim {
+            sim: None,
+            source: SimSource::Absent,
+            mode: legacy_mode,
+            donor_carrier,
+            configured_carrier,
+        };
+    }
+
+    match config.sim_source {
+        crate::baseband::SimCardSource::Donor => {
+            if !default_has_card {
+                return ResolvedSim {
+                    sim: None,
+                    source: SimSource::Absent,
+                    mode: legacy_mode,
+                    donor_carrier,
+                    configured_carrier,
+                };
+            }
+            if let Some(sim) = donor_sim {
+                ResolvedSim {
+                    sim: Some(sim),
+                    source: SimSource::DonorExport,
+                    mode: legacy_mode,
+                    donor_carrier,
+                    configured_carrier,
+                }
+            } else {
+                ResolvedSim {
+                    sim: Some(Sim::synthetic(&configured_carrier)),
+                    source: SimSource::TestFallback,
+                    mode: legacy_mode,
+                    donor_carrier,
+                    configured_carrier,
+                }
+            }
+        }
+        crate::baseband::SimCardSource::Virtual => ResolvedSim {
+            sim: Some(Sim::synthetic(&configured_carrier)),
+            source: SimSource::TestOverride,
+            mode: legacy_mode,
+            donor_carrier,
+            configured_carrier,
+        },
+        crate::baseband::SimCardSource::Custom => ResolvedSim {
+            sim: Some(Sim::synthetic(&configured_carrier)),
+            source: SimSource::Custom,
+            mode: legacy_mode,
+            donor_carrier,
+            configured_carrier,
+        },
+    }
+}
+
+/// The card a real-identity launch presents in default `Auto` mode: the one its
+/// donor dump describes in `records`, else the synthetic test card on `carrier`
+/// when the dump has no commcenter.plist (older exports), else none for a
 /// virtual identity.
 pub fn sim_for_launch(real_identity: bool, records: Option<std::path::PathBuf>, carrier: &str) -> Option<Sim> {
-    if !real_identity {
-        return None;
-    }
-    let from_dump = records.as_ref().and_then(|records| {
-        std::fs::read(records.join("private/var/root/Library/Lockdown/com.apple.commcenter.plist")).ok()
-            .and_then(|bytes| Sim::from_commcenter_plist(&bytes).ok())
-    });
-    Some(from_dump.unwrap_or_else(|| Sim::synthetic(carrier)))
+    resolve_sim_for_launch(
+        real_identity,
+        records.as_deref(),
+        crate::settings::SimSourceMode::Auto,
+        carrier,
+    )
+    .sim
 }
 fn sim_card() -> Option<Sim> {
     SIM.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
@@ -780,17 +1263,29 @@ fn sim_card() -> Option<Sim> {
 // ready!" aggregation also requires the UIM file-status keys, which is what
 // the experiment is meant to observe next.
 fn card_status(sim_present: bool) -> Vec<u8> {
-    if sim_present {
-        Vec::from([
+    card_status_for_state(sim_present, crate::baseband::SimCardState::Inserted)
+}
+fn card_status_for_state(sim_present: bool, sim_state: crate::baseband::SimCardState) -> Vec<u8> {
+    use crate::baseband::SimCardState;
+    if !sim_present || sim_state == SimCardState::NotInserted {
+        let mut status = vec![0xff; 8]; // No provisioning application is selected.
+        status.extend([1, 0, 0, 0, 0, 0, 0]); // One empty slot, zero applications.
+        return status;
+    }
+    match sim_state {
+        SimCardState::Inserted => Vec::from([
             0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, // GW 0/0; 1x and secondary invalid.
             0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, // One present slot, one application.
             0x02, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, // USIM, READY, no personalization, no AID.
             0x00, 0x03, 0x03, 0x0a, 0x03, 0x03, 0x0a, // UPIN off; PIN1/PIN2 disabled.
-        ])
-    } else {
-        let mut status = vec![0xff; 8]; // No provisioning application is selected.
-        status.extend([1, 0, 0, 0, 0, 0, 0]); // One empty slot, zero applications.
-        status
+        ]),
+        SimCardState::PinLocked => Vec::from([
+            0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, // GW 0/0 selected.
+            0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, // One present slot, one application.
+            0x02, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, // USIM, PIN1_OR_UPIN_REQ (0x02).
+            0x00, 0x01, 0x03, 0x0a, 0x03, 0x03, 0x0a, // UPIN off; PIN1 enabled-not-verified (3 retries).
+        ]),
+        SimCardState::NotInserted => unreachable!(),
     }
 }
 static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -813,6 +1308,24 @@ fn uim_file(file_id: u16, sim: Option<&Sim>) -> Vec<u8> {
         (_, Some(_)) => vec![0, 0],
         (_, None) => Vec::new(),
     }
+}
+fn uim_file_for_build_with_profile(
+    file_id: u16,
+    sim: Option<&Sim>,
+    build: &str,
+    profile: &crate::baseband::BasebandRuntime,
+) -> Vec<u8> {
+    if let Some(sim) = sim {
+        let use_rich_ef = build == "9B206" || sim.mnc_len() == 3 || profile.has_custom_names();
+        if use_rich_ef {
+            match file_id {
+                0x6fad => return sim.ef_ad(),                      // EF.AD (MNC length: 2 or 3)
+                0x6f46 => return sim.ef_spn_with_profile(profile), // EF.SPN
+                _ => {}
+            }
+        }
+    }
+    uim_file(file_id, sim)
 }
 // QMI_UIM_GET_FILE_ATTRIBUTES reply TLV 0x11 as 10B329 parses it in
 // sub_344F98/sub_344FFC/sub_345064: file_size:u16, file_id:u16,
@@ -876,6 +1389,15 @@ pub struct Qmi {
     // on the next scheduler pass, so the guest sees it arrive after the
     // control write that produced it has completed.
     indications: std::collections::VecDeque<(u8, Vec<u8>)>,
+    // One-time negotiation log bitmask (bit 0=0x24, 1=0x4d/0x4e, 2=0x34, 3=0x4f/0x51)
+    // so live Guest logs record actual negotiated QMI NAS RAT/data-cap replies once.
+    logged_nas_mask: u8,
+    // Active QMI VOICE (service 9) and WMS (service 5) client registrations `(interface, client_id)`
+    // used to push unsolicited local inter-instance calls and SMS into CommCenter.
+    voice_clients: Vec<(u8, u8)>,
+    wms_clients: Vec<(u8, u8)>,
+    next_wms_txid: u32,
+    next_wms_msg_id: u16,
 }
 const SERVICES: &[u8] = &[
     0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 0xe0, 0xe1, 0xe2, 0xe4,
@@ -890,7 +1412,8 @@ fn tlv(out: &mut Vec<u8>, kind: u8, value: &[u8]) {
 impl Qmi {
     pub fn respond(&mut self, interface: u8, packet: &[u8], build: &str) -> Option<Vec<u8>> {
         let sim = sim_card();
-        self.respond_with(interface, packet, build, sim.as_ref())
+        let profile = active_profile();
+        self.respond_with_profile(interface, packet, build, sim.as_ref(), &profile)
     }
 
     fn respond_with(
@@ -900,7 +1423,21 @@ impl Qmi {
         build: &str,
         sim: Option<&Sim>,
     ) -> Option<Vec<u8>> {
-        let sim_present = sim.is_some();
+        self.respond_with_profile(interface, packet, build, sim, &crate::baseband::BasebandRuntime::default())
+    }
+
+    pub fn respond_with_profile(
+        &mut self,
+        interface: u8,
+        packet: &[u8],
+        build: &str,
+        sim: Option<&Sim>,
+        profile: &crate::baseband::BasebandRuntime,
+    ) -> Option<Vec<u8>> {
+        use crate::baseband::SimCardState;
+        let sim_present = sim.is_some() && profile.sim_state != SimCardState::NotInserted;
+        let sim_ready = sim.is_some() && profile.sim_state == SimCardState::Inserted;
+        let camped = profile.is_camped(sim.is_some());
         if packet.len() < 12
             || packet[0] != 1
             || packet[3] != 0
@@ -947,6 +1484,8 @@ impl Qmi {
                     self.card_event_masks.retain(|&(link, _), _| link != interface);
                     self.registrations.retain(|&(link, _, _, _, _), _| link != interface);
                     self.ip_families.retain(|&(link, _), _| link != interface);
+                    self.voice_clients.retain(|&(link, _)| link != interface);
+                    self.wms_clients.retain(|&(link, _)| link != interface);
                 } else {
                     *self = Self::default();
                 }
@@ -961,6 +1500,11 @@ impl Qmi {
             (0, 0x22) => match fields.get(&1).copied() {
                 Some(&[s]) if s != 0 && SERVICES.contains(&s) => {
                     if let Some(cid) = (1..=254).find(|&cid| self.clients.insert((interface, s, cid))) {
+                        if s == 9 && !self.voice_clients.contains(&(interface, cid)) {
+                            self.voice_clients.push((interface, cid));
+                        } else if s == 5 && !self.wms_clients.contains(&(interface, cid)) {
+                            self.wms_clients.push((interface, cid));
+                        }
                         tlv(&mut extra, 1, &[s, cid]);
                     } else {
                         error = 5;
@@ -977,6 +1521,12 @@ impl Qmi {
                     }
                     if s == 4 {
                         self.ip_families.remove(&(interface, c));
+                    }
+                    if s == 9 {
+                        self.voice_clients.retain(|&x| x != (interface, c));
+                    }
+                    if s == 5 {
+                        self.wms_clients.retain(|&x| x != (interface, c));
                     }
                     tlv(&mut extra, 1, &[s, c])
                 }
@@ -1053,7 +1603,7 @@ impl Qmi {
                 // length byte) the baseband was activated with. The 0xB003
                 // handler stores it and the activation model only proceeds
                 // past "Activated" when the field is present.
-                if msg == 0xb003 {
+                if msg == 0xb003 && sim_ready {
                     if let Some(sim) = sim {
                         tlv(&mut extra, 0x11, &sim.imsi[1..9]);
                     }
@@ -1061,7 +1611,7 @@ impl Qmi {
             }
             // DMS_UIM_GET_ICCID reads TLV 0x01 as the ASCII digits; the dump
             // has no MSISDN, so that query keeps the empty-slot answer.
-            (2, 0x3c) => match sim {
+            (2, 0x3c) => match sim.filter(|_| sim_present) {
                 Some(sim) => tlv(&mut extra, 1, sim.iccid_digits().as_bytes()),
                 None => error = 102,
             },
@@ -1108,20 +1658,39 @@ impl Qmi {
                 }
                 None => error = 48,
             },
-            // With a card the NAS answers the registration queries of iOS 6
-            // CommCenter with the home network (see Sim's builders). Without a
-            // card the recorded answers stay: not registered, no signal.
-            (3, 0x24 | 0x25 | 0x4d | 0x4f | 0x34) if shares_ios6_answers(build) && sim.is_some() => {
+            // With a ready card, NAS answers registration/network/signal queries
+            // from the active BasebandRuntime profile (Registered, Roaming,
+            // Searching, NoService, RAT, signal & cell, data attach).
+            (3, 0x24 | 0x25 | 0x4d | 0x4f | 0x34) if shares_ios6_answers(build) && sim_ready => {
                 let sim = sim.unwrap();
                 extra.extend(match msg {
-                    0x24 => sim.serving_system(),
-                    0x25 => sim.home_network(),
-                    0x4d => sim.system_info(),
-                    0x4f => signal_info(),
+                    0x24 => {
+                        self.log_nas_negotiated_once(0, "0x0024", profile);
+                        sim.serving_system_for_build_with_profile(build, profile)
+                    }
+                    0x25 => sim.home_network_for_build_with_profile(build, profile),
+                    0x4d => {
+                        self.log_nas_negotiated_once(1, "0x004d", profile);
+                        sim.system_info_with_profile(profile)
+                    }
+                    0x4f => {
+                        if camped {
+                            self.log_nas_negotiated_once(3, "0x004f", profile);
+                            signal_info_with_profile(profile)
+                        } else {
+                            Vec::new()
+                        }
+                    }
                     _ => {
+                        let mode_pref: u16 = match profile.rat {
+                            crate::baseband::RadioAccessTech::Lte => 0x0016, // GSM | UMTS | LTE
+                            crate::baseband::RadioAccessTech::Cdma => 0x0003, // CDMA 1X | HDR
+                            _ => 6,
+                        };
+                        self.log_nas_negotiated_once(2, "0x0034", profile);
                         let mut preference = Vec::new();
                         tlv(&mut preference, 0x10, &[0]);
-                        tlv(&mut preference, 0x11, &6u16.to_le_bytes());
+                        tlv(&mut preference, 0x11, &mode_pref.to_le_bytes());
                         tlv(&mut preference, 0x12, &((1u64 << 25) | (1 << 27) | (1 << 28) | (1 << 32) | (1 << 36) | (1 << 37)).to_le_bytes());
                         tlv(&mut preference, 0x16, &[0]);
                         tlv(&mut preference, 0x18, &3u32.to_le_bytes());
@@ -1129,10 +1698,19 @@ impl Qmi {
                     }
                 });
             }
+            // QMI_NAS_GET_OPERATOR_NAME_DATA (0x03/0x0039): 9B206 CommCenter's
+            // EURQMIGSMController::handleNASGetOperatorNameDataResp parses TLV 0x10
+            // ServiceProviderName `{ display_condition: u8, spn: string }`.
+            (3, 0x39)
+                if ((build == "9B206" && loader_stage_enabled()) || (shares_ios6_answers(build) && profile.has_custom_names()))
+                    && sim_ready =>
+            {
+                extra.extend(sim.unwrap().operator_name_data_with_profile(profile));
+            }
             // NAS_GET_PLMN_MODE_BIT (10B329 nas::GetPlmnModeBit): the handler
             // reads one byte; a normal card's EF.AD leaves it clear.
-            (3, 0x3b) if shares_ios6_answers(build) && sim.is_some() => tlv(&mut extra, 1, &[0]),
-            (3, 0x20) if shares_ios6_answers(build) && sim.is_some() => extra.extend(signal_strength()),
+            (3, 0x3b) if shares_ios6_answers(build) && sim_ready => tlv(&mut extra, 1, &[0]),
+            (3, 0x20) if shares_ios6_answers(build) && camped => extra.extend(signal_strength_with_profile(profile)),
             (3, 0x24) => tlv(&mut extra, 1, &[0, 2, 2, 0, 0]),
             (3, 0x20) => error = 13,
             (3, 0x31) => tlv(&mut extra, 1, &[0]),
@@ -1148,6 +1726,204 @@ impl Qmi {
                 tlv(&mut extra, 1, &[0]);
             }
             (1, 0x0001 | 0x004d) | (5, 0x0032 | 0x0038 | 0x0039 | 0x003a) if shares_ios6_answers(build) => {}
+            // QMI WMS (service 5) — Local inter-instance SMS (Item 10):
+            // 0x0020 RAW_SEND: TLV 0x01 = { format: u8 (6=GW_PP), raw_len: u16_le, raw_pdu }.
+            // 0x0031 LIST_MESSAGES: 0 stored messages on SIM.
+            // 0x0037 SEND_ACK: CommCenter acknowledging an MT TransferRouteMTMessage.
+            (5, 0x0020) if shares_ios6_answers(build) => {
+                #[cfg(unix)]
+                {
+                    let parsed = fields.get(&0x01).and_then(|v| {
+                        if v.len() < 3 {
+                            return None;
+                        }
+                        let raw_len = u16::from_le_bytes([v[1], v[2]]) as usize;
+                        let pdu = v.get(3..3 + raw_len)?;
+                        crate::telephony_bus::decode_sms_submit_pdu(pdu).ok()
+                    });
+                    match parsed {
+                        Some((dest, text)) => match crate::telephony_bus::send_sms(&dest, &text) {
+                            Ok(_) => {
+                                self.next_wms_msg_id = self.next_wms_msg_id.wrapping_add(1).max(1);
+                                tlv(&mut extra, 0x01, &self.next_wms_msg_id.to_le_bytes());
+                            }
+                            Err(msg) => {
+                                eprintln!("bb-qmi WMS RAW_SEND rejected: {msg}");
+                                error = 0x34; // QMI_ERR_CAUSE_CODE
+                            }
+                        },
+                        None => {
+                            error = 48; // QMI_ERR_INVALID_ARG
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    error = 0x5e;
+                }
+            }
+            (5, 0x0031) if shares_ios6_answers(build) => {
+                tlv(&mut extra, 0x01, &[0, 0, 0, 0]);
+            }
+            // QMI_WMS_GET_SMSC_ADDRESS (0x0034): return synthetic local SMSC ("145", "+5550100")
+            // so CommCenter allows guest-originated MO SMS via CTMessageCenter / Messages.app.
+            (5, 0x0034) if shares_ios6_answers(build) => {
+                let mut smsc = Vec::new();
+                smsc.push(3u8);
+                smsc.extend_from_slice(b"145");
+                smsc.push(8u8);
+                smsc.extend_from_slice(b"+5550100");
+                tlv(&mut extra, 0x01, &smsc);
+            }
+            (5, 0x0023 | 0x0030 | 0x0035 | 0x0037 | 0x0047) if shares_ios6_answers(build) => {}
+            // QMI VOICE (service 9) — Local inter-instance Voice Calls (Item 10):
+            // 0x0020 DIAL_CALL: TLV 0x01 = CallingNumber (ASCII). Reply TLV 0x10 = CallIdentifier (u8).
+            // 0x0021 END_CALL: TLV 0x01 = CallIdentifier (u8). Reply TLV 0x10 = CallIdentifier (u8).
+            // 0x0022 ANSWER_CALL: TLV 0x01 = CallIdentifier (u8). Reply TLV 0x10 = CallIdentifier (u8).
+            // 0x002f GET_ALL_CALL_INFO: TLV 0x10 CallInfo + TLV 0x11 RemotePartyNumber (0 entries if idle).
+            // 0x0031 MANAGE_CALLS: TLV 0x01 = SupsType (1=release held/udub, 2=accept/swap), TLV 0x10 = CallId.
+            (9, 0x0020) if shares_ios6_answers(build) => {
+                #[cfg(unix)]
+                {
+                    let num = fields
+                        .get(&0x01)
+                        .and_then(|v| std::str::from_utf8(v).ok())
+                        .map(|s| s.trim_end_matches('\0').trim())
+                        .unwrap_or("");
+                    match crate::telephony_bus::dial(num, None) {
+                        Ok(cid) => {
+                            tlv(&mut extra, 0x10, &[cid]);
+                        }
+                        Err(msg) => {
+                            eprintln!("bb-qmi VOICE DIAL_CALL({num:?}) failed: {msg}");
+                            error = 0x47; // QMI_ERR_CALL_FAILED
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    error = 0x5e;
+                }
+            }
+            (9, 0x0021) if shares_ios6_answers(build) => {
+                #[cfg(unix)]
+                {
+                    let cid_req = fields.get(&0x01).and_then(|v| v.first().copied());
+                    match crate::telephony_bus::hangup(cid_req) {
+                        Ok(cid) => tlv(&mut extra, 0x10, &[cid]),
+                        Err(_) => {
+                            tlv(&mut extra, 0x10, &[cid_req.unwrap_or(1)]);
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    error = 0x5e;
+                }
+            }
+            (9, 0x0022) if shares_ios6_answers(build) => {
+                #[cfg(unix)]
+                {
+                    let cid_req = fields.get(&0x01).and_then(|v| v.first().copied());
+                    match crate::telephony_bus::answer(cid_req, None) {
+                        Ok(cid) => tlv(&mut extra, 0x10, &[cid]),
+                        Err(msg) => {
+                            eprintln!("bb-qmi VOICE ANSWER_CALL failed: {msg}");
+                            error = 0x47;
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    error = 0x5e;
+                }
+            }
+            (9, 0x002f) if shares_ios6_answers(build) => {
+                #[cfg(unix)]
+                {
+                    let snap = crate::telephony_bus::snapshot();
+                    if let Some(call) = snap.active_call {
+                        let mode = if profile.rat == crate::baseband::RadioAccessTech::Umts
+                            || profile.rat == crate::baseband::RadioAccessTech::Hspa
+                        {
+                            3u8
+                        } else {
+                            2u8
+                        };
+                        let call_info = [
+                            1u8,
+                            call.call_id,
+                            call.state.qmi_state(),
+                            0u8, // VOICE
+                            call.direction.qmi_dir(),
+                            mode,
+                            0u8, // multiparty
+                            0u8, // als
+                        ];
+                        tlv(&mut extra, 0x10, &call_info);
+                        let num_bytes = call.peer_number.as_bytes();
+                        let len = num_bytes.len().min(80);
+                        let mut remote = Vec::with_capacity(4 + len);
+                        remote.push(1u8);
+                        remote.push(call.call_id);
+                        remote.push(0u8); // PI allowed
+                        remote.push(len as u8);
+                        remote.extend_from_slice(&num_bytes[..len]);
+                        tlv(&mut extra, 0x11, &remote);
+                    } else {
+                        tlv(&mut extra, 0x10, &[0u8]);
+                    }
+                }
+            }
+            (9, 0x0031) if shares_ios6_answers(build) => {
+                #[cfg(unix)]
+                {
+                    let sups = fields.get(&0x01).and_then(|v| v.first().copied()).unwrap_or(0);
+                    let cid_req = fields.get(&0x10).and_then(|v| v.first().copied());
+                    match sups {
+                        1 => {
+                            let _ = crate::telephony_bus::reject(cid_req);
+                        }
+                        2 => {
+                            let _ = crate::telephony_bus::answer(cid_req, None);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // QMI WDS APN profile & runtime settings (0x0025 list, 0x0027 profile,
+            // 0x0028 default settings, 0x002d runtime settings). Exposes the configured
+            // `data.apn` in TLV 0x14 (APN Name) and respects PS attach state on 0x002d.
+            // Actual cellular IP packet networking is deferred to Item 09.
+            (1, 0x0025) if shares_ios6_answers(build) => {
+                // 1 profile: { profile_type=0 (3GPP), profile_index=1, name_len=7, "Alumina" }
+                tlv(&mut extra, 0x01, &[1, 0, 1, 7, b'A', b'l', b'u', b'm', b'i', b'n', b'a']);
+            }
+            (1, 0x0027 | 0x0028) if shares_ios6_answers(build) => {
+                tlv(&mut extra, 0x10, b"Alumina");
+                tlv(&mut extra, 0x11, &[0]); // PDP type IPv4
+                tlv(&mut extra, 0x14, profile.effective_apn().as_bytes());
+            }
+            (1, 0x002d) if shares_ios6_answers(build) => {
+                if profile.ps_attached(sim_ready)
+                    && crate::cellular_net::validate_apn(profile.effective_apn()).is_ok()
+                {
+                    tlv(&mut extra, 0x11, &[0]); // PDP type IPv4
+                    tlv(&mut extra, 0x14, profile.effective_apn().as_bytes());
+                    let ip = u32::from_be_bytes(crate::cellular_net::ipv4_address());
+                    let gw = u32::from_be_bytes(crate::cellular_net::ipv4_gateway());
+                    let mask = u32::from_be_bytes(crate::cellular_net::ipv4_mask());
+                    tlv(&mut extra, 0x1e, &ip.to_le_bytes()); // IPv4 address
+                    tlv(&mut extra, 0x20, &gw.to_le_bytes()); // IPv4 gateway
+                    tlv(&mut extra, 0x21, &mask.to_le_bytes()); // IPv4 subnet mask
+                    tlv(&mut extra, 0x29, &crate::cellular_net::CELLULAR_MTU.to_le_bytes()); // MTU
+                    if let Some(&dns) = crate::cellular_net::dns_servers().first() {
+                        tlv(&mut extra, 0x15, &u32::from_be_bytes(dns).to_le_bytes());
+                    }
+                } else {
+                    error = 15; // QMI_ERR_OUT_OF_CALL
+                }
+            }
             // PDS (service 6) is owned by locationd through the dedicated
             // "loc" interface (interface 11 on N94). 0x0000 is QMI_PDS_RESET:
             // locationd's CLQmiPdsManager::sendReset arms a reset timer and,
@@ -1181,6 +1957,11 @@ impl Qmi {
             // {enabled = 0, tracking state = 0} = GPS disabled.
             (6, 0x49 | 0x20) if has_locationd_pds(build) => tlv(&mut extra, 1, &[0, 0]),
             (2, 1) | (3, 2 | 3) | (9, 3) | (5, 1) => {
+                if service == 9 && !self.voice_clients.contains(&(interface, packet[5])) {
+                    self.voice_clients.push((interface, packet[5]));
+                } else if service == 5 && !self.wms_clients.contains(&(interface, packet[5])) {
+                    self.wms_clients.push((interface, packet[5]));
+                }
                 // Each newly enabled NAS report is answered with one
                 // indication carrying the current state, as a modem does when
                 // a client registers for it. A registration that only repeats
@@ -1224,7 +2005,7 @@ impl Qmi {
                 // (10B329 Request<3> TLV map), so the current serving system
                 // is reported once per changed registration, as a modem does
                 // when registration completes after the client registered.
-                if msg == 3 && service == 3 && shares_ios6_answers(build) && sim.is_some() && changed && !reports.contains(&0x24) {
+                if msg == 3 && service == 3 && shares_ios6_answers(build) && sim_ready && changed && !reports.contains(&0x24) {
                     reports.insert(0, 0x24);
                 }
                 // A card launch never asks the modem to go online (that
@@ -1234,35 +2015,52 @@ impl Qmi {
                 // through the DMS EVENT_REPORT indication when the client
                 // enables the operating-mode report; the virtual modem is
                 // online from the start and reports that once.
-                if service == 2 && msg == 1 && shares_ios6_answers(build) && sim.is_some()
+                if service == 2 && msg == 1 && shares_ios6_answers(build) && sim_present
                     && fields.get(&0x14).is_some_and(|value| value.first() == Some(&1))
                     && changed
                 {
                     self.indications.push_back((interface, indication(packet, 2, 0x10, &[0x14, 1, 0, 0])));
                 }
-                if let Some(sim) = sim {
+                if sim_ready && let Some(sim) = sim {
                     for msg in reports {
                         let body = match msg {
-                            0x24 => sim.serving_system(),
-                            0x4e => sim.system_info(),
-                            0x51 => signal_info(),
-                            0x61 => sim.current_plmn_name(),
+                            0x24 => {
+                                self.log_nas_negotiated_once(0, "0x0024_ind", profile);
+                                sim.serving_system_for_build_with_profile(build, profile)
+                            }
+                            0x4e => {
+                                self.log_nas_negotiated_once(1, "0x004e_ind", profile);
+                                sim.system_info_with_profile(profile)
+                            }
+                            0x51 => {
+                                if camped {
+                                    self.log_nas_negotiated_once(3, "0x0051_ind", profile);
+                                    signal_info_with_profile(profile)
+                                } else {
+                                    Vec::new()
+                                }
+                            }
+                            0x61 => sim.current_plmn_name_with_profile(profile),
                             0x10 => {
-                                // QMI_NAS_EVENT_REPORT_IND signal strength report.
-                                // 10A405/10B329 CommCenter decodes TLV 0x13 as
-                                // {u8 |rssi|, u8 radio} -> -(double)u8 (0x40ebb0)
-                                // and TLV 0x14 as {u8 |ecio*2|, u8 radio} -> -0.5 * u8
-                                // (0x40ead4); stock 0x19/0x1a are kept alongside.
-                                let mut body = Vec::new();
-                                tlv(&mut body, 0x13, &[SIGNAL_RSSI.unsigned_abs(), RADIO_UMTS]);
-                                tlv(&mut body, 0x14, &[SIGNAL_ECIO.unsigned_abs() as u8, RADIO_UMTS]);
-                                tlv(&mut body, 0x19, &[SIGNAL_RSSI as u8]);
-                                tlv(&mut body, 0x1a, &SIGNAL_ECIO.to_le_bytes());
-                                body
+                                if camped {
+                                    let radio_if = profile.rat.qmi_radio_if();
+                                    let rssi = profile.signal.rssi_dbm;
+                                    let ecio_half = profile.signal.qmi_ecio_half_db();
+                                    let mut body = Vec::new();
+                                    tlv(&mut body, 0x13, &[rssi.unsigned_abs(), radio_if]);
+                                    tlv(&mut body, 0x14, &[ecio_half.unsigned_abs() as u8, radio_if]);
+                                    tlv(&mut body, 0x19, &[rssi as u8]);
+                                    tlv(&mut body, 0x1a, &ecio_half.to_le_bytes());
+                                    body
+                                } else {
+                                    Vec::new()
+                                }
                             }
                             _ => Vec::new(),
                         };
-                        self.indications.push_back((interface, indication(packet, 3, msg, &body)));
+                        if !body.is_empty() || matches!(msg, 0x24 | 0x4e | 0x61) {
+                            self.indications.push_back((interface, indication(packet, 3, msg, &body)));
+                        }
                     }
                 }
             }
@@ -1282,23 +2080,37 @@ impl Qmi {
             (11, 0x2a) if shares_ios6_answers(build) && sim_present => {}
             (11, 0x24) if shares_ios6_answers(build) && sim_present => match uim_file_id(fields.get(&2).copied()) {
                 Some(id) => {
-                    tlv(&mut extra, 0x10, &[0x90, 0x00]);
-                    tlv(&mut extra, 0x11, &uim_file_attributes(id, uim_file(id, sim).len()));
+                    if !sim_ready && id != 0x2fe2 {
+                        // SIM is PIN1-locked: EF.ICCID (0x2FE2) is always readable,
+                        // protected EFs report SW=6982 (Security status not satisfied).
+                        tlv(&mut extra, 0x10, &[0x69, 0x82]);
+                    } else {
+                        tlv(&mut extra, 0x10, &[0x90, 0x00]);
+                        tlv(
+                            &mut extra,
+                            0x11,
+                            &uim_file_attributes(id, uim_file_for_build_with_profile(id, sim, build, profile).len()),
+                        );
+                    }
                 }
                 None => error = 48,
             },
             (11, 0x20) if shares_ios6_answers(build) && sim_present => match uim_file_id(fields.get(&2).copied()) {
                 Some(id) => {
-                      let data = uim_file(id, sim);
-                    let mut result = (data.len() as u16).to_le_bytes().to_vec();
-                    result.extend(data);
-                    tlv(&mut extra, 0x10, &[0x90, 0x00]);
-                    tlv(&mut extra, 0x11, &result);
+                    if !sim_ready && id != 0x2fe2 {
+                        tlv(&mut extra, 0x10, &[0x69, 0x82]);
+                    } else {
+                        let data = uim_file_for_build_with_profile(id, sim, build, profile);
+                        let mut result = (data.len() as u16).to_le_bytes().to_vec();
+                        result.extend(data);
+                        tlv(&mut extra, 0x10, &[0x90, 0x00]);
+                        tlv(&mut extra, 0x11, &result);
+                    }
                 }
                 None => error = 48,
             },
             (11, 0x2f) => {
-                tlv(&mut extra, 0x10, &card_status(sim_present));
+                tlv(&mut extra, 0x10, &card_status_for_state(sim.is_some(), profile.sim_state));
             }
             _ => {
                 eprintln!("bb-qmi unsupported service={service:#x} msg={msg:#x}");
@@ -1326,6 +2138,58 @@ impl Qmi {
         Some(response)
     }
 
+    fn log_nas_negotiated_once(&mut self, bit: u8, tag: &str, profile: &crate::baseband::BasebandRuntime) {
+        if cfg!(test) {
+            return;
+        }
+        let mask = 1u8 << bit;
+        if self.logged_nas_mask & mask != 0 {
+            return;
+        }
+        self.logged_nas_mask |= mask;
+        use crate::baseband::RadioAccessTech;
+        let sys_tlv = match profile.rat {
+            RadioAccessTech::Lte => "0x14/0x19(lte,29B)",
+            RadioAccessTech::Hspa => "0x13/0x18(wcdma,hs_ind=3)",
+            RadioAccessTech::Umts => "0x13/0x18(wcdma,hs_ind=0)",
+            RadioAccessTech::Edge => "0x12/0x17(gsm,egprs=1)",
+            RadioAccessTech::Gsm | RadioAccessTech::Gprs => "0x12/0x17(gsm,egprs=0)",
+            RadioAccessTech::Cdma => "0x10/0x15(cdma)",
+        };
+        let mode_pref: u16 = match profile.rat {
+            RadioAccessTech::Lte => 0x0016,
+            RadioAccessTech::Cdma => 0x0003,
+            _ => 0x0006,
+        };
+        let sig_tlv = match profile.rat {
+            RadioAccessTech::Lte => format!(
+                "0x14(rssi={},rsrp={},rsrq={})",
+                profile.signal.rssi_dbm,
+                profile.signal.rscp_dbm.clamp(-140, -44),
+                profile.signal.ecio_db.clamp(-20, -3)
+            ),
+            RadioAccessTech::Umts | RadioAccessTech::Hspa => format!(
+                "0x13(rssi={},ecio={})",
+                profile.signal.rssi_dbm, profile.signal.ecio_db
+            ),
+            RadioAccessTech::Cdma => format!(
+                "0x10(rssi={},ecio={})",
+                profile.signal.rssi_dbm, profile.signal.ecio_db
+            ),
+            RadioAccessTech::Gsm | RadioAccessTech::Gprs | RadioAccessTech::Edge => {
+                format!("0x12(rssi={})", profile.signal.rssi_dbm)
+            }
+        };
+        eprintln!(
+            "Baseband QMI negotiated: msg={tag} rat={} radio_if={} data_caps={:?} sys_tlv={sys_tlv} mode_pref={mode_pref:#06x} sig_tlv={sig_tlv} ps_attached={} apn={:?}",
+            profile.rat.as_str(),
+            profile.rat.qmi_radio_if(),
+            profile.rat.qmi_data_caps(),
+            profile.ps_attached(true),
+            profile.effective_apn(),
+        );
+    }
+
     /// Drains the unsolicited frames queued by [Self::respond].
     pub fn take_indications(&mut self) -> Vec<(u8, Vec<u8>)> {
         self.indications.drain(..).collect()
@@ -1339,26 +2203,178 @@ impl Qmi {
     pub(crate) fn push_indication(&mut self, interface: u8, frame: Vec<u8>) {
         self.indications.push_back((interface, frame));
     }
+    pub(crate) fn has_voice_client(&self) -> bool {
+        !self.voice_clients.is_empty()
+    }
+    pub(crate) fn has_wms_client(&self) -> bool {
+        !self.wms_clients.is_empty()
+    }
+    /// Encodes a local inter-instance telephony event (`CallStatus` or `IncomingSms`)
+    /// into an unsolicited iOS 6 QMI VOICE (`0x002e`) or QMI WMS (`0x0001` TLV `0x11`)
+    /// indication and pushes it to `self.indications` for EVERY registered voice/WMS client.
+    #[cfg(unix)]
+    pub(crate) fn push_telephony_event(
+        &mut self,
+        event: &crate::telephony_bus::ModemTelephonyEvent,
+        build: &str,
+    ) -> bool {
+        if !shares_ios6_answers(build) {
+            return false;
+        }
+        match event {
+            crate::telephony_bus::ModemTelephonyEvent::CallStatus {
+                call_id,
+                peer_number,
+                direction,
+                state,
+                end_reason,
+            } => {
+                if self.voice_clients.is_empty() {
+                    return false;
+                }
+                let profile = active_profile();
+                let mode = match profile.rat {
+                    crate::baseband::RadioAccessTech::Umts | crate::baseband::RadioAccessTech::Hspa => 3u8,
+                    crate::baseband::RadioAccessTech::Cdma => 1u8,
+                    _ => 2u8,
+                };
+                let mut body = Vec::new();
+                // TLV 0x01 CallList: [count, { call_id, call_state, call_type(0=voice), direction, mode, multiparty, als }]
+                tlv(
+                    &mut body,
+                    0x01,
+                    &[
+                        1u8,
+                        *call_id,
+                        state.qmi_state(),
+                        0u8,
+                        direction.qmi_dir(),
+                        mode,
+                        0u8,
+                        0u8,
+                    ],
+                );
+                // TLV 0x10 RemotePartyNumberList: [count, { call_id, number_pi(0=allowed), num_len, ascii }]
+                let num_bytes = peer_number.as_bytes();
+                let len = num_bytes.len().min(80);
+                let mut remote = Vec::with_capacity(4 + len);
+                remote.push(1u8);
+                remote.push(*call_id);
+                remote.push(0u8);
+                remote.push(len as u8);
+                remote.extend_from_slice(&num_bytes[..len]);
+                tlv(&mut body, 0x10, &remote);
+                // TLV 0x15 CallEndReasonList when call has ended
+                if *state == crate::telephony_bus::CallState::Ended
+                    && let Some(reason) = end_reason
+                {
+                    let cause = reason.qmi_cause().to_le_bytes();
+                    tlv(&mut body, 0x15, &[1u8, *call_id, cause[0], cause[1]]);
+                }
+                for &(iface, cid) in &self.voice_clients {
+                    let dummy = [1, 0, 0, 0, 9, cid];
+                    self.indications
+                        .push_back((iface, indication(&dummy, 9, 0x002e, &body)));
+                }
+                true
+            }
+            crate::telephony_bus::ModemTelephonyEvent::IncomingSms {
+                from_number,
+                text,
+                ..
+            } => {
+                if self.wms_clients.is_empty() {
+                    return false;
+                }
+                // iOS 6 CommCenter TransferRouteMTMessage parses raw 3GPP SMS-DELIVER TPDU directly
+                // (starting at TP-MTI 0x04, without a leading SMSC length byte).
+                let tpdu = crate::telephony_bus::encode_sms_deliver_tpdu(from_number, text);
+                for &(iface, cid) in &self.wms_clients {
+                    self.next_wms_txid = self.next_wms_txid.wrapping_add(1).max(1);
+                    let mut mt = Vec::with_capacity(8 + tpdu.len());
+                    mt.push(0u8); // ack_indicator: 0 = Send ACK
+                    mt.extend_from_slice(&self.next_wms_txid.to_le_bytes());
+                    mt.push(6u8); // format: 6 = MESSAGE_FORMAT_GW_PP (3GPP)
+                    mt.extend_from_slice(&(tpdu.len() as u16).to_le_bytes());
+                    mt.extend_from_slice(&tpdu);
+                    let mut body = Vec::new();
+                    tlv(&mut body, 0x11, &mt); // TransferRouteMTMessage
+                    let dummy = [1, 0, 0, 0, 5, cid];
+                    self.indications
+                        .push_back((iface, indication(&dummy, 5, 0x0001, &body)));
+                }
+                true
+            }
+        }
+    }
     /// Builds `QMI_NAS_SYS_INFO_IND` (0x004e) and `QMI_NAS_CURRENT_PLMN_NAME_IND`
     /// (0x0061) frames for NAS clients on `interface` that registered for
     /// SysInfoEvents (TLV 0x18 = 1) / CurrentPlmnNameEvent (TLV 0x1e = 1), used
     /// when MDM9615 transitions to ONLINE over USB DMS while NAS sits on H5 UART.
     /// `self.registrations` is a `BTreeMap` and `0x18 < 0x1e`, so 0x004e always
     /// precedes 0x0061 and populates MCC/MNC before the name indication runs.
-    pub(crate) fn online_nas_indications(&self, interface: u8, build: &str) -> Vec<Vec<u8>> {
-        if !shares_ios6_answers(build) {
-            return Vec::new();
+    pub(crate) fn queue_online_serving_system(&mut self, build: &str) {
+        let profile = active_profile();
+        let Some(sim) = sim_card() else {
+            return;
+        };
+        self.queue_online_serving_system_with(build, &sim, &profile);
+    }
+
+    pub(crate) fn queue_online_serving_system_with(
+        &mut self,
+        build: &str,
+        sim: &Sim,
+        profile: &crate::baseband::BasebandRuntime,
+    ) {
+        if !shares_ios6_answers(build) || profile.sim_state != crate::baseband::SimCardState::Inserted {
+            return;
         }
+        let nas_clients: std::collections::BTreeSet<(u8, u8)> = self
+            .registrations
+            .keys()
+            .filter(|&&(_, svc, _, reg_msg, _)| svc == 3 && reg_msg == 3)
+            .map(|&(iface, _, cid, _, _)| (iface, cid))
+            .collect();
+        if nas_clients.is_empty() {
+            return;
+        }
+        let ss_body = sim.serving_system_for_build_with_profile(build, profile);
+        for (nas_iface, nas_cid) in nas_clients {
+            let dummy_req = [1, 0, 0, 0, 3, nas_cid];
+            self.indications
+                .push_back((nas_iface, indication(&dummy_req, 3, 0x24, &ss_body)));
+        }
+    }
+
+    pub(crate) fn online_nas_indications(&self, interface: u8, build: &str) -> Vec<Vec<u8>> {
+        let profile = active_profile();
         let Some(sim) = sim_card() else {
             return Vec::new();
         };
+        self.nas_indications_for(interface, build, &sim, &profile)
+    }
+
+    fn nas_indications_for(
+        &self,
+        interface: u8,
+        build: &str,
+        sim: &Sim,
+        profile: &crate::baseband::BasebandRuntime,
+    ) -> Vec<Vec<u8>> {
+        if !shares_ios6_answers(build) {
+            return Vec::new();
+        }
+        if profile.sim_state != crate::baseband::SimCardState::Inserted {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for (&(iface, service, cid, msg, kind), value) in &self.registrations {
             if iface == interface && service == 3 && msg == 3 && value.first() == Some(&1) {
                 let dummy_req = [1, 0, 0, 0, 3, cid];
                 match kind {
-                    0x18 => out.push(indication(&dummy_req, 3, 0x4e, &sim.system_info())),
-                    0x1e => out.push(indication(&dummy_req, 3, 0x61, &sim.current_plmn_name())),
+                    0x18 => out.push(indication(&dummy_req, 3, 0x4e, &sim.system_info_with_profile(profile))),
+                    0x1e => out.push(indication(&dummy_req, 3, 0x61, &sim.current_plmn_name_with_profile(profile))),
                     _ => {}
                 }
             }
@@ -1551,7 +2567,7 @@ mod tests {
         assert_eq!(&reply[13..16], &[2, 4, 0]);
         assert_eq!(reply[20..].to_vec(), sim.serving_system());
         let plmn = reply.windows(8).position(|w| w == &[0x12u8, 5, 0, 0xcc, 1, 0, 0, 0][..]).unwrap();
-        assert_eq!(plmn, 40);
+        assert_eq!(plmn, 38);
         assert!(reply.windows(4).any(|w| w == &[0x1d, 2, 0, 0x34][..]));
         // Without a card the recorded answer stays.
         let reply = modem.respond_with(3, &request, "10B329", None).unwrap();
@@ -2537,5 +3553,407 @@ mod tests {
         let ss_inds = qmi.take_indications();
         assert_eq!(ss_inds.len(), 1);
         assert_eq!((ss_inds[0].0, ss_inds[0].1[4], u16::from_le_bytes([ss_inds[0].1[9], ss_inds[0].1[10]])), (5, 3, 0x0024));
+    }
+
+    #[test]
+    fn sim_source_resolution_supports_auto_donor_override_and_restore_without_mutating_records() {
+        let dir = std::env::temp_dir().join(format!("alumina-sim-resolve-{}", std::process::id()));
+        let lockdown = dir.join("records/private/var/root/Library/Lockdown");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&lockdown).unwrap();
+        let cc_path = lockdown.join("com.apple.commcenter.plist");
+        std::fs::write(&cc_path, DONOR_COMMCENTER).unwrap();
+        let orig_bytes = std::fs::read(&cc_path).unwrap();
+
+        // 1. Auto mode prefers Donor exported 46007 even when configured Test SIM is 46001.
+        let r_auto = resolve_sim_for_launch(
+            true,
+            Some(&dir.join("records")),
+            crate::settings::SimSourceMode::Auto,
+            "46001",
+        );
+        assert_eq!(r_auto.source, SimSource::DonorExport);
+        assert_eq!(r_auto.sim.as_ref().unwrap().carrier, "46007");
+        assert_eq!(r_auto.donor_carrier.as_deref(), Some("46007"));
+        assert_eq!(r_auto.configured_carrier, "46001");
+
+        // 2. TestOverride forces 46001 while preserving donor_carrier metadata and leaving Donor file untouched.
+        let r_over = resolve_sim_for_launch(
+            true,
+            Some(&dir.join("records")),
+            crate::settings::SimSourceMode::TestOverride,
+            "46001",
+        );
+        assert_eq!(r_over.source, SimSource::TestOverride);
+        assert_eq!(r_over.sim.as_ref().unwrap().carrier, "46001");
+        assert_eq!(r_over.donor_carrier.as_deref(), Some("46007"));
+        assert_eq!(std::fs::read(&cc_path).unwrap(), orig_bytes);
+
+        // 3. Restoring Auto mode immediately brings back Donor 46007 with identical ICCID/IMSI.
+        let r_restore = resolve_sim_for_launch(
+            true,
+            Some(&dir.join("records")),
+            crate::settings::SimSourceMode::Auto,
+            "46001",
+        );
+        assert_eq!(r_restore.source, SimSource::DonorExport);
+        assert_eq!(r_restore.sim, r_auto.sim);
+        assert_eq!(std::fs::read(&cc_path).unwrap(), orig_bytes);
+
+        // 4. Donor without commcenter.plist falls back cleanly to TestFallback.
+        std::fs::remove_file(&cc_path).unwrap();
+        let r_fb = resolve_sim_for_launch(
+            true,
+            Some(&dir.join("records")),
+            crate::settings::SimSourceMode::Auto,
+            "46001",
+        );
+        assert_eq!(r_fb.source, SimSource::TestFallback);
+        assert_eq!(r_fb.sim.as_ref().unwrap().carrier, "46001");
+        assert_eq!(r_fb.donor_carrier, None);
+
+        // 5. Virtual (real_identity = false) returns Absent.
+        let r_abs = resolve_sim_for_launch(
+            false,
+            Some(&dir.join("records")),
+            crate::settings::SimSourceMode::TestOverride,
+            "46001",
+        );
+        assert_eq!(r_abs.source, SimSource::Absent);
+        assert!(r_abs.sim.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ios5_9b206_qmi_reports_operator_name_ef_ad_ef_spn_and_keeps_ios6_unchanged() {
+        set_loader_stage(None);
+        let alloc = |service: u8, txid: u8| [1, 15, 0, 0, 0, 0, 0, txid, 0x22, 0, 4, 0, 1, 1, 0, service];
+        let req = |service: u8, client: u8, txid: u8, msg: u16, tlvs: &[u8]| -> Vec<u8> {
+            let mut pkt = vec![1, 0, 0, 0, service, client, 0, txid, 0];
+            pkt.extend(msg.to_le_bytes());
+            pkt.extend((tlvs.len() as u16).to_le_bytes());
+            pkt.extend_from_slice(tlvs);
+            let total = (pkt.len() - 1) as u16;
+            pkt[1..3].copy_from_slice(&total.to_le_bytes());
+            pkt
+        };
+        let err_of = |reply: &[u8]| u16::from_le_bytes([reply[18], reply[19]]);
+
+        for (carrier, expected_name, expected_mnc_len) in [
+            ("46007", "China Mobile", 2u8),
+            ("46001", "CHN-UNICOM", 2u8),
+            ("310410", "at&t", 3u8),
+        ] {
+            let sim = Sim::synthetic(carrier);
+            let mut qmi = Qmi::default();
+            let nas = qmi.respond_with(5, &alloc(3, 1), "9B206", Some(&sim)).unwrap()[23];
+            let uim = qmi.respond_with(5, &alloc(11, 2), "9B206", Some(&sim)).unwrap()[23];
+
+            // 1. Serving system (0x03/0x0024) TLV 0x12 carries MCC, MNC, and network_desc on 9B206.
+            let ss = qmi.respond_with(5, &req(3, nas, 1, 0x0024, &[]), "9B206", Some(&sim)).unwrap();
+            assert_eq!(err_of(&ss), 0);
+            assert!(
+                ss.windows(expected_name.len()).any(|w| w == expected_name.as_bytes()),
+                "9B206 serving_system must carry {expected_name} for {carrier}"
+            );
+
+            // 2. Home network (0x03/0x0025) TLV 0x01 carries network_desc on 9B206.
+            let hn = qmi.respond_with(5, &req(3, nas, 2, 0x0025, &[]), "9B206", Some(&sim)).unwrap();
+            assert_eq!(err_of(&hn), 0);
+            assert!(hn.windows(expected_name.len()).any(|w| w == expected_name.as_bytes()));
+
+            // 3. QMI_NAS_GET_OPERATOR_NAME_DATA (0x03/0x0039) returns TLV 0x10 ServiceProviderName on 9B206.
+            let op = qmi.respond_with(5, &req(3, nas, 3, 0x0039, &[]), "9B206", Some(&sim)).unwrap();
+            assert_eq!(err_of(&op), 0);
+            let mut expected_tlv = vec![0x10, (2 + expected_name.len()) as u8, 0, 0x00, expected_name.len() as u8];
+            expected_tlv.extend_from_slice(expected_name.as_bytes());
+            assert_eq!(&op[20..], expected_tlv.as_slice());
+
+            // 4. UIM EF.AD (0x6FAD) carries 4-byte MNC length and EF.SPN (0x6F46) carries 17-byte SPN on 9B206.
+            let ad_tlv = [1, 2, 0, 0, 0, 2, 7, 0, 0xad, 0x6f, 4, 0x00, 0x3f, 0xff, 0x7f];
+            let ad = qmi.respond_with(5, &req(11, uim, 4, 0x0020, &ad_tlv), "9B206", Some(&sim)).unwrap();
+            assert_eq!(err_of(&ad), 0);
+            assert!(ad.ends_with(&[4, 0, 0, 0, 0, expected_mnc_len]));
+
+            let spn_tlv = [1, 2, 0, 0, 0, 2, 7, 0, 0x46, 0x6f, 4, 0x00, 0x3f, 0xff, 0x7f];
+            let spn = qmi.respond_with(5, &req(11, uim, 5, 0x0020, &spn_tlv), "9B206", Some(&sim)).unwrap();
+            assert_eq!(err_of(&spn), 0);
+            assert!(spn.windows(expected_name.len()).any(|w| w == expected_name.as_bytes()));
+        }
+
+        // 5. iOS 6 (10B329) stays completely untouched (0x03/0x0039 unsupported, TLV 0x12 desc empty).
+        let sim6 = Sim::synthetic("46007");
+        let mut qmi6 = Qmi::default();
+        let nas6 = qmi6.respond_with(5, &alloc(3, 1), "10B329", Some(&sim6)).unwrap()[23];
+        let op6 = qmi6.respond_with(5, &req(3, nas6, 2, 0x0039, &[]), "10B329", Some(&sim6)).unwrap();
+        assert_eq!(err_of(&op6), 0x5e);
+        let ss6 = qmi6.respond_with(5, &req(3, nas6, 3, 0x0024, &[]), "10B329", Some(&sim6)).unwrap();
+        assert!(!ss6.windows(12).any(|w| w == b"China Mobile"));
+    }
+
+    #[test]
+    fn item05_baseband_emulation_qmi_states_leading_zero_mnc_roaming_pin_and_pds() {
+        use crate::baseband::{BasebandRuntime, RadioAccessTech, RegistrationState, SimCardState};
+        let alloc = |service: u8, tx: u8| [1u8, 15, 0, 0, 0, 0, 0, tx, 0x22, 0, 4, 0, 1, 1, 0, service];
+        let req = |service: u8, cid: u8, tx: u8, msg: u16, body: &[u8]| -> Vec<u8> {
+            let mut p = vec![1, 0, 0, 0, service, cid, 0, tx, 0];
+            p.extend(msg.to_le_bytes());
+            p.extend((body.len() as u16).to_le_bytes());
+            p.extend_from_slice(body);
+            let total = (p.len() - 1) as u16;
+            p[1..3].copy_from_slice(&total.to_le_bytes());
+            p
+        };
+        let err_of = |r: &[u8]| u16::from_le_bytes([r[18], r[19]]);
+
+        // 1. 3-digit MNC with leading zeros ("310004" -> MCC 310, MNC "004"):
+        //    home_network TLV 0x12 sets pcs_digit=1 even though numeric 4 < 100,
+        //    system_info encodes ASCII "310" + "004", and EF.AD reports mnc_len=3!
+        let sim_3z = Sim::synthetic("310004");
+        assert_eq!(sim_3z.mnc_len(), 3);
+        let mut qmi = Qmi::default();
+        let nas = qmi.respond_with(5, &alloc(3, 1), "10B329", Some(&sim_3z)).unwrap()[23];
+        let uim = qmi.respond_with(5, &alloc(11, 2), "10B329", Some(&sim_3z)).unwrap()[23];
+        let pds = qmi.respond_with(11, &alloc(6, 3), "10B329", Some(&sim_3z)).unwrap()[23];
+
+        let hn = qmi.respond_with(5, &req(3, nas, 1, 0x0025, &[]), "10B329", Some(&sim_3z)).unwrap();
+        assert_eq!(err_of(&hn), 0);
+        assert!(hn.windows(5).any(|w| w == [0x12, 2, 0, 1, 1]), "3-digit leading-zero MNC 004 must set pcs_digit=1");
+        let si = qmi.respond_with(5, &req(3, nas, 2, 0x004d, &[]), "10B329", Some(&sim_3z)).unwrap();
+        assert!(si.windows(6).any(|w| w == b"310004"), "system_info must preserve ASCII 310004");
+        let ad_tlv = [1, 2, 0, 0, 0, 2, 7, 0, 0xad, 0x6f, 4, 0x00, 0x3f, 0xff, 0x7f];
+        let ad = qmi.respond_with(5, &req(11, uim, 3, 0x0020, &ad_tlv), "10B329", Some(&sim_3z)).unwrap();
+        assert!(ad.ends_with(&[4, 0, 0, 0, 0, 3]), "EF.AD must report mnc_len=3 for 310004");
+
+        // 2. Roaming with data_roaming=false -> TLV 0x10=[0] (ROAMING ON), ps_attach=2 (CS-only),
+        //    and with data_roaming=true -> ps_attach=1 (CS+PS).
+        let mut roam_off = BasebandRuntime::default();
+        roam_off.registration = RegistrationState::Roaming;
+        roam_off.rat = RadioAccessTech::Hspa;
+        roam_off.data.enabled = true;
+        roam_off.data.data_roaming = false;
+        roam_off.signal.set_bars(3);
+        roam_off.signal.lac = 0x2233;
+        roam_off.signal.cell_id = 0x0009_8765;
+        let ss_roam_off = qmi
+            .respond_with_profile(5, &req(3, nas, 4, 0x0024, &[]), "10B329", Some(&sim_3z), &roam_off)
+            .unwrap();
+        assert!(ss_roam_off.windows(9).any(|w| w == [1, 6, 0, 1, 1, 2, 2, 1, 4]), "roaming without data_roaming must be CS-only");
+        assert!(ss_roam_off.windows(4).any(|w| w == [0x10, 1, 0, 0]), "roaming must set TLV 0x10=0 (ROAMING ON)");
+        assert!(ss_roam_off.windows(5).any(|w| w == [0x1d, 2, 0, 0x33, 0x22]), "custom LAC must appear in TLV 0x1d");
+
+        let mut roam_on = roam_off.clone();
+        roam_on.data.data_roaming = true;
+        let ss_roam_on = qmi
+            .respond_with_profile(5, &req(3, nas, 5, 0x0024, &[]), "10B329", Some(&sim_3z), &roam_on)
+            .unwrap();
+        assert!(ss_roam_on.windows(9).any(|w| w == [1, 6, 0, 1, 1, 1, 2, 1, 4]), "roaming with data_roaming must attach PS");
+
+        // 3. NoService & Searching: reg_state 0 / 2, signal strength error 13, PDS (locationd) still succeeds!
+        for (reg_state, expected_code) in [
+            (RegistrationState::NoService, 0u8),
+            (RegistrationState::Searching, 2u8),
+        ] {
+            let mut p = BasebandRuntime::default();
+            p.registration = reg_state;
+            let ss = qmi.respond_with_profile(5, &req(3, nas, 6, 0x0024, &[]), "10B329", Some(&sim_3z), &p).unwrap();
+            assert!(ss.windows(8).any(|w| w == [1, 5, 0, expected_code, 2, 2, 0, 0]));
+            let sig = qmi.respond_with_profile(5, &req(3, nas, 7, 0x0020, &[]), "10B329", Some(&sim_3z), &p).unwrap();
+            assert_eq!(err_of(&sig), 13);
+            let pds_r = qmi.respond_with_profile(11, &req(6, pds, 8, 0x0049, &[]), "10B329", Some(&sim_3z), &p).unwrap();
+            assert_eq!(err_of(&pds_r), 0, "locationd PDS must remain healthy during {reg_state:?}");
+        }
+
+        // 4. SIM PIN locked & NotInserted: card_status + UIM security + PDS healthy!
+        let mut pin = BasebandRuntime::default();
+        pin.sim_state = SimCardState::PinLocked;
+        let cs_pin = qmi.respond_with_profile(5, &req(11, uim, 9, 0x002f, &[]), "10B329", Some(&sim_3z), &pin).unwrap();
+        assert_eq!(cs_pin[20 + 3 + 16], 0x02, "PIN-locked USIM app_state must be 0x02 (PIN1_OR_UPIN_REQ)");
+        assert_eq!(cs_pin[20 + 3 + 23], 0x01, "PIN1 state must be 0x01 (ENABLED_NOT_VERIFIED)");
+        let imsi_tlv = [1, 2, 0, 0, 0, 2, 7, 0, 0x07, 0x6f, 4, 0x00, 0x3f, 0xff, 0x7f];
+        let imsi_locked = qmi.respond_with_profile(5, &req(11, uim, 10, 0x0020, &imsi_tlv), "10B329", Some(&sim_3z), &pin).unwrap();
+        assert!(imsi_locked.windows(5).any(|w| w == [0x10, 2, 0, 0x69, 0x82]), "PIN-locked EF.IMSI must return SW=6982");
+        let iccid_tlv = [1, 2, 0, 0, 0, 2, 5, 0, 0xe2, 0x2f, 2, 0x00, 0x3f];
+        let iccid_locked = qmi.respond_with_profile(5, &req(11, uim, 11, 0x0020, &iccid_tlv), "10B329", Some(&sim_3z), &pin).unwrap();
+        assert!(iccid_locked.windows(5).any(|w| w == [0x10, 2, 0, 0x90, 0x00]), "EF.ICCID stays readable while PIN-locked");
+        let pds_pin = qmi.respond_with_profile(11, &req(6, pds, 12, 0x0000, &[]), "10B329", Some(&sim_3z), &pin).unwrap();
+        assert_eq!(err_of(&pds_pin), 0, "locationd PDS reset must succeed while SIM is PIN-locked");
+
+        let mut absent = BasebandRuntime::default();
+        absent.sim_state = SimCardState::NotInserted;
+        let cs_abs = qmi.respond_with_profile(5, &req(11, uim, 13, 0x002f, &[]), "10B329", Some(&sim_3z), &absent).unwrap();
+        assert_eq!(&cs_abs[23..31], &[0xff; 8], "NotInserted must report empty SIM slot");
+        let pds_abs = qmi.respond_with_profile(11, &req(6, pds, 14, 0x0049, &[]), "10B329", None, &absent).unwrap();
+        assert_eq!(err_of(&pds_abs), 0, "locationd PDS must succeed with No SIM");
+
+        // 5. LTE & EDGE RATs + custom operator names (UCS2-BE in 0x0061).
+        let mut lte = BasebandRuntime::default();
+        lte.rat = RadioAccessTech::Lte;
+        lte.long_name = "Alumina Test 5G".into();
+        lte.short_name = "ALUM".into();
+        lte.spn = "Alumina".into();
+        let ss_lte = qmi.respond_with_profile(5, &req(3, nas, 15, 0x0024, &[]), "10B329", Some(&sim_3z), &lte).unwrap();
+        assert!(ss_lte.windows(9).any(|w| w == [1, 6, 0, 1, 1, 1, 2, 1, 8]), "LTE must use radio_if=8");
+        assert!(ss_lte.windows(15).any(|w| w == b"Alumina Test 5G"));
+        let si_lte = qmi.respond_with_profile(5, &req(3, nas, 16, 0x004d, &[]), "10B329", Some(&sim_3z), &lte).unwrap();
+        assert!(si_lte.windows(6).any(|w| w == [0x14, 3, 0, 2, 2, 1]), "LTE sys_info must emit TLV 0x14");
+        assert!(si_lte.windows(3).any(|w| w == [0x19, 29, 0]), "LTE sys_info TLV 0x19 must be exact 29 bytes");
+        let sig_lte = qmi.respond_with_profile(5, &req(3, nas, 17, 0x004f, &[]), "10B329", Some(&sim_3z), &lte).unwrap();
+        assert!(sig_lte.windows(3).any(|w| w == [0x14, 6, 0]), "LTE signal_info must emit 6-byte TLV 0x14");
+        let plmn_name = sim_3z.current_plmn_name_with_profile(&lte);
+        assert!(plmn_name.windows(4).any(|w| w == [0x11, 16, 0, 1]), "custom SPN must encode UCS2-BE in TLV 0x11");
+
+        // 6. Ordering guarantee: when iOS 6 registers SysInfoEvents (0x18=1) + CurrentPlmnName
+        //    (0x1e=1) without explicit ServingSystem (0x13=0), indications are emitted in
+        //    [0x0024 (ServingSystem), 0x004e (SysInfo), 0x0061 (CurrentPlmnName)] order so
+        //    0x004e + 0x0061 finalize roaming state and custom operator names without 0x0024 overwriting them.
+        let mut qmi_ord = Qmi::default();
+        let nas_s = *qmi_ord.respond(5, &alloc(3, 1), "10B329").unwrap().last().unwrap();
+        let reg_body = [0x13, 1, 0, 0, 0x18, 1, 0, 1, 0x1e, 1, 0, 1];
+        let _ = qmi_ord.respond_with_profile(5, &req(3, nas_s, 1, 0x0003, &reg_body), "10B329", Some(&sim_3z), &roam_on).unwrap();
+        let ordered: Vec<u16> = qmi_ord
+            .take_indications()
+            .into_iter()
+            .map(|(_, f)| u16::from_le_bytes([f[9], f[10]]))
+            .collect();
+        assert_eq!(ordered, vec![0x0024, 0x004e, 0x0061], "0x0024 must precede 0x004e and 0x0061");
+
+        // 7. Cross-client DMS ONLINE sync (Trek iPhone 4s): interface=3 (NAS) and
+        //    interface=5 (DMS) own separate Qmi clients; when DMS transitions to ONLINE,
+        //    queue_online_serving_system_with re-delivers SERVING_SYSTEM (0x0024) on interface=3.
+        let mut qmi_if3 = Qmi::default();
+        let nas_if3 = *qmi_if3.respond(3, &alloc(3, 1), "10B329").unwrap().last().unwrap();
+        let apple_reg = [0x10, 1, 0, 1, 0x23, 1, 0, 1, 0x17, 1, 0, 1];
+        let _ = qmi_if3.respond_with_profile(3, &req(3, nas_if3, 1, 0x0003, &apple_reg), "10B329", Some(&sim_3z), &roam_on).unwrap();
+        let _ = qmi_if3.take_indications();
+        qmi_if3.queue_online_serving_system_with("10B329", &sim_3z, &roam_on);
+        let online_inds = qmi_if3.take_indications();
+        assert_eq!(online_inds.len(), 1, "cross-client DMS ONLINE must emit NAS 0x0024 on if3");
+        assert_eq!((online_inds[0].0, online_inds[0].1[4], u16::from_le_bytes([online_inds[0].1[9], online_inds[0].1[10]])), (3, 3, 0x0024));
+        // PIN-locked SIM must not queue SERVING_SYSTEM on ONLINE.
+        qmi_if3.queue_online_serving_system_with("10B329", &sim_3z, &pin);
+        assert!(qmi_if3.take_indications().is_empty());
+
+        // 8. Only-APN readback diff on QMI WDS 0x0027 / 0x0028 / 0x002d + Only-Region host-metadata invariance.
+        let sim_2z = Sim::synthetic("46000");
+        let mut qmi_wds = Qmi::default();
+        let wds_c = *qmi_wds.respond(3, &alloc(1, 1), "10B329").unwrap().last().unwrap();
+        let nas_c2 = *qmi_wds.respond(3, &alloc(3, 2), "10B329").unwrap().last().unwrap();
+        let mut apn_a = BasebandRuntime::default();
+        apn_a.data.apn = "cmnet".into();
+        let mut apn_b = apn_a.clone();
+        apn_b.data.apn = "corp.custom.apn".into();
+        let r27_a = qmi_wds.respond_with_profile(3, &req(1, wds_c, 1, 0x0027, &[1, 2, 0, 0, 1]), "10B329", Some(&sim_2z), &apn_a).unwrap();
+        let r27_b = qmi_wds.respond_with_profile(3, &req(1, wds_c, 2, 0x0027, &[1, 2, 0, 0, 1]), "10B329", Some(&sim_2z), &apn_b).unwrap();
+        assert!(r27_a.windows(8).any(|w| w == b"\x14\x05\x00cmnet"), "WDS 0x0027 must return TLV 0x14 cmnet");
+        assert!(r27_b.windows(18).any(|w| w == b"\x14\x0f\x00corp.custom.apn"), "WDS 0x0027 must return TLV 0x14 corp.custom.apn");
+        let r2d_a = qmi_wds.respond_with_profile(3, &req(1, wds_c, 3, 0x002d, &[]), "10B329", Some(&sim_2z), &apn_a).unwrap();
+        let r2d_b = qmi_wds.respond_with_profile(3, &req(1, wds_c, 4, 0x002d, &[]), "10B329", Some(&sim_2z), &apn_b).unwrap();
+        assert!(r2d_a.windows(8).any(|w| w == b"\x14\x05\x00cmnet"));
+        assert!(r2d_b.windows(18).any(|w| w == b"\x14\x0f\x00corp.custom.apn"));
+        let mut apn_off = apn_b.clone();
+        apn_off.data.enabled = false;
+        let r2d_off = qmi_wds.respond_with_profile(3, &req(1, wds_c, 5, 0x002d, &[]), "10B329", Some(&sim_2z), &apn_off).unwrap();
+        assert_eq!(&r2d_off[13..20], &[2, 4, 0, 1, 0, 15, 0], "WDS 0x002d must report QMI_ERR_OUT_OF_CALL when PS detached");
+
+        // Region is host-side metadata only: changing only signal.region must NOT fabricate or alter QMI NAS bytes.
+        let mut reg_jp = apn_a.clone();
+        reg_jp.signal.region = "JP".into();
+        let nas24_cn = qmi_wds.respond_with_profile(3, &req(3, nas_c2, 6, 0x0024, &[]), "10B329", Some(&sim_2z), &apn_a).unwrap();
+        let nas24_jp = qmi_wds.respond_with_profile(3, &req(3, nas_c2, 6, 0x0024, &[]), "10B329", Some(&sim_2z), &reg_jp).unwrap();
+        assert_eq!(nas24_cn, nas24_jp, "signal.region is host metadata and must not alter QMI NAS wire bytes");
+
+        // 9. Distinct UMTS vs HSPA vs LTE QMI data_caps (TLV 0x11) and sys_info (TLV 0x18 / 0x19).
+        let mut umts_p = BasebandRuntime::default();
+        umts_p.rat = RadioAccessTech::Umts;
+        let mut hspa_p = BasebandRuntime::default();
+        hspa_p.rat = RadioAccessTech::Hspa;
+        let ss_umts = sim_3z.serving_system_for_build_with_profile("10B329", &umts_p);
+        let ss_hspa = sim_3z.serving_system_for_build_with_profile("10B329", &hspa_p);
+        let ss_lte = sim_3z.serving_system_for_build_with_profile("10B329", &lte);
+        assert!(ss_umts.windows(5).any(|w| w == [0x11, 2, 0, 1, 5]), "UMTS data_caps must be WCDMA only [1,5]");
+        assert!(ss_hspa.windows(7).any(|w| w == [0x11, 4, 0, 3, 5, 3, 4]), "HSPA data_caps must be WCDMA+HSDPA+HSUPA [3,5,3,4]");
+        assert!(ss_lte.windows(5).any(|w| w == [0x11, 2, 0, 1, 11]), "LTE data_caps must be LTE [1,11]");
+        let si_umts = sim_3z.system_info_with_profile(&umts_p);
+        let si_hspa = sim_3z.system_info_with_profile(&hspa_p);
+        assert_ne!(si_umts, si_hspa, "HSPA sys_info must set hs_ind=3 while UMTS leaves hs_ind=0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn qmi_voice_and_wms_indications_and_requests() {
+        use crate::telephony_bus::{CallDirection, CallEndReason, CallState, ModemTelephonyEvent};
+
+        let alloc = |service: u8, tx: u8| [1u8, 15, 0, 0, 0, 0, 0, tx, 0x22, 0, 4, 0, 1, 1, 0, service];
+        let req = |service: u8, cid: u8, tx: u8, msg: u16, body: &[u8]| -> Vec<u8> {
+            let mut p = vec![1, 0, 0, 0, service, cid, 0, tx, 0];
+            p.extend(msg.to_le_bytes());
+            p.extend((body.len() as u16).to_le_bytes());
+            p.extend_from_slice(body);
+            let total = (p.len() - 1) as u16;
+            p[1..3].copy_from_slice(&total.to_le_bytes());
+            p
+        };
+
+        let mut qmi = Qmi::default();
+        let voice_cid = *qmi.respond(3, &alloc(9, 1), "10B329").unwrap().last().unwrap();
+        let wms_cid = *qmi.respond(5, &alloc(5, 2), "10B329").unwrap().last().unwrap();
+        assert!(qmi.has_voice_client());
+        assert!(qmi.has_wms_client());
+
+        // Register for Voice & WMS indications
+        let r_vreg = qmi.respond(3, &req(9, voice_cid, 1, 0x0003, &[0x13, 1, 0, 1]), "10B329").unwrap();
+        assert_eq!(&r_vreg[13..20], &[2, 4, 0, 0, 0, 0, 0]);
+        let r_wreg = qmi.respond(5, &req(5, wms_cid, 1, 0x0001, &[0x10, 1, 0, 1]), "10B329").unwrap();
+        assert_eq!(&r_wreg[13..20], &[2, 4, 0, 0, 0, 0, 0]);
+
+        // WMS LIST_MESSAGES (0x0031), GET_SMSC_ADDRESS (0x0034), & SEND_ACK (0x0037)
+        let r_list = qmi.respond(5, &req(5, wms_cid, 2, 0x0031, &[1, 1, 0, 0]), "10B329").unwrap();
+        assert!(r_list.windows(7).any(|w| w == [1, 4, 0, 0, 0, 0, 0]), "LIST_MESSAGES must return 0 count");
+        let r_smsc = qmi.respond(5, &req(5, wms_cid, 4, 0x0034, &[]), "10B329").unwrap();
+        assert!(r_smsc.windows(8).any(|w| w == b"+5550100"), "GET_SMSC_ADDRESS must return local SMSC");
+        let r_ack = qmi.respond(5, &req(5, wms_cid, 3, 0x0037, &[1, 6, 0, 0, 1, 0, 0, 0, 1]), "10B329").unwrap();
+        assert_eq!(&r_ack[13..20], &[2, 4, 0, 0, 0, 0, 0]);
+
+        // Push unsolicited Voice Incoming + Ended indications
+        let ev_in = ModemTelephonyEvent::CallStatus {
+            call_id: 2,
+            peer_number: "5550101".into(),
+            direction: CallDirection::Incoming,
+            state: CallState::Incoming,
+            end_reason: None,
+        };
+        assert!(qmi.push_telephony_event(&ev_in, "10B329"));
+        let ev_end = ModemTelephonyEvent::CallStatus {
+            call_id: 2,
+            peer_number: "5550101".into(),
+            direction: CallDirection::Incoming,
+            state: CallState::Ended,
+            end_reason: Some(CallEndReason::CallRejected),
+        };
+        assert!(qmi.push_telephony_event(&ev_end, "10B329"));
+
+        // Push unsolicited Incoming SMS (Chinese UCS-2)
+        let ev_sms = ModemTelephonyEvent::IncomingSms {
+            seq: 1,
+            from_number: "5550101".into(),
+            text: "你好Alumina".into(),
+            timestamp_unix_ms: 1_700_000_000_000,
+        };
+        assert!(qmi.push_telephony_event(&ev_sms, "10B329"));
+
+        let inds = qmi.take_indications();
+        assert_eq!(inds.len(), 3);
+        // Frame 0: interface 3, service 9, msg 0x002e, TLV 0x01 + TLV 0x10 with "5550101"
+        assert_eq!((inds[0].0, inds[0].1[4], inds[0].1[6], u16::from_le_bytes([inds[0].1[9], inds[0].1[10]])), (3, 9, 4, 0x002e));
+        assert!(inds[0].1.windows(7).any(|w| w == b"5550101"));
+        // Frame 1: Ended with TLV 0x15 CallEndReason (0x0015 = CallRejected)
+        assert!(inds[1].1.windows(7).any(|w| w == [0x15, 4, 0, 1, 2, 0x15, 0x00]));
+        // Frame 2: interface 5, service 5, msg 0x0001, TLV 0x11 TransferRouteMTMessage with GW_PP (6) & raw TPDU (0x04)
+        assert_eq!((inds[2].0, inds[2].1[4], inds[2].1[6], u16::from_le_bytes([inds[2].1[9], inds[2].1[10]])), (5, 5, 4, 0x0001));
+        assert_eq!(inds[2].1[13], 0x11);
+        assert_eq!(inds[2].1[21], 6); // MESSAGE_FORMAT_GW_PP
+        assert_eq!(inds[2].1[24], 0x04); // Raw SMS-DELIVER TP-MTI without leading SMSC byte
     }
 }

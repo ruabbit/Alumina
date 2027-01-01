@@ -20,7 +20,14 @@ impl Machine {
         if id==31||id==32 {let selected=if id==31{&s.inet.peer}else{&s.inet.local};let mut addr=selected.borrow().clone();if addr.is_empty(){if id==31{return Ok(57);}addr=wildcard(family);}self.put_sockaddr(b,c,&addr)?;return Ok(0);}
         if c<width{return Ok(22);}let mut addr=self.read(b,width as usize)?;if addr[1]!=family as u8{return Ok(47);}addr[0]=width as u8;
         let local=if family==2{addr[4]==127||addr[4..8]==[0;4]}else{addr[8..23]==[0;15]&&addr[23]<=1&&addr[24..28]==[0;4]};
-        if cfg!(target_os="macos") && family==2 && addr[4..8]==crate::wireless::ADDRESS && id==104{return Ok(bind(self,s,addr).err().unwrap_or(0));}
+        if cfg!(target_os="macos")
+            && family==2
+            && (addr[4..8]==crate::wireless::ipv4_address()
+                || (crate::cellular_net::device_has_baseband() && addr[4..8]==crate::cellular_net::ipv4_address()))
+            && id==104
+        {
+            return Ok(bind(self,s,addr).err().unwrap_or(0));
+        }
         if !local{return Ok(if id==104{49}else{51});}
         if id==104{return Ok(bind(self,s,addr).err().unwrap_or(0));}
         if s.socket_type!=1{return Ok(45);}if s.endpoint.get().is_some(){return Ok(56);}

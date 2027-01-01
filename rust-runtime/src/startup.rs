@@ -15,6 +15,14 @@ pub struct Pool {
     receiver: Option<Receiver<Vec<PreparedLift>>>,
     workers: Vec<thread::JoinHandle<()>>,
 }
+static TRANSLATOR_WORKER_LIMIT: AtomicUsize = AtomicUsize::new(0);
+
+/// Configure the adaptive background translator worker count (1..=4; 0 = default).
+/// Explicit `ALUMINA_TRANSLATOR_WORKERS` environment variable still takes precedence.
+pub(crate) fn set_translator_worker_limit(limit: usize) {
+    TRANSLATOR_WORKER_LIMIT.store(limit, Ordering::Relaxed);
+}
+
 impl Pool {
     pub fn start(
         template: Arc<VmTemplate>,
@@ -25,10 +33,22 @@ impl Pool {
         let cursor = Arc::new(AtomicUsize::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         let mut workers = vec![];
-        let count = thread::available_parallelism()
+        let default_count = thread::available_parallelism()
             .map_or(1, |n| n.get())
             .saturating_sub(1)
-            .min(4);
+            .clamp(1, 4);
+        let configured = TRANSLATOR_WORKER_LIMIT.load(Ordering::Relaxed);
+        let count = std::env::var("ALUMINA_TRANSLATOR_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|v| v.clamp(1, 4))
+            .unwrap_or_else(|| {
+                if configured > 0 {
+                    configured.clamp(1, 4)
+                } else {
+                    default_count
+                }
+            });
         for i in 0..count {
             let (send, cursor, cancel, file, template, ranges) = (
                 send.clone(),
@@ -407,6 +427,49 @@ fn install_fallback_pool(
     loaded
 }
 
+fn lock_cache_shared(cache_dir: &std::path::Path) -> Option<std::fs::File> {
+    let lock_path = cache_dir.join("cache.lock");
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    loop {
+        if file.try_lock_shared().is_ok() {
+            return Some(file);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn lock_cache_exclusive(cache_dir: &std::path::Path) -> Option<std::fs::File> {
+    let _ = std::fs::create_dir_all(cache_dir);
+    let lock_path = cache_dir.join("cache.lock");
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    loop {
+        if file.try_lock().is_ok() {
+            return Some(file);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 pub fn install_disk_cache(
     lifts: &SharedLifts,
     cpu: &icicle_vm::cpu::Cpu,
@@ -423,6 +486,11 @@ pub fn install_disk_cache(
     }
     lifts.enable_persistence(true);
     let (identity, expected_meta) = disk_cache_meta(cpu, spec, fingerprint, false, None)?;
+    let _shared_guard = if cache_dir.is_dir() {
+        lock_cache_shared(cache_dir)
+    } else {
+        None
+    };
     let meta_path = cache_dir.join("meta.json");
     let ir_path = cache_dir.join("lifts.ir");
     let native_path = cache_dir.join("native.bin");
@@ -595,6 +663,15 @@ pub fn save_disk_cache(
         return Ok(None);
     }
     std::fs::create_dir_all(cache_dir)?;
+    let Some(_exclusive_guard) = lock_cache_exclusive(cache_dir) else {
+        if trace {
+            eprintln!(
+                "jit-cache writer busy (peer instance saving {}); skipping redundant shared write cleanly",
+                cache_dir.display()
+            );
+        }
+        return Ok(None);
+    };
     let ir_path = cache_dir.join("lifts.ir");
     let native_path = cache_dir.join("native.bin");
     let (groups, native) = lifts.export_cache(&ir_path, &native_path, identity)?;

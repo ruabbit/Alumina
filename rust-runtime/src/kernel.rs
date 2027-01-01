@@ -591,7 +591,13 @@ impl Machine {
                     if bytes.len()<108||bytes[93]!=2 {
                         err!(51);
                     }
-                    let seq=u32::from_le_bytes(bytes[20..24].try_into()?);let reply=crate::wireless::route_message(self.process.pid,seq,bytes[96..100].try_into()?);
+                    let seq=u32::from_le_bytes(bytes[20..24].try_into()?);
+                    let dst: [u8; 4] = bytes[96..100].try_into()?;
+                    let reply = match crate::cellular_net::active_transport(self.world.wifi_power.get()) {
+                        crate::cellular_net::ActiveTransport::Wifi => crate::wireless::route_message(self.process.pid, seq, dst),
+                        crate::cellular_net::ActiveTransport::Cellular => crate::cellular_net::pdp_route_message(self.process.pid, seq, dst),
+                        crate::cellular_net::ActiveTransport::Offline => err!(3),
+                    };
                     if let Err(e)=route.write(&reply){err!(e);}self.bsd_return(byte_count,false);return Ok(());
                 }
                 if file.socket_family == 32 && file.socket_type == 2 {
@@ -1327,6 +1333,29 @@ impl Machine {
                 let target_pid = if a == 0 { self.process.pid } else { a };
                 let audited = id == 170;
                 if audited && e == 0 { err!(22); }
+                if target_pid == crate::location_sim::HOST_LOCATION_SIM_PID
+                    && self.program.ends_with("/locationd")
+                {
+                    if audited {
+                        let Ok(token) = self.read(e, 32) else { err!(14); };
+                        if token[20..24] != crate::location_sim::HOST_LOCATION_SIM_PID.to_le_bytes()
+                            || token[28..32] != crate::location_sim::HOST_LOCATION_SIM_VERSION.to_le_bytes()
+                        {
+                            err!(3);
+                        }
+                    }
+                    let bytes = crate::location_sim::host_sim_entitlement_blob();
+                    if (d as usize) < bytes.len() {
+                        if self.pack.ios6() && d >= 8 {
+                            let mut header = [0u8; 8];
+                            header[4..].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
+                            if self.put(c, &header).is_err() { err!(14); }
+                        }
+                        err!(34);
+                    }
+                    if self.put(c, &bytes).is_err() { err!(14); }
+                    0
+                } else {
                 let subject = if target_pid == self.process.pid { self.process.clone() } else {
                     if !self.pack.ios6() && uid != 0 { err!(1); }
                     if self.world.exits.borrow().contains_key(&target_pid) { err!(3); }
@@ -1350,6 +1379,7 @@ impl Machine {
                 }
                 if self.put(c, bytes).is_err() { err!(14); }
                 0
+                }
             }
             433 | 434 | 436 => {
                 if id == 436 && !matches!(b, 1 | 2) { err!(22) }
@@ -2913,18 +2943,42 @@ impl Machine {
                     return Ok(());
                 }
                 #[cfg(target_os="macos")]
-                let en0 = match self.read(c,16) {
-                    Ok(v) if v.starts_with(b"en0\0") => true,
-                    Ok(_) => false,
+                let if_raw = match self.read(c,16) {
+                    Ok(v) => v,
                     Err(_) => err!(14),
                 };
                 #[cfg(target_os = "macos")]
-                if en0 {
+                if if_raw.starts_with(b"en0\0") {
                     use crate::wireless::*;
-                    match b {0xc0206988=>self.put(c+16,&0u32.to_le_bytes())?,0xc0206911=>self.put(c+16,&interface_flags(self.world.wifi_power.get()).to_le_bytes())?,0xc0206921=>self.put(c+16,&sockaddr(ADDRESS))?,0xc0206923=>self.put(c+16,&sockaddr(BROADCAST))?,0xc0206925=>self.put(c+16,&sockaddr(MASK))?,0xc0206933=>self.put(c+16,&1500u32.to_le_bytes())?,0xc0286938=>{let status=if self.world.wifi_power.get(){if snapshot().current.is_some(){3}else{1}}else{0};if let Err(errno)=self.if_media_ioctl(c,&[0x80],0x80,0,status){err!(errno);}},_=>{
+                    match b {0xc0206988=>self.put(c+16,&0u32.to_le_bytes())?,0xc0206911=>self.put(c+16,&interface_flags(self.world.wifi_power.get()).to_le_bytes())?,0xc0206921=>self.put(c+16,&sockaddr(ipv4_address()))?,0xc0206923=>self.put(c+16,&sockaddr(ipv4_broadcast()))?,0xc0206925=>self.put(c+16,&sockaddr(ipv4_mask()))?,0xc0206933=>self.put(c+16,&1500u32.to_le_bytes())?,0xc0286938=>{let status=if self.world.wifi_power.get(){if snapshot().current.is_some(){3}else{1}}else{0};if let Err(errno)=self.if_media_ioctl(c,&[0x80],0x80,0,status){err!(errno);}},_=>{
                         self.bsd_return(45,true);return Ok(());
                     }}
                     self.bsd_return(0,false);return Ok(());
+                }
+                #[cfg(target_os = "macos")]
+                if if_raw.starts_with(b"pdp_ip0\0") && self.pack.device.has_baseband() {
+                    use crate::cellular_net::*;
+                    use crate::wireless::sockaddr;
+                    match b {
+                        0xc0206988 => self.put(c + 16, &0u32.to_le_bytes())?,
+                        0xc0206911 => self.put(c + 16, &pdp_interface_flags().to_le_bytes())?,
+                        0xc0206921 => self.put(c + 16, &sockaddr(ipv4_address()))?,
+                        0xc0206922 | 0xc0206923 => self.put(c + 16, &sockaddr(ipv4_gateway()))?,
+                        0xc0206925 => self.put(c + 16, &sockaddr(ipv4_mask()))?,
+                        0xc0206933 => self.put(c + 16, &CELLULAR_MTU.to_le_bytes())?,
+                        0xc0286938 => {
+                            let status = if cellular_data_active() { 3 } else { 1 };
+                            if let Err(errno) = self.if_media_ioctl(c, &[0x20], 0x20, 0, status) {
+                                err!(errno);
+                            }
+                        }
+                        _ => {
+                            self.bsd_return(45, true);
+                            return Ok(());
+                        }
+                    }
+                    self.bsd_return(0, false);
+                    return Ok(());
                 }
                 if b==0xc1206949 && file.socket_family==30 {let name=self.read(c,16)?;let address=self.read(c+16,28)?;
                     if !name.starts_with(b"lo0\0")||!self.world.loop_addresses.borrow().contains_key(&(30,address)){err!(49);}self.put(c+16,&0u32.to_le_bytes())?;self.bsd_return(0,false);return Ok(());}

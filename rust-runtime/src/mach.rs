@@ -257,6 +257,22 @@ impl Ports {
     pub(crate) fn enqueue_kernel(&self, port: u32, words_: Vec<u32>) {
         self.enqueue_kernel_with_rights(port, words_, Box::default());
     }
+    pub(crate) fn enqueue_location_sim(&self, port: u32, msg: crate::location_sim::SimMigMessage) -> bool {
+        if self.destroyed.borrow().contains(&port) {
+            return false;
+        }
+        self.queues.borrow_mut().entry(port).or_default().push_back(Envelope {
+            timer_expiration: false,
+            _sends: None,
+            receive_rights: Box::default(),
+            port_objects: Default::default(),
+            bytes: msg.bytes,
+            regions: msg.regions,
+            audit: msg.audit,
+        });
+        crate::threads::record_mach_wake(port);
+        true
+    }
     fn enqueue_kernel_with_rights(&self, port: u32, words_: Vec<u32>, receive_rights: Box<[u32]>) {
         if !self.destroyed.borrow().contains(&port) {
             self.queues.borrow_mut().entry(port).or_default().push_back(Envelope {
@@ -1297,7 +1313,16 @@ impl Machine {
                     return Ok(0x10000004);
                 }
             }
-            if matches!(kind, "remoteTask" | "task") && word(&req, 20)? == 3405 && req.len() == 40 {
+            if self.rights.catalog.borrow().get(&remote) == Some(&"locationSimReply") {
+                if is_once {
+                    self.rights.once.remove(&original);
+                    self.rights.names.remove(&original);
+                    self.rights.catalog.borrow_mut().remove(&original);
+                }
+                let msgh_id = word(&req, 20)?;
+                let ret_code = if req.len() >= 36 { word(&req, 32)? as i32 } else { 0 };
+                self.world.location_sim.borrow_mut().record_mig_reply(msgh_id, ret_code);
+            } else if matches!(kind, "remoteTask" | "task") && word(&req, 20)? == 3405 && req.len() == 40 {
                 if self.rights.names.get(&local) != Some(&"receive") { return Ok(0x10000009); }
                 let target = if kind == "task" { self.process.pid } else {
                     let Some(&pid) = self.rights.task_pids.borrow().get(&remote) else { return Ok(0x10000003); };
@@ -1513,6 +1538,19 @@ impl Machine {
                 if is_once {
                     self.rights.once.remove(&original);
                     self.rights.names.remove(&original);
+                }
+                if self.program.ends_with("/locationd") && local != 0 {
+                    let reply_wire = u32::from_le_bytes(env.bytes[8..12].try_into().unwrap_or([0; 4]));
+                    self.world.location_sim.borrow_mut().observe_locationd_send(
+                        self.process.pid,
+                        reply_wire,
+                        &env.bytes,
+                    );
+                } else if self.process.pid == 1 && !env.receive_rights.is_empty() {
+                    self.world
+                        .location_sim
+                        .borrow_mut()
+                        .observe_launchd_reply(dest, &env.receive_rights);
                 }
                 let pointer_event =
                     self.threads.touch_delivery.sent_device_event(&env, self.process.pid);

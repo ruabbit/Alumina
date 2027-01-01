@@ -1,8 +1,12 @@
 //! Outbound Darwin INET sockets. Listening sockets and loopback stay inside the guest.
-use crate::{files::OpenFile, machine::Machine};
+use crate::{
+    cellular_net::{ActiveTransport, SocketShaper},
+    files::OpenFile,
+    machine::Machine,
+};
 use anyhow::Result;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     io, mem,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     ptr,
@@ -42,6 +46,13 @@ pub struct Socket {
     fd: OwnedFd,
     connecting: Cell<bool>,
     next_poll: [Cell<Option<Instant>>; 2],
+    /// True for host-to-guest inbound forwarded streams (`--ssh`, `--forward`,
+    /// `--usbmuxd`) so disconnecting virtual Wi-Fi/Cellular never tears down dev tunnels.
+    local_forward: bool,
+    /// Outbound transport interface bound to this socket (`Wifi` -> `en0`, `Cellular` -> `pdp_ip0`).
+    transport: ActiveTransport,
+    /// Non-blocking 2G/3G/4G bandwidth & RTT latency shaper (active on `Cellular` only).
+    shaper: RefCell<SocketShaper>,
 }
 impl Socket {
     pub(crate) fn from_accepted(stream: std::net::TcpStream) -> std::result::Result<Self, u32> {
@@ -70,11 +81,24 @@ impl Socket {
             fd,
             connecting: false.into(),
             next_poll: Default::default(),
+            local_forward: true,
+            transport: ActiveTransport::Wifi,
+            shaper: RefCell::new(SocketShaper::new(ActiveTransport::Wifi)),
         })
     }
     #[cfg(test)]
     pub(crate) fn raw_fd(&self) -> std::os::fd::RawFd {
         self.fd.as_raw_fd()
+    }
+    fn transport_live(&self, wifi_power: bool) -> bool {
+        if self.local_forward {
+            return true;
+        }
+        match self.transport {
+            ActiveTransport::Wifi => crate::wireless::wifi_link_up(wifi_power),
+            ActiveTransport::Cellular => crate::cellular_net::cellular_data_active(),
+            ActiveTransport::Offline => false,
+        }
     }
     pub(crate) fn poll_revents(&self, events: i16) -> i16 {
         let mut p = libc::pollfd {
@@ -83,9 +107,24 @@ impl Socket {
             revents: 0,
         };
         let rc = unsafe { libc::poll(&mut p, 1, 0) };
-        if rc > 0 { p.revents } else { 0 }
+        let mut revents = if rc > 0 { p.revents } else { 0 };
+        if self.transport == ActiveTransport::Cellular && !self.local_forward {
+            let now = Instant::now();
+            let mut shaper = self.shaper.borrow_mut();
+            if shaper.connect_wait_until(now).is_some() {
+                revents &= !(libc::POLLIN | libc::POLLOUT);
+            } else {
+                if shaper.rx_wait_until(now).is_some() {
+                    revents &= !libc::POLLIN;
+                }
+                if shaper.tx_wait_until(now).is_some() {
+                    revents &= !libc::POLLOUT;
+                }
+            }
+        }
+        revents
     }
-    fn open(family: u32, kind: u32) -> std::result::Result<Self, u32> {
+    fn open(family: u32, kind: u32, transport: ActiveTransport) -> std::result::Result<Self, u32> {
         unsafe {
             let fd = libc::socket(family as i32, kind as i32, 0);
             if fd < 0 {
@@ -107,6 +146,9 @@ impl Socket {
                 fd,
                 connecting: false.into(),
                 next_poll: Default::default(),
+                local_forward: false,
+                transport,
+                shaper: RefCell::new(SocketShaper::new(transport)),
             })
         }
     }
@@ -124,6 +166,21 @@ impl Socket {
     pub fn ready(&self, write: bool) -> Option<u32> {
         let retry = RETRY_AT.get();
         let next = &self.next_poll[usize::from(write)];
+        if self.transport == ActiveTransport::Cellular && !self.local_forward {
+            let now = retry.unwrap_or_else(Instant::now);
+            let mut shaper = self.shaper.borrow_mut();
+            let pending = shaper.connect_wait_until(now).or_else(|| {
+                if write {
+                    shaper.tx_wait_until(now)
+                } else {
+                    shaper.rx_wait_until(now)
+                }
+            });
+            if let Some(until) = pending {
+                next.set(Some(until.min(now + Duration::from_millis(5))));
+                return None;
+            }
+        }
         if retry.zip(next.get()).is_some_and(|(now, until)| now < until) {
             return None;
         }
@@ -203,7 +260,7 @@ fn packet_option(level: u32, option: u32) -> bool {
         )
     )
 }
-fn guest_control(data: &[u8]) -> Vec<u8> {
+fn guest_control(data: &[u8], transport: ActiveTransport) -> Vec<u8> {
     let mut result = Vec::new();
     let mut pos = 0;
     while let Some(header) = data.get(pos..pos + 12) {
@@ -215,14 +272,26 @@ fn guest_control(data: &[u8]) -> Vec<u8> {
         let kind = i32::from_ne_bytes(header[8..].try_into().unwrap());
         let mut content = data[pos + 12..pos + len].to_vec();
         match (level, kind) {
-            (libc::IPPROTO_IP, libc::IP_RECVIF) => content = crate::wireless::link().to_vec(),
+            (libc::IPPROTO_IP, libc::IP_RECVIF) => {
+                content = match transport {
+                    ActiveTransport::Cellular => crate::cellular_net::pdp_link().to_vec(),
+                    _ => crate::wireless::link().to_vec(),
+                };
+            }
             (libc::IPPROTO_IP, libc::IP_RECVDSTADDR)
                 if content.len() == 4 && !(224..=239).contains(&content[0]) =>
             {
-                content = crate::wireless::ADDRESS.to_vec()
+                content = match transport {
+                    ActiveTransport::Cellular => crate::cellular_net::ipv4_address().to_vec(),
+                    _ => crate::wireless::ipv4_address().to_vec(),
+                };
             }
             (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) if content.len() == 20 => {
-                content[16..].copy_from_slice(&2u32.to_ne_bytes())
+                let idx: u32 = match transport {
+                    ActiveTransport::Cellular => u32::from(crate::cellular_net::CELLULAR_IF_INDEX),
+                    _ => 2,
+                };
+                content[16..].copy_from_slice(&idx.to_ne_bytes())
             }
             _ => {}
         }
@@ -348,16 +417,22 @@ impl Machine {
             if ptr == 0 || !(connecting || (send && s.socket_type == 2)) {
                 return Ok(None);
             }
+            let transport = crate::cellular_net::active_transport(self.world.wifi_power.get());
+            if transport == ActiveTransport::Offline {
+                crate::cellular_net::record_connect(ActiveTransport::Offline);
+                return Ok(Some(fail(libc::ENETUNREACH as u32)));
+            }
             if std::env::var_os("ARMV7_TRACE_EGRESS").is_some() {
                 eprintln!(
-                    "outbound {} family={} type={} port={}",
+                    "outbound {} via={} family={} type={} port={}",
                     self.program,
+                    transport.as_str(),
                     s.socket_family,
                     s.socket_type,
                     u16::from_be_bytes([addr[2], addr[3]])
                 );
             }
-            match Socket::open(s.socket_family, s.socket_type) {
+            match Socket::open(s.socket_family, s.socket_type, transport) {
                 Ok(h) => {
                     for (&(level, opt), v) in s.options.borrow().iter() {
                         if packet_option(level, opt)
@@ -366,6 +441,7 @@ impl Machine {
                             return Ok(Some(fail(e)));
                         }
                     }
+                    crate::cellular_net::record_connect(transport);
                     *s.host.borrow_mut() = Some(h);
                 }
                 Err(e) => return Ok(Some(fail(e))),
@@ -376,6 +452,9 @@ impl Machine {
         let fd = host.fd.as_raw_fd();
         let nonblock = s.flags.get() & 4 != 0;
         if connecting {
+            if !host.transport_live(self.world.wifi_power.get()) {
+                return Ok(Some(fail(libc::ENETUNREACH as u32)));
+            }
             if host.connecting.get() {
                 if host.ready(true).is_none() {
                     return Ok(Some(if nonblock { fail(37) } else { None }));
@@ -386,6 +465,17 @@ impl Machine {
             }
             let rc = unsafe { libc::connect(fd, addr.as_ptr().cast(), width as _) };
             if rc == 0 {
+                if host.transport == ActiveTransport::Cellular
+                    && !host.local_forward
+                    && host.shaper.borrow_mut().connect_wait_until(Instant::now()).is_some()
+                {
+                    host.connecting.set(true);
+                    return Ok(Some(if nonblock {
+                        fail(libc::EINPROGRESS as u32)
+                    } else {
+                        None
+                    }));
+                }
                 return Ok(Some(success(0)));
             }
             let err = error();
@@ -418,7 +508,11 @@ impl Machine {
                 return Ok(Some(fail(error())));
             }
             if id == 32 && name[1] == 2 && name[4..8] != [0; 4] {
-                name[4..8].copy_from_slice(&crate::wireless::ADDRESS);
+                let guest_ip = match host.transport {
+                    ActiveTransport::Cellular => crate::cellular_net::ipv4_address(),
+                    _ => crate::wireless::ipv4_address(),
+                };
+                name[4..8].copy_from_slice(&guest_ip);
             }
             if id == 32
                 && let Some(port) = s.inet.local.borrow().get(2..4)
@@ -443,8 +537,24 @@ impl Machine {
             return Ok(Some(success(0)));
         }
         if id == 121 {
+            if !host.transport_live(self.world.wifi_power.get()) {
+                return Ok(Some(fail(libc::ENETUNREACH as u32)));
+            }
+            if host.transport == ActiveTransport::Cellular && !host.local_forward {
+                let now = Instant::now();
+                let mut shaper = host.shaper.borrow_mut();
+                if shaper.connect_wait_until(now).is_some() || shaper.tx_wait_until(now).is_some() {
+                    return Ok(Some(if nonblock { fail(libc::EAGAIN as u32) } else { None }));
+                }
+            }
             let bytes = match self.gather_iov(b,c) { Ok(bytes) => bytes, Err(errno) => return Ok(Some(fail(errno))) };
             let rc = unsafe { libc::send(fd,bytes.as_ptr().cast(),bytes.len(),0) };
+            if rc > 0 && !host.local_forward {
+                crate::cellular_net::record_tx(host.transport, rc as usize);
+                if host.transport == ActiveTransport::Cellular {
+                    host.shaper.borrow_mut().charge_tx(Instant::now(), rc as usize);
+                }
+            }
             return Ok(Some(result(rc,nonblock)));
         }
         if !send && !receive {
@@ -478,6 +588,16 @@ impl Machine {
             return Ok(Some(fail(22)));
         }
         if send {
+            if !host.transport_live(self.world.wifi_power.get()) {
+                return Ok(Some(fail(libc::ENETUNREACH as u32)));
+            }
+            if host.transport == ActiveTransport::Cellular && !host.local_forward {
+                let now = Instant::now();
+                let mut shaper = host.shaper.borrow_mut();
+                if shaper.connect_wait_until(now).is_some() || shaper.tx_wait_until(now).is_some() {
+                    return Ok(Some(if nonblock { fail(libc::EAGAIN as u32) } else { None }));
+                }
+            }
             let mut bytes = Vec::with_capacity(total as usize);
             for (p, n) in vectors {
                 bytes.extend(self.read(p, n as usize)?);
@@ -497,12 +617,26 @@ impl Machine {
                     if ptr != 0 { width as _ } else { 0 },
                 )
             };
+            if rc > 0 && !host.local_forward {
+                crate::cellular_net::record_tx(host.transport, rc as usize);
+                if host.transport == ActiveTransport::Cellular {
+                    host.shaper.borrow_mut().charge_tx(Instant::now(), rc as usize);
+                }
+            }
             return Ok(Some(result(rc, nonblock)));
+        }
+        if !host.transport_live(self.world.wifi_power.get()) {
+            return Ok(Some(fail(libc::ENETUNREACH as u32)));
         }
         if host.ready(false).is_none() && total != 0 {
             return Ok(Some(if nonblock { fail(35) } else { None }));
         }
-        let mut bytes = vec![0; total as usize];
+        let read_len = if host.transport == ActiveTransport::Cellular && !host.local_forward {
+            host.shaper.borrow().recv_cap(total as usize)
+        } else {
+            total as usize
+        };
+        let mut bytes = vec![0; read_len];
         let mut peeraddr = [0u8; 28];
         let mut size = 28;
         let mut iov = libc::iovec {
@@ -522,6 +656,12 @@ impl Machine {
         let rc = unsafe { libc::recvmsg(fd, &mut msg, flags) };
         if rc < 0 {
             return Ok(Some(result(rc, nonblock)));
+        }
+        if rc > 0 && !host.local_forward {
+            crate::cellular_net::record_rx(host.transport, rc as usize);
+            if host.transport == ActiveTransport::Cellular {
+                host.shaper.borrow_mut().charge_rx(Instant::now(), rc as usize);
+            }
         }
         size = msg.msg_namelen;
         let mut rest = &bytes[..rc as usize];
@@ -548,7 +688,7 @@ impl Machine {
                     (msg.msg_controllen as usize).min(std::mem::size_of_val(&control)),
                 )
             };
-            let ancillary = guest_control(raw);
+            let ancillary = guest_control(raw, host.transport);
             let copied = cap.min(ancillary.len());
             if copied != 0 {
                 self.put(ptr, &ancillary[..copied])?;
@@ -572,7 +712,14 @@ mod tests {
         use std::io::Write;
         use std::os::unix::net::UnixStream;
         let (reader, mut writer) = UnixStream::pair().unwrap();
-        let socket = Socket {fd: reader.into(), connecting: false.into(), next_poll: Default::default()};
+        let socket = Socket {
+            fd: reader.into(),
+            connecting: false.into(),
+            next_poll: Default::default(),
+            local_forward: false,
+            transport: ActiveTransport::Wifi,
+            shaper: RefCell::new(SocketShaper::new(ActiveTransport::Wifi)),
+        };
         assert_eq!(retry_blocked(|| socket.ready(false)), None);
         let deadline=socket.next_poll[0].get().unwrap();
         writer.write_all(b"data").unwrap();
@@ -587,7 +734,14 @@ mod tests {
     fn scheduler_retry_reports_readable_eof_and_writable_socket() {
         use std::os::unix::net::UnixStream;
         let (reader, writer) = UnixStream::pair().unwrap();
-        let socket = Socket { fd: reader.into(), connecting: false.into(), next_poll: Default::default() };
+        let socket = Socket {
+            fd: reader.into(),
+            connecting: false.into(),
+            next_poll: Default::default(),
+            local_forward: false,
+            transport: ActiveTransport::Wifi,
+            shaper: RefCell::new(SocketShaper::new(ActiveTransport::Wifi)),
+        };
         assert_eq!(retry_blocked(|| socket.ready(true)), Some(1));
         drop(writer);
         assert_eq!(retry_blocked(|| socket.ready(false)), Some(0));
@@ -607,10 +761,234 @@ mod tests {
             packet.extend(data);
             packet.resize(packet.len().next_multiple_of(4), 0);
         }
-        let result = guest_control(&packet);
-        assert_eq!(&result[12..16], &crate::wireless::ADDRESS);
+        let result = guest_control(&packet, ActiveTransport::Wifi);
+        assert_eq!(&result[12..16], &crate::wireless::ipv4_address());
         assert_eq!(&result[28..45], &crate::wireless::link());
         assert_eq!(result[60], 59);
         assert_eq!(result.len(), 64);
+
+        let cell = guest_control(&packet, ActiveTransport::Cellular);
+        assert_eq!(&cell[12..16], &crate::cellular_net::ipv4_address());
+        assert_eq!(&cell[28..44], &crate::cellular_net::pdp_link());
+    }
+
+    #[test]
+    fn disconnected_and_searching_wifi_block_non_loopback_outbound_sockets() -> anyhow::Result<()> {
+        use crate::{machine::Machine, macho, pack::Pack, wifi_config::{WifiConfig, WifiConnectionState}};
+        let prev = crate::wireless::config();
+        let result = (|| -> anyhow::Result<()> {
+            let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+            let mut machine = Machine::empty(Pack::empty(), &resources, "/probe", false)?;
+            macho::map(&mut machine.vm.cpu, 0x3000, 4096, 3)?;
+            // 198.51.100.10:80 (TEST-NET-2 non-loopback)
+            let mut remote = [0u8; 16];
+            remote[0] = 16;
+            remote[1] = 2;
+            remote[2..4].copy_from_slice(&80u16.to_be_bytes());
+            remote[4..8].copy_from_slice(&[198, 51, 100, 10]);
+            machine.put(0x3000, &remote)?;
+
+            let sock = Rc::new(OpenFile {
+                socket_family: 2,
+                socket_type: 1,
+                ..OpenFile::new("socket", 2)
+            });
+
+            // Disconnected -> ENETUNREACH (51) without opening a host socket.
+            crate::wireless::set_config(WifiConfig {
+                state: WifiConnectionState::Disconnected,
+                ..WifiConfig::default()
+            });
+            let reply = machine.host_socket_call(&sock, 98, [0, 0x3000, 16, 0, 0, 0])?;
+            assert_eq!(reply, Some(fail(libc::ENETUNREACH as u32)));
+            assert!(sock.host.borrow().is_none());
+
+            // Searching -> ENETUNREACH (51) as well.
+            crate::wireless::set_config(WifiConfig {
+                state: WifiConnectionState::Searching,
+                ..WifiConfig::default()
+            });
+            let reply = machine.host_socket_call(&sock, 98, [0, 0x3000, 16, 0, 0, 0])?;
+            assert_eq!(reply, Some(fail(libc::ENETUNREACH as u32)));
+            assert!(sock.host.borrow().is_none());
+
+            // Loopback (127.0.0.1:22) is still NOT intercepted by host_net when Disconnected.
+            let mut loopback = [0u8; 16];
+            loopback[0] = 16;
+            loopback[1] = 2;
+            loopback[2..4].copy_from_slice(&22u16.to_be_bytes());
+            loopback[4..8].copy_from_slice(&[127, 0, 0, 1]);
+            machine.put(0x3100, &loopback)?;
+            let loop_reply = machine.host_socket_call(&sock, 98, [0, 0x3100, 16, 0, 0, 0])?;
+            assert_eq!(loop_reply, None);
+
+            // Inbound host-to-guest forwarded sockets (`from_accepted`, e.g. --ssh)
+            // remain able to send even while virtual Wi-Fi is Disconnected.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let addr = listener.local_addr()?;
+            let mut client = std::net::TcpStream::connect(addr)?;
+            let (server_stream, _) = listener.accept()?;
+            let fwd_sock = Rc::new(OpenFile {
+                socket_family: 2,
+                socket_type: 1,
+                host: std::cell::RefCell::new(Some(Socket::from_accepted(server_stream).unwrap())),
+                ..OpenFile::new("socket", 2)
+            });
+            machine.put(0x3200, b"SSH-2.0\n")?;
+            let fwd_reply = machine.host_socket_call(&fwd_sock, 133, [0, 0x3200, 8, 0, 0, 0])?;
+            assert_eq!(fwd_reply, Some(success(8)));
+            let mut got = [0u8; 8];
+            std::io::Read::read_exact(&mut client, &mut got)?;
+            assert_eq!(&got, b"SSH-2.0\n");
+
+            // Reconnecting restores outbound_traffic_allowed.
+            crate::wireless::set_config(WifiConfig {
+                state: WifiConnectionState::Connected,
+                ..WifiConfig::default()
+            });
+            assert!(crate::wireless::outbound_traffic_allowed(true));
+            Ok(())
+        })();
+        crate::wireless::set_config(prev);
+        result
+    }
+
+    #[test]
+    fn cellular_pdp_socket_transfers_real_tcp_bytes_when_wifi_is_off_and_drops_when_disabled() -> anyhow::Result<()> {
+        use crate::{
+            baseband::{BasebandRuntime, CellularDataConfig, RadioAccessTech, RegistrationState, SimCardState},
+            machine::Machine,
+            macho,
+            pack::Pack,
+            wifi_config::{WifiConfig, WifiConnectionState},
+        };
+        use std::io::{Read, Write};
+
+        let prev_wifi = crate::wireless::config();
+        let prev_bb_on = crate::modem_usb::enabled();
+        let prev_prof = crate::modem_usb::active_profile();
+        let prev_sim = crate::modem_usb::active_sim();
+
+        let result = (|| -> anyhow::Result<()> {
+            // Find a non-loopback local IPv4 if available (via UDP route probe; read-only).
+            let probe = std::net::UdpSocket::bind("0.0.0.0:0")?;
+            let lan_ip = if probe.connect("8.8.8.8:80").is_ok() {
+                match probe.local_addr()?.ip() {
+                    std::net::IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => Some(v4),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let Some(lan_ip) = lan_ip else {
+                // Host has no non-loopback IPv4 interface; skip live LAN TCP socket assertion.
+                return Ok(());
+            };
+
+            let listener = std::net::TcpListener::bind((lan_ip, 0))?;
+            let port = listener.local_addr()?.port();
+            let server = std::thread::spawn(move || -> anyhow::Result<Vec<u8>> {
+                let (mut stream, _) = listener.accept()?;
+                let mut req = [0u8; 16];
+                stream.read_exact(&mut req)?;
+                stream.write_all(b"CELLULAR-PONG-OK")?;
+                Ok(req.to_vec())
+            });
+
+            crate::cellular_net::reset_telemetry();
+            crate::wireless::set_config(WifiConfig {
+                state: WifiConnectionState::Disconnected,
+                ..WifiConfig::default()
+            });
+            crate::modem_usb::set_enabled(true);
+            crate::modem_usb::set_sim(Some(crate::modem_usb::Sim::synthetic("46001")));
+            let mut rt = BasebandRuntime::default();
+            rt.sim_state = SimCardState::Inserted;
+            rt.registration = RegistrationState::Registered;
+            rt.rat = RadioAccessTech::Lte;
+            rt.data.enabled = true;
+            rt.data.apn = "3gnet".into();
+            rt.data.latency_ms = Some(25);
+            rt.data.shaping_enabled = true;
+            crate::modem_usb::set_profile(rt.clone());
+            crate::cellular_net::configure_runtime(true, "46001", &rt.data);
+
+            let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+            let mut machine = Machine::empty(Pack::empty(), &resources, "/probe", false)?;
+            machine.world.wifi_power.set(false);
+            macho::map(&mut machine.vm.cpu, 0x3000, 8192, 3)?;
+
+            let mut remote = [0u8; 16];
+            remote[0] = 16;
+            remote[1] = 2;
+            remote[2..4].copy_from_slice(&port.to_be_bytes());
+            remote[4..8].copy_from_slice(&lan_ip.octets());
+            machine.put(0x3000, &remote)?;
+
+            let sock = Rc::new(OpenFile {
+                socket_family: 2,
+                socket_type: 1,
+                ..OpenFile::new("socket", 2)
+            });
+
+            // Blocking connect cooperates with 25ms RTT deadline via retry loop.
+            let t0 = Instant::now();
+            loop {
+                match machine.host_socket_call(&sock, 98, [0, 0x3000, 16, 0, 0, 0])? {
+                    Some(Some((0, false))) => break,
+                    Some(Some((e, true))) => anyhow::bail!("unexpected cellular connect error {e}"),
+                    Some(None) => std::thread::sleep(Duration::from_millis(5)),
+                    other => anyhow::bail!("unexpected cellular connect reply {other:?}"),
+                }
+            }
+            assert!(t0.elapsed() >= Duration::from_millis(20), "cellular RTT should pace connect");
+
+            // getsockname reports pdp_ip0 address (10.64.0.2), NOT en0 (10.0.2.15).
+            machine.put(0x3100, &16u32.to_le_bytes())?;
+            assert_eq!(machine.host_socket_call(&sock, 32, [0, 0x3110, 0x3100, 0, 0, 0])?, Some(success(0)));
+            let local_sa = machine.read(0x3110, 16)?;
+            assert_eq!(&local_sa[4..8], &crate::cellular_net::DEFAULT_CELLULAR_IPV4);
+
+            // Real TX + RX over Cellular (pdp_ip0) with Wi-Fi OFF.
+            machine.put(0x3200, b"CELLULAR-PING-09")?;
+            let tx_reply = machine.host_socket_call(&sock, 133, [0, 0x3200, 16, 0, 0, 0])?;
+            assert_eq!(tx_reply, Some(success(16)));
+
+            let mut received = Vec::new();
+            while received.len() < 16 {
+                match machine.host_socket_call(&sock, 29, [0, 0x3300, 16, 0, 0, 0])? {
+                    Some(Some((n, false))) if n > 0 => received.extend(machine.read(0x3300, n as usize)?),
+                    Some(None) => std::thread::sleep(Duration::from_millis(5)),
+                    other => anyhow::bail!("unexpected cellular recv reply {other:?}"),
+                }
+            }
+            assert_eq!(&received, b"CELLULAR-PONG-OK");
+            assert_eq!(server.join().unwrap()?, b"CELLULAR-PING-09");
+
+            let snap = crate::cellular_net::telemetry_snapshot(false);
+            assert_eq!(snap.active_transport, ActiveTransport::Cellular);
+            assert_eq!(snap.wifi_connects, 0);
+            assert_eq!(snap.wifi_tx_bytes, 0);
+            assert_eq!(snap.wifi_rx_bytes, 0);
+            assert_eq!(snap.cellular_connects, 1);
+            assert_eq!(snap.cellular_tx_bytes, 16);
+            assert_eq!(snap.cellular_rx_bytes, 16);
+
+            // Disabling cellular data immediately blocks further send/recv with ENETUNREACH.
+            rt.data.enabled = false;
+            crate::modem_usb::set_profile(rt);
+            assert_eq!(
+                machine.host_socket_call(&sock, 133, [0, 0x3200, 16, 0, 0, 0])?,
+                Some(fail(libc::ENETUNREACH as u32))
+            );
+            Ok(())
+        })();
+
+        crate::wireless::set_config(prev_wifi);
+        crate::modem_usb::set_enabled(prev_bb_on);
+        crate::modem_usb::set_profile(prev_prof);
+        crate::modem_usb::set_sim(prev_sim);
+        crate::cellular_net::configure_runtime(false, "46001", &CellularDataConfig::default());
+        result
     }
 }

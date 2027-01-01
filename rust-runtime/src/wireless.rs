@@ -1,6 +1,13 @@
+use crate::wifi_config::{
+    DEFAULT_BSSID, DEFAULT_GATEWAY, DEFAULT_IPV4, DEFAULT_RSSI_DBM, DEFAULT_SSID,
+    DEFAULT_SUBNET_MASK, WifiConfig, WifiConnectionState, WifiSecurity, WifiSourceMode,
+};
 use std::{
     collections::BTreeMap,
-    sync::{OnceLock, RwLock},
+    sync::{
+        OnceLock, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 #[derive(Clone, Debug)]
@@ -8,28 +15,71 @@ pub struct AccessPoint {
     pub rssi: i64,
     pub bssid: String,
     pub channel: u16,
+    pub security: WifiSecurity,
 }
 #[derive(Clone, Debug)]
 pub struct Wifi {
     pub current: Option<String>,
     pub networks: BTreeMap<String, AccessPoint>,
     pub simulated: bool,
+    pub state: WifiConnectionState,
 }
 impl Default for Wifi {
     fn default() -> Self {
-        let name = "ARMv7 Wi-Fi".to_owned();
+        let name = DEFAULT_SSID.to_owned();
         Self {
             current: Some(name.clone()),
             networks: BTreeMap::from([(
                 name,
                 AccessPoint {
-                    rssi: -48,
-                    bssid: "02:00:00:00:00:01".into(),
+                    rssi: i64::from(DEFAULT_RSSI_DBM),
+                    bssid: DEFAULT_BSSID.into(),
                     channel: 1,
+                    security: WifiSecurity::Open,
                 },
             )]),
             simulated: true,
+            state: WifiConnectionState::Connected,
         }
+    }
+}
+
+static RUNTIME_CONFIG: OnceLock<RwLock<WifiConfig>> = OnceLock::new();
+static CONFIG_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn config_lock() -> &'static RwLock<WifiConfig> {
+    RUNTIME_CONFIG.get_or_init(|| RwLock::new(WifiConfig::default()))
+}
+
+pub fn config() -> WifiConfig {
+    config_lock().read().unwrap().clone()
+}
+
+pub fn set_config(cfg: WifiConfig) {
+    *config_lock().write().unwrap() = cfg;
+    CONFIG_GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
+pub fn config_generation() -> u64 {
+    CONFIG_GENERATION.load(Ordering::Acquire)
+}
+
+fn wifi_from_config(cfg: &WifiConfig) -> Wifi {
+    let current = (cfg.state == WifiConnectionState::Connected).then(|| cfg.ssid.clone());
+    let networks = BTreeMap::from([(
+        cfg.ssid.clone(),
+        AccessPoint {
+            rssi: i64::from(cfg.rssi_dbm),
+            bssid: cfg.bssid.clone(),
+            channel: cfg.channel,
+            security: cfg.security,
+        },
+    )]);
+    Wifi {
+        current,
+        networks,
+        simulated: true,
+        state: cfg.state,
     }
 }
 #[cfg(target_os = "macos")]
@@ -57,14 +107,21 @@ fn read_host() -> Option<Wifi> {
                     rssi: row["rssi"].as_i64()?,
                     bssid: row["bssid"].as_str()?.to_owned(),
                     channel: u16::try_from(row["channel"].as_u64()?).ok()?,
+                    security: WifiSecurity::Open,
                 },
             ))
         })
         .collect();
+    let state = if current.is_some() {
+        WifiConnectionState::Connected
+    } else {
+        WifiConnectionState::Disconnected
+    };
     Some(Wifi {
         current,
         networks,
         simulated: false,
+        state,
     })
 }
 #[cfg(not(target_os = "macos"))]
@@ -82,17 +139,26 @@ pub fn request_access() {
 
 // Scans can take several seconds. Keep them off the guest execution thread.
 pub fn snapshot() -> Wifi {
-    static STATE: OnceLock<RwLock<(Wifi, Option<Instant>)>> = OnceLock::new();
-    let state = STATE.get_or_init(|| RwLock::new((Wifi::default(), None)));
+    let cfg = config();
+    if cfg.source == WifiSourceMode::Simulated {
+        return wifi_from_config(&cfg);
+    }
+    static STATE: OnceLock<RwLock<(Option<Wifi>, Option<Instant>)>> = OnceLock::new();
+    let state = STATE.get_or_init(|| RwLock::new((None, None)));
     let mut s = state.write().unwrap();
     if s.1.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
         s.1 = Some(Instant::now());
         std::thread::spawn(move || {
-            let result = read_host().unwrap_or_default();
+            let result = read_host();
             state.write().unwrap().0 = result;
         });
     }
-    s.0.clone()
+    let mut view = s.0.clone().unwrap_or_else(|| wifi_from_config(&cfg));
+    if cfg.state != WifiConnectionState::Connected {
+        view.current = None;
+        view.state = cfg.state;
+    }
+    view
 }
 
 pub fn adapter_address(suffix: u8) -> [u8; 6] {
@@ -100,22 +166,56 @@ pub fn adapter_address(suffix: u8) -> [u8; 6] {
     [(uuid[0] & 0xfc) | 2, uuid[1], uuid[2], uuid[3], uuid[4], suffix]
 }
 // The en0 link address follows the board's WLAN identity: the virtual board
-// UUID by default, or the donor/virtual identity selected for this launch.
+// UUID by default, or the donor/virtual identity (or explicit Wi-Fi MAC
+// override) selected for this launch. Modifying AP BSSID never modifies this.
 static ADAPTER: RwLock<Option<[u8; 6]>> = RwLock::new(None);
 pub fn set_adapter_address(address: [u8; 6]) {
     *ADAPTER.write().unwrap() = Some(address);
 }
+pub fn clear_adapter_address() {
+    *ADAPTER.write().unwrap() = None;
+}
 pub fn adapter() -> [u8; 6] {
     ADAPTER.read().unwrap().unwrap_or_else(|| adapter_address(1))
+}
+pub fn adapter_mac_string() -> String {
+    let [a, b, c, d, e, f] = adapter();
+    format!("{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}")
 }
 pub fn link() -> [u8; 17] {
     let [a,b,c,d,e,f] = adapter();
     [17,18,2,0,6,3,6,0,b'e',b'n',b'0',a,b,c,d,e,f]
 }
-pub const ADDRESS: [u8; 4] = [10, 0, 2, 15];
-pub const ROUTER: [u8; 4] = [10, 0, 2, 2];
-pub const MASK: [u8; 4] = [255, 255, 255, 0];
+#[allow(dead_code)]
+pub const ADDRESS: [u8; 4] = DEFAULT_IPV4;
+#[allow(dead_code)]
+pub const ROUTER: [u8; 4] = DEFAULT_GATEWAY;
+#[allow(dead_code)]
+pub const MASK: [u8; 4] = DEFAULT_SUBNET_MASK;
+#[allow(dead_code)]
 pub const BROADCAST: [u8; 4] = [10, 0, 2, 255];
+
+pub fn ipv4_address() -> [u8; 4] {
+    config().effective_ipv4()
+}
+pub fn ipv4_router() -> [u8; 4] {
+    config().effective_gateway()
+}
+pub fn ipv4_mask() -> [u8; 4] {
+    config().effective_mask()
+}
+pub fn ipv4_broadcast() -> [u8; 4] {
+    config().effective_broadcast()
+}
+pub fn dns_servers() -> Vec<[u8; 4]> {
+    config().effective_dns()
+}
+pub fn wifi_link_up(power: bool) -> bool {
+    power && snapshot().current.is_some()
+}
+pub fn outbound_traffic_allowed(power: bool) -> bool {
+    wifi_link_up(power)
+}
 pub fn sockaddr(ip: [u8; 4]) -> [u8; 16] {
     let mut addr = [0; 16];
     addr[..2].copy_from_slice(&[16, 2]);
@@ -142,7 +242,7 @@ pub fn interface_record(family: u32, flags: u16) -> Vec<u8> {
         hdr[..5].copy_from_slice(&[68, 0, 5, 12, 0xa4]);
         hdr[12] = 2;
         msg.extend(hdr);
-        for ip in [MASK, ADDRESS, BROADCAST] {
+        for ip in [ipv4_mask(), ipv4_address(), ipv4_broadcast()] {
             msg.extend(sockaddr(ip));
         }
     }
@@ -260,7 +360,7 @@ pub mod guest {
         record[16..18].copy_from_slice(&(-92i16).to_le_bytes());
         record[18..20].copy_from_slice(&(ap.rssi.clamp(-127, 0) as i16).to_le_bytes());
         record[20..22].copy_from_slice(&100u16.to_le_bytes());
-        record[22..24].copy_from_slice(&1u16.to_le_bytes()); // virtual infrastructure BSS
+        record[22..24].copy_from_slice(&ap.security.capability_bits().to_le_bytes()); // ESS [+ Privacy]
         let mut mac = ap.bssid.split(':');
         for byte in &mut record[24..30] { *byte = u8::from_str_radix(mac.next()?, 16).ok()?; }
         if mac.next().is_some() { return None; }
@@ -326,9 +426,19 @@ pub mod guest {
                 (0, words(&[1, 1, 1, channel, if channel <= 14 { 0xa } else { 0xc }]))
             }
             19 => (u32::from(powered), words(&[1, 1, powered.into(), 0, 0, 0])),
-            13 => { let state = if current.is_some() { 4 } else { 0 }; (state, words(&[1, state])) }
+            13 => {
+                let effective = if current.is_some() {
+                    super::WifiConnectionState::Connected
+                } else if wifi.state == super::WifiConnectionState::Searching {
+                    super::WifiConnectionState::Searching
+                } else {
+                    super::WifiConnectionState::Disconnected
+                };
+                let state = effective.apple80211_state(powered);
+                (state, words(&[1, state]))
+            }
             15 => (1, words(&[1, 1])), // station mode
-            1 | 4 | 9 | 16 | 17 | 103 => {
+            1 | 2 | 4 | 9 | 16 | 17 | 103 => {
                 let (ssid, ap) = current.ok_or(6u32)?;
                 let channel = u32::from(ap.channel);
                 let flags = if channel <= 14 { 0x0a } else { 0x0c };
@@ -336,6 +446,10 @@ pub mod guest {
                 let noise = -92i32;
                 match kind {
                     1 => (0, ssid.as_bytes().to_vec()),
+                    2 => {
+                        let (lower, upper) = ap.security.apple80211_auth_types();
+                        (0, words(&[1, lower, upper]))
+                    }
                     4 => (0, words(&[1, 1, channel, flags])),
                     16 => (0, words(&[1, 1, 1, rssi as u32, 0, 0, 0, rssi as u32, 0, 0, 0, 0, 0])),
                     17 => (0, words(&[1, 1, 1, noise as u32, 0, 0, 0, noise as u32, 0, 0, 0, 0, 0])),
@@ -387,6 +501,12 @@ pub mod guest {
         trailer
     }
 
+    pub(crate) fn link_down_trailer() -> Vec<u8> {
+        let mut trailer = vec![0u8; 0x6c];
+        trailer[0..4].copy_from_slice(&1u32.to_le_bytes()); // isLinkdown = 1
+        trailer
+    }
+
     impl Machine {
         fn next_event_id(&self) -> u32 {
             let id = self.world.event_id.get().wrapping_add(1);
@@ -433,15 +553,38 @@ pub mod guest {
         /// device and armed its link-quality timers. A wifid that restarts opens
         /// a new socket, which gets the announcement again.
         pub(crate) fn sync_wifi_link_events(&self, wifi: &super::Wifi) {
-            let associated = wifi.current.as_deref().and_then(|ssid| wifi.networks.get(ssid));
-            if !self.world.wifi_power.get() || associated.is_none() {
+            let associated = wifi
+                .current
+                .as_deref()
+                .and_then(|ssid| wifi.networks.get(ssid).map(|ap| (ssid, ap)));
+            if !self.world.wifi_power.get() {
                 self.world.wifi_link_reported.set(false);
+                *self.world.wifi_associated_key.borrow_mut() = None;
                 return;
             }
-            let rssi = associated.map_or(0, |ap| ap.rssi.clamp(-127, 0) as i32);
+            let Some((ssid, ap)) = associated else {
+                if self.world.wifi_link_reported.get() {
+                    let event = kernel_event(self.next_event_id(), LINK_CHANGED, &link_down_trailer());
+                    let delivered = self.deliver_kernel_event(&event, |_| {});
+                    if std::env::var_os("ARMV7_TRACE_RADIO").is_some() {
+                        eprintln!("wifi kev link_down subscribers={delivered}");
+                    }
+                }
+                self.world.wifi_link_reported.set(false);
+                self.world.wifi_rssi_reported.set(None);
+                *self.world.wifi_associated_key.borrow_mut() = None;
+                return;
+            };
+            let rssi = ap.rssi.clamp(-127, 0) as i32;
             let sinks_alive = self.world.wifi_link_sinks.borrow().iter()
                 .all(|sink| sink.upgrade().is_some_and(|file| !file.defunct.get()));
-            let link = !self.world.wifi_link_reported.get() || !sinks_alive;
+            let assoc_changed = self
+                .world
+                .wifi_associated_key
+                .borrow()
+                .as_ref()
+                .is_none_or(|(s, b)| s != ssid || b != &ap.bssid);
+            let link = !self.world.wifi_link_reported.get() || !sinks_alive || assoc_changed;
             if !link && self.world.wifi_rssi_reported.get() == Some(rssi) {
                 return;
             }
@@ -457,6 +600,7 @@ pub mod guest {
             }
             if link {
                 *self.world.wifi_link_sinks.borrow_mut() = sinks;
+                *self.world.wifi_associated_key.borrow_mut() = Some((ssid.to_owned(), ap.bssid.clone()));
             }
             self.world.wifi_link_reported.set(true);
             self.world.wifi_rssi_reported.set(Some(rssi));
@@ -637,12 +781,12 @@ pub fn route_message(pid: u32, seq: u32, dst: [u8; 4]) -> Vec<u8> {
     msg[16..20].copy_from_slice(&pid.to_le_bytes());
     msg[20..24].copy_from_slice(&seq.to_le_bytes());
     msg[40..44].copy_from_slice(&1500u32.to_le_bytes());
-    for ip in [dst, ROUTER, [0; 4]] {
+    for ip in [dst, ipv4_router(), [0; 4]] {
         msg.extend(sockaddr(ip));
     }
     msg.extend(link());
     msg.extend([0; 3]);
-    msg.extend(sockaddr(ADDRESS));
+    msg.extend(sockaddr(ipv4_address()));
     let size = msg.len() as u16;
     msg[..2].copy_from_slice(&size.to_le_bytes());
     msg
@@ -720,8 +864,9 @@ mod tests {
         let mut machine = Machine::empty(Pack::empty(), &resources, "/probe", false)?;
         let view = |rssi: i64| Wifi {
             current: Some("lab".to_owned()),
-            networks: BTreeMap::from([("lab".to_owned(), AccessPoint { rssi, bssid: "02:00:00:00:00:09".to_owned(), channel: 6 })]),
+            networks: BTreeMap::from([("lab".to_owned(), AccessPoint { rssi, bssid: "02:00:00:00:00:09".to_owned(), channel: 6, security: WifiSecurity::Open })]),
             simulated: true,
+            state: WifiConnectionState::Connected,
         };
         // Without a subscriber the link stays unreported so the event is retried.
         machine.sync_wifi_link_events(&view(-48));
@@ -818,6 +963,7 @@ mod tests {
             rssi,
             bssid: bssid.to_owned(),
             channel: 6,
+            security: WifiSecurity::Open,
         };
         // The associated network is weaker than two others, and one SSID is
         // too long to be a valid 802.11 SSID.
@@ -830,6 +976,7 @@ mod tests {
                 ("x".repeat(33), ap(-30, "02:00:00:00:00:04")),
             ]),
             simulated: false,
+            state: WifiConnectionState::Connected,
         };
         let results = super::guest::scan_results(&wifi);
         fn name(record: &[u8; 140]) -> String {
@@ -867,9 +1014,11 @@ mod tests {
                     rssi: -67,
                     bssid: "02:00:00:00:00:09".to_owned(),
                     channel: 6,
+                    security: WifiSecurity::Open,
                 },
             )]),
             simulated: false,
+            state: WifiConnectionState::Connected,
         };
         let scan = VecDeque::new();
         let words = |record: &[u8]| -> Vec<i32> {
@@ -966,5 +1115,76 @@ mod tests {
         assert_eq!(machine.u32(0x2018)?, 16);
         assert_eq!(machine.u32(0x2014)?, 0);
         Ok(())
+    }
+
+    #[test]
+    fn custom_chinese_ssid_bssid_security_and_states_query_cleanly_without_changing_device_mac() {
+        let prev_cfg = config();
+        let prev_mac = adapter();
+        set_adapter_address([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+
+        // 1. Chinese SSID + WPA2 + custom BSSID
+        let mut cfg = WifiConfig {
+            ssid: "测试热点WiFi".into(),
+            bssid: "02:11:22:33:44:55".into(),
+            device_mac: Some("02:aa:bb:cc:dd:ee".into()),
+            rssi_dbm: -52,
+            channel: 36,
+            security: WifiSecurity::Wpa2,
+            state: WifiConnectionState::Connected,
+            ipv4: Some("10.20.30.40".into()),
+            gateway: Some("10.20.30.1".into()),
+            dns: Some("1.1.1.1, 8.8.8.8".into()),
+            source: WifiSourceMode::Simulated,
+        };
+        set_config(cfg.clone());
+        let snap = snapshot();
+        let scan = VecDeque::new();
+        let (_, ssid_bytes) = guest::wifi_query(1, 64, &snap, true, &scan).unwrap();
+        assert_eq!(ssid_bytes, "测试热点WiFi".as_bytes());
+        let (_, auth_bytes) = guest::wifi_query(2, 12, &snap, true, &scan).unwrap();
+        assert_eq!(auth_bytes, [1u32, 1, 8].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        let (_, bssid_bytes) = guest::wifi_query(9, 6, &snap, true, &scan).unwrap();
+        assert_eq!(bssid_bytes, [0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        let (_, cur_rec) = guest::wifi_query(103, 140, &snap, true, &scan).unwrap();
+        assert_eq!(u16::from_le_bytes(cur_rec[22..24].try_into().unwrap()), 0x0011); // ESS | Privacy
+        assert_eq!(adapter(), [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+
+        // 2. Same SSID, different BSSID -> BSSID changes, Device MAC stays identical.
+        cfg.bssid = "02:99:88:77:66:55".into();
+        set_config(cfg.clone());
+        let snap2 = snapshot();
+        let (_, bssid2) = guest::wifi_query(9, 6, &snap2, true, &scan).unwrap();
+        assert_eq!(bssid2, [0x02, 0x99, 0x88, 0x77, 0x66, 0x55]);
+        assert_eq!(adapter(), [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+
+        // 3. Searching state reports APPLE80211_S_SCAN (1) and drops association + flags.
+        cfg.state = WifiConnectionState::Searching;
+        set_config(cfg.clone());
+        let snap_s = snapshot();
+        assert_eq!(guest::wifi_query(13, 8, &snap_s, true, &scan).unwrap().0, 1);
+        assert_eq!(guest::wifi_query(1, 32, &snap_s, true, &scan), Err(6));
+        assert_eq!(interface_flags(true), 0x8822);
+        assert!(!outbound_traffic_allowed(true));
+
+        // 4. Disconnected state reports APPLE80211_S_INIT (0).
+        cfg.state = WifiConnectionState::Disconnected;
+        set_config(cfg.clone());
+        let snap_d = snapshot();
+        assert_eq!(guest::wifi_query(13, 8, &snap_d, true, &scan).unwrap().0, 0);
+        assert!(!outbound_traffic_allowed(true));
+
+        // 5. Custom IPv4 / Gateway / Broadcast reflected in interface_record and route_message.
+        cfg.state = WifiConnectionState::Connected;
+        set_config(cfg);
+        assert_eq!(ipv4_address(), [10, 20, 30, 40]);
+        assert_eq!(ipv4_router(), [10, 20, 30, 1]);
+        assert_eq!(ipv4_broadcast(), [10, 20, 30, 255]);
+        let route = route_message(1, 2, [0, 0, 0, 0]);
+        assert_eq!(&route[92 + 16 + 4..92 + 16 + 8], &[10, 20, 30, 1]);
+        assert_eq!(&route[route.len() - 12..route.len() - 8], &[10, 20, 30, 40]);
+
+        set_config(prev_cfg);
+        set_adapter_address(prev_mac);
     }
 }

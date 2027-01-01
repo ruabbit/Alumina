@@ -116,8 +116,17 @@ pub struct GdbStub {
 
 impl GdbStub {
     pub fn listen(config: &GdbConfig) -> Result<Self> {
-        let listener = TcpListener::bind(config.listen_addr)
-            .with_context(|| format!("bind GDB RSP listener on {}", config.listen_addr))?;
+        let listener = TcpListener::bind(config.listen_addr).map_err(|e| {
+            if e.kind() == io::ErrorKind::AddrInUse {
+                anyhow::anyhow!(
+                    "GDB port conflict: {} is already in use by another instance or process (pass --gdb <HOST:PORT> with a distinct port)",
+                    config.listen_addr
+                )
+            } else {
+                anyhow::Error::new(e)
+                    .context(format!("bind GDB RSP listener on {}", config.listen_addr))
+            }
+        })?;
         let listen_addr = listener.local_addr()?;
         listener
             .set_nonblocking(true)

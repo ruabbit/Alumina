@@ -535,11 +535,10 @@ fn ensure_ipsw(
     Ok(canonical)
 }
 
+pub(crate) const STOPPED_MESSAGE: &str = "Firmware installation stopped. Run to resume.";
+
 fn check_stop(stop: &AtomicBool) -> Result<()> {
-    ensure!(
-        !stop.load(Ordering::Relaxed),
-        "Firmware installation stopped. Run to resume."
-    );
+    ensure!(!stop.load(Ordering::Relaxed), "{STOPPED_MESSAGE}");
     Ok(())
 }
 

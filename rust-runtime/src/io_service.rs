@@ -1031,6 +1031,15 @@ impl Machine {
             let pending = client.usb_bulk_pending.entry(index).or_default().pop_front();
             if let Some(pending) = pending {
                 self.complete_bulk_read(index, &pending, responses);
+            } else if let Some(read) = client.usb_reads.entry(index).or_default().pop_front() {
+                let notification = [0xa1, 1, 0, 0, index, 0, 0, 0];
+                let n = notification.len().min(read.capacity as usize);
+                let (status, bytes) = if self.put(read.buffer, &notification[..n]).is_ok() {
+                    (0, n as u32)
+                } else {
+                    (BAD, 0)
+                };
+                self.rights.enqueue_kernel(read.port, read.completion(status, bytes));
             } else {
                 *client.usb_notifications.entry(index).or_default() += 1;
             }
@@ -1850,6 +1859,30 @@ impl Machine {
     /// delivered here, one scheduler pass later, through the same bulk-in /
     /// interrupt path as the replies.
     fn deliver_modem_indications(&mut self) {
+        #[cfg(unix)]
+        if crate::telephony_bus::has_pending_modem_events() {
+            let has_voice = self
+                .rights
+                .devices
+                .clients
+                .values()
+                .any(|c| c.modem.has_voice_client());
+            let has_wms = self
+                .rights
+                .devices
+                .clients
+                .values()
+                .any(|c| c.modem.has_wms_client());
+            if has_voice || has_wms {
+                let build = self.pack.build;
+                let events = crate::telephony_bus::drain_modem_events_matching(has_voice, has_wms);
+                for ev in &events {
+                    for client in self.rights.devices.clients.values_mut() {
+                        let _ = client.modem.push_telephony_event(ev, build);
+                    }
+                }
+            }
+        }
         if !self.rights.devices.clients.values().any(|client| client.modem.has_indications()) {
             return;
         }
@@ -2998,7 +3031,17 @@ impl Machine {
                         }
                         r
                     } else {
-                        client.modem.respond(index, &command, self.pack.build)
+                        let r = client.modem.respond(index, &command, self.pack.build);
+                        if r.is_some()
+                            && command.get(4) == Some(&2)
+                            && command.get(9..11) == Some(&[0x2e, 0])
+                            && command.ends_with(&[1, 1, 0, 0])
+                        {
+                            for other in self.rights.devices.clients.values_mut() {
+                                other.modem.queue_online_serving_system(self.pack.build);
+                            }
+                        }
+                        r
                     };
                     let Some(response) = response else { return Ok(Reply::status(BAD)); };
                     if crate::modem_usb::ios5_9b206() && !crate::modem_usb::qmi_staged() && self.program.contains("/CommCenter") && index == 3 {
@@ -3698,6 +3741,16 @@ impl Machine {
                 }
                 let pid = word(&c.input, 20)?;
                 let version = word(&c.input, 28)?;
+                if pid == crate::location_sim::HOST_LOCATION_SIM_PID
+                    && version == crate::location_sim::HOST_LOCATION_SIM_VERSION
+                    && self.program.ends_with("/locationd")
+                {
+                    let xml = crate::location_sim::HOST_SIM_ENTITLEMENT_XML;
+                    let capacity = if c.out != 0 { c.out_size } else { c.max_bytes };
+                    if xml.len() + 1 > capacity as usize { return Ok(Reply::status(NO_SPACE)); }
+                    data.extend_from_slice(xml);
+                    data.push(0);
+                } else {
                 let records = self.world.records.borrow();
                 let subject = if pid == self.process.pid {
                     Some(&self.process)
@@ -3716,6 +3769,7 @@ impl Machine {
                     if xml.len() + 1 > capacity as usize { return Ok(Reply::status(NO_SPACE)); }
                     data.extend_from_slice(xml);
                     data.push(0);
+                }
                 }
             }
             Service::KeyStore => {

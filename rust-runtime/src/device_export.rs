@@ -1209,6 +1209,7 @@ pub struct ExportRequest {
     pub udid: String,
     pub password: String,
     pub config_dir: PathBuf,
+    pub storage_dir: Option<PathBuf>,
     pub name: Option<String>,
 }
 
@@ -1220,6 +1221,31 @@ pub struct ExportOutcome {
     pub mode: String,
     pub device: Device,
     pub bundle: PathBuf,
+}
+
+pub struct PendingUsbExport {
+    pub device: Device,
+    pub serial: String,
+    pub udid: String,
+    pub records: String,
+    pub mode: String,
+    pub inspection: crate::profiles::ImportInspection,
+    pub staging_dir: PathBuf,
+    pub identity_path: PathBuf,
+    pub records_path: Option<PathBuf>,
+}
+
+impl Drop for PendingUsbExport {
+    fn drop(&mut self) {
+        if self.staging_dir.exists() {
+            let _ = std::fs::remove_dir_all(&self.staging_dir);
+        }
+    }
+}
+
+pub enum ExportImportResult {
+    Imported(ExportOutcome),
+    NeedsDuplicateDecision(PendingUsbExport),
 }
 
 const LOCKDOWN_KEYS: &[&str] = &[
@@ -1330,7 +1356,7 @@ fn supplement_from_ioreg(raw: &mut RawIdentity, ssh: &Ssh) {
 }
 
 #[cfg(unix)]
-fn export_inner(req: &ExportRequest, progress: &dyn Fn(String)) -> Result<ExportOutcome> {
+fn export_inner(req: &ExportRequest, progress: &dyn Fn(String)) -> Result<ExportImportResult> {
     progress("Listing USB devices via usbmuxd...".into());
     let devices = list_devices()?;
     ensure!(!devices.is_empty(), "no USB device found (connect the jailbroken device or boot SSHRD)");
@@ -1500,6 +1526,174 @@ fn write_bundle(
 }
 
 #[cfg(unix)]
+fn copy_dir_for_pending(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if ft.is_dir() {
+            copy_dir_for_pending(&entry.path(), &target)?;
+        } else if ft.is_file() {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Inspect exported device material against the profile library before writing anything.
+/// If a matching donor identity (exact UDID) already exists, copies the exported files into
+/// a temporary staging folder and returns `NeedsDuplicateDecision` without mutating
+/// `profiles/`, `volumes/`, or `exports/`.
+#[cfg(unix)]
+pub fn finalize_exported_bundle(
+    config_dir: &Path,
+    storage_dir: Option<&Path>,
+    device: Device,
+    name: Option<&str>,
+    identity_path: &Path,
+    lockdown_root: Option<&Path>,
+    records_status: &str,
+    mode: &str,
+) -> Result<ExportImportResult> {
+    let parsed = crate::donor::identity(identity_path)?;
+    let inspection = crate::profiles::inspect_donor_import(
+        config_dir,
+        storage_dir,
+        device,
+        identity_path,
+        lockdown_root,
+    )?;
+    if inspection.has_exact_identity_match() {
+        let mut nonce = [0u8; 6];
+        getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("generate staging id: {e}"))?;
+        let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let pending_dir = std::env::temp_dir().join(format!(
+            "alumina-usb-pending-{}-{hex}",
+            std::process::id()
+        ));
+        let staged = (|| -> Result<(PathBuf, Option<PathBuf>)> {
+            std::fs::create_dir_all(&pending_dir)?;
+            let staged_id = pending_dir.join("identity.json");
+            std::fs::copy(identity_path, &staged_id)?;
+            let staged_rec = if let Some(src_rec) = lockdown_root {
+                let dst_rec = pending_dir.join("records");
+                if src_rec.is_file() {
+                    std::fs::create_dir_all(&dst_rec)?;
+                    let fname = src_rec.file_name().context("record file name missing")?;
+                    let target = dst_rec.join(fname);
+                    std::fs::copy(src_rec, &target)?;
+                    Some(target)
+                } else {
+                    copy_dir_for_pending(src_rec, &dst_rec)?;
+                    Some(dst_rec)
+                }
+            } else {
+                None
+            };
+            Ok((staged_id, staged_rec))
+        })();
+        let (staged_id, staged_rec) = match staged {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&pending_dir);
+                return Err(err);
+            }
+        };
+        return Ok(ExportImportResult::NeedsDuplicateDecision(PendingUsbExport {
+            device,
+            serial: parsed.serial,
+            udid: parsed.udid.unwrap_or_default(),
+            records: records_status.to_owned(),
+            mode: mode.to_owned(),
+            inspection,
+            staging_dir: pending_dir,
+            identity_path: staged_id,
+            records_path: staged_rec,
+        }));
+    }
+
+    let profile = crate::profiles::import_donor(
+        config_dir,
+        device,
+        name,
+        identity_path,
+        lockdown_root,
+    )?;
+    let bundle = write_bundle(
+        config_dir,
+        &parsed.serial,
+        parsed.udid.as_deref().unwrap_or_default(),
+        device,
+        identity_path,
+        lockdown_root,
+        mode,
+    )?;
+    Ok(ExportImportResult::Imported(ExportOutcome {
+        profile_id: profile.id,
+        serial: parsed.serial,
+        udid: parsed.udid.unwrap_or_default(),
+        records: records_status.to_owned(),
+        mode: mode.to_owned(),
+        device,
+        bundle,
+    }))
+}
+
+/// Complete a pending USB export after the user explicitly chooses to reuse an existing
+/// environment or create a new independent environment.
+#[cfg(unix)]
+pub fn resolve_pending_usb_export(
+    config_dir: &Path,
+    storage_dir: Option<&Path>,
+    pending: PendingUsbExport,
+    policy: crate::profiles::DuplicateImportPolicy,
+) -> Result<(ExportOutcome, crate::profiles::ImportOutcome)> {
+    let device = pending.device;
+    let serial = pending.serial.clone();
+    let udid = pending.udid.clone();
+    let records = pending.records.clone();
+    let mode = pending.mode.clone();
+    let (profile, import_outcome) = crate::profiles::import_donor_with_policy(
+        config_dir,
+        storage_dir,
+        device,
+        &pending.identity_path,
+        pending.records_path.as_deref(),
+        policy,
+    )?;
+    let bundle = write_bundle(
+        config_dir,
+        &serial,
+        &udid,
+        device,
+        &pending.identity_path,
+        pending.records_path.as_deref(),
+        &mode,
+    )?;
+    Ok((
+        ExportOutcome {
+            profile_id: profile.id,
+            serial,
+            udid,
+            records,
+            mode,
+            device,
+            bundle,
+        },
+        import_outcome,
+    ))
+}
+
+/// Cancel a pending duplicate USB export without modifying `profiles/`, `volumes/`, or `exports/`.
+pub fn cancel_pending_usb_export(pending: PendingUsbExport) {
+    drop(pending);
+}
+
+#[cfg(unix)]
 fn export_finish(
     req: &ExportRequest,
     ssh: &Ssh,
@@ -1508,7 +1702,7 @@ fn export_finish(
     raw: &RawIdentity,
     staging: &Path,
     progress: &dyn Fn(String),
-) -> Result<ExportOutcome> {
+) -> Result<ExportImportResult> {
     progress("Writing identity.json...".into());
     let identity_value = build_identity_json(device, raw)?;
     let identity_path = staging.join("identity.json");
@@ -1530,34 +1724,18 @@ fn export_finish(
         None => "no activation files found on device".into(),
     };
 
-    progress("Importing into the profile library...".into());
-    let profile = crate::profiles::import_donor(
+    let mode = if prefix.is_empty() { "Normal" } else { "SSHRD" };
+    progress("Checking profile library for existing identity...".into());
+    finalize_exported_bundle(
         &req.config_dir,
+        req.storage_dir.as_deref(),
         device,
         req.name.as_deref(),
         &identity_path,
         lockdown_root.as_deref(),
-    )?;
-    let mode = if prefix.is_empty() { "Normal" } else { "SSHRD" };
-    progress("Writing flat export bundle...".into());
-    let bundle = write_bundle(
-        &req.config_dir,
-        &parsed.serial,
-        parsed.udid.as_deref().unwrap_or_default(),
-        device,
-        &identity_path,
-        lockdown_root.as_deref(),
+        &records_status,
         mode,
-    )?;
-    Ok(ExportOutcome {
-        profile_id: profile.id,
-        serial: parsed.serial,
-        udid: parsed.udid.unwrap_or_default(),
-        records: records_status,
-        mode: mode.to_owned(),
-        device,
-        bundle,
-    })
+    )
 }
 
 #[cfg(unix)]
@@ -1646,7 +1824,7 @@ fn harvest_records(
 pub fn export_from_device(
     req: &ExportRequest,
     progress: &dyn Fn(String),
-) -> Result<ExportOutcome> {
+) -> Result<ExportImportResult> {
     #[cfg(unix)]
     {
         export_inner(req, progress)
@@ -2077,5 +2255,209 @@ mod tests {
         assert_eq!(usb_mode_name(0x9999), "Other");
         assert!(is_dfu_product(0x1227));
         assert!(!is_dfu_product(4754));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usb_export_duplicate_prompts_and_supports_cancel_reuse_and_create_new() -> Result<()> {
+        let root = tempdir("usb-dup-flow");
+        let config = root.join("config");
+        std::fs::create_dir_all(&config)?;
+
+        let make_synth = |sub: &str, serial: &str, ecid: u64, wifi: &str, bt: &str, extra: Option<(&str, &[u8])>| -> Result<(PathBuf, PathBuf)> {
+            let dir = root.join(sub);
+            let lockdown = dir.join("Lockdown");
+            std::fs::create_dir_all(lockdown.join("activation_records"))?;
+            let raw = RawIdentity {
+                serial: Some(serial.into()),
+                ecid: Some(ecid),
+                wifi: Some(wifi.into()),
+                bt: Some(bt.into()),
+                product_type: Some("iPhone4,1".into()),
+                ..RawIdentity::default()
+            };
+            let id_json = build_identity_json(Device::IPhone4_1, &raw)?;
+            let id_path = dir.join("identity.json");
+            std::fs::write(&id_path, serde_json::to_vec(&id_json)?)?;
+            let udid = crate::donor::udid(serial, ecid, wifi, bt);
+            std::fs::write(
+                lockdown.join("activation_records/activation_record.plist"),
+                format!("bplist00AccountToken{udid}"),
+            )?;
+            std::fs::write(lockdown.join("data_ark.plist"), b"ark-base")?;
+            if let Some((name, bytes)) = extra {
+                std::fs::write(lockdown.join(name), bytes)?;
+            }
+            Ok((id_path, lockdown))
+        };
+
+        let (id1, rec1) = make_synth("exp1", "C39USBDUP001", 4003045371301, "44:d8:84:20:00:01", "44:d8:84:20:00:02", None)?;
+        let (id2, rec2) = make_synth(
+            "exp2",
+            "C39USBDUP001",
+            4003045371301,
+            "44:d8:84:20:00:01",
+            "44:d8:84:20:00:02",
+            Some(("IC-Info.sidv", b"EXTRA_USB_SIDV")),
+        )?;
+
+        // 1. First USB export imports cleanly without duplicate prompt.
+        let first_res = finalize_exported_bundle(
+            &config,
+            Some(&config),
+            Device::IPhone4_1,
+            Some("First USB Env"),
+            &id1,
+            Some(&rec1),
+            "2 activation files",
+            "Normal",
+        )?;
+        let first_id = match first_res {
+            ExportImportResult::Imported(out) => out.profile_id,
+            ExportImportResult::NeedsDuplicateDecision(_) => anyhow::bail!("first export must not prompt duplicate"),
+        };
+        let vol1 = config.join(format!("volumes/iPhone4,1-10B329/{first_id}/user-volume.bin"));
+        std::fs::create_dir_all(vol1.parent().unwrap())?;
+        std::fs::write(&vol1, b"FIRST_ENV_VOLUME")?;
+
+        // Seed a second existing environment under the same identity (missing activation records) so we can test targeting specific env.
+        let second_profile = crate::profiles::import_donor(
+            &config,
+            Device::IPhone4_1,
+            Some("Second USB Env (No Records)"),
+            &id1,
+            None,
+        )?;
+        let vol2 = config.join(format!("volumes/iPhone4,1-9B206/{}/user-volume.bin", second_profile.id));
+        std::fs::create_dir_all(vol2.parent().unwrap())?;
+        std::fs::write(&vol2, b"SECOND_ENV_VOLUME")?;
+
+        let export_marker = config.join("exports/C39USBDUP001/meta.json");
+        let orig_export_meta = std::fs::read(&export_marker)?;
+
+        // 2. Duplicate USB export MUST NOT mutate profiles/, volumes/, or exports/ before user decides!
+        let dup_cancel = finalize_exported_bundle(
+            &config,
+            Some(&config),
+            Device::IPhone4_1,
+            None,
+            &id2,
+            Some(&rec2),
+            "3 activation files",
+            "Normal",
+        )?;
+        let pending_cancel = match dup_cancel {
+            ExportImportResult::NeedsDuplicateDecision(p) => p,
+            ExportImportResult::Imported(_) => anyhow::bail!("duplicate USB export must require confirmation"),
+        };
+        let cancel_staging = pending_cancel.staging_dir.clone();
+        assert!(cancel_staging.is_dir());
+        assert_eq!(pending_cancel.inspection.matching_environments.len(), 2);
+
+        // Cancel leaves library, volumes, and exports 100% unchanged and deletes staging dir.
+        cancel_pending_usb_export(pending_cancel);
+        assert!(!cancel_staging.exists());
+        let donor_count = |cfg: &Path| -> Result<usize> {
+            Ok(crate::profiles::list(cfg, Device::IPhone4_1)?
+                .into_iter()
+                .filter(|p| p.kind == crate::profiles::ProfileKind::Donor)
+                .count())
+        };
+        assert_eq!(donor_count(&config)?, 2);
+        assert_eq!(std::fs::read(&vol1)?, b"FIRST_ENV_VOLUME");
+        assert_eq!(std::fs::read(&vol2)?, b"SECOND_ENV_VOLUME");
+        assert_eq!(std::fs::read(&export_marker)?, orig_export_meta);
+        assert!(!crate::profiles::inspect_profile_activation(&config, &second_profile.id)?.has_records);
+
+        // 3. Reuse specific env #1 (already has records): preserves existing records & volume untouched!
+        let dup_reuse1 = finalize_exported_bundle(
+            &config,
+            Some(&config),
+            Device::IPhone4_1,
+            None,
+            &id2,
+            Some(&rec2),
+            "3 activation files",
+            "Normal",
+        )?;
+        let pending_reuse1 = match dup_reuse1 {
+            ExportImportResult::NeedsDuplicateDecision(p) => p,
+            ExportImportResult::Imported(_) => anyhow::bail!("expected duplicate prompt"),
+        };
+        let staging1 = pending_reuse1.staging_dir.clone();
+        let (out_r1, imp_r1) = resolve_pending_usb_export(
+            &config,
+            Some(&config),
+            pending_reuse1,
+            crate::profiles::DuplicateImportPolicy::ReuseExistingEnvironment {
+                target_id: first_id.clone(),
+            },
+        )?;
+        assert!(!staging1.exists());
+        assert_eq!(out_r1.profile_id, first_id);
+        assert_eq!(imp_r1, crate::profiles::ImportOutcome::ReusedPreservedExistingRecords);
+        assert!(!crate::profiles::records_dir(&config, &first_id)?.join("private/var/root/Library/Lockdown/IC-Info.sidv").exists());
+        assert_eq!(std::fs::read(&vol1)?, b"FIRST_ENV_VOLUME");
+
+        // 4. Reuse specific env #2 (missing records): fills missing records non-destructively while keeping its volume!
+        let dup_reuse2 = finalize_exported_bundle(
+            &config,
+            Some(&config),
+            Device::IPhone4_1,
+            None,
+            &id2,
+            Some(&rec2),
+            "3 activation files",
+            "Normal",
+        )?;
+        let pending_reuse2 = match dup_reuse2 {
+            ExportImportResult::NeedsDuplicateDecision(p) => p,
+            ExportImportResult::Imported(_) => anyhow::bail!("expected duplicate prompt"),
+        };
+        let (out_r2, imp_r2) = resolve_pending_usb_export(
+            &config,
+            Some(&config),
+            pending_reuse2,
+            crate::profiles::DuplicateImportPolicy::ReuseExistingEnvironment {
+                target_id: second_profile.id.clone(),
+            },
+        )?;
+        assert_eq!(out_r2.profile_id, second_profile.id);
+        assert_eq!(imp_r2, crate::profiles::ImportOutcome::ReusedFilledMissingRecords);
+        assert!(crate::profiles::records_dir(&config, &second_profile.id)?.join("private/var/root/Library/Lockdown/IC-Info.sidv").is_file());
+        assert_eq!(std::fs::read(&vol2)?, b"SECOND_ENV_VOLUME");
+
+        // 5. CreateNewEnvironment adds a 3rd independent env under the same identity group without touching #1 or #2.
+        let dup_new = finalize_exported_bundle(
+            &config,
+            Some(&config),
+            Device::IPhone4_1,
+            None,
+            &id2,
+            Some(&rec2),
+            "3 activation files",
+            "Normal",
+        )?;
+        let pending_new = match dup_new {
+            ExportImportResult::NeedsDuplicateDecision(p) => p,
+            ExportImportResult::Imported(_) => anyhow::bail!("expected duplicate prompt"),
+        };
+        let (out_new, imp_new) = resolve_pending_usb_export(
+            &config,
+            Some(&config),
+            pending_new,
+            crate::profiles::DuplicateImportPolicy::CreateNewEnvironment {
+                name: Some("USB Third Env".into()),
+            },
+        )?;
+        assert_eq!(imp_new, crate::profiles::ImportOutcome::CreatedNew);
+        assert_ne!(out_new.profile_id, first_id);
+        assert_ne!(out_new.profile_id, second_profile.id);
+        assert_eq!(donor_count(&config)?, 3);
+        assert_eq!(std::fs::read(&vol1)?, b"FIRST_ENV_VOLUME");
+        assert_eq!(std::fs::read(&vol2)?, b"SECOND_ENV_VOLUME");
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
     }
 }

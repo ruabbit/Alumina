@@ -241,38 +241,50 @@ fn indication(service: u8, cid: u8, msg: u16, body: &[u8]) -> Vec<u8> {
     frame
 }
 
-fn cdma_serving_system() -> Vec<u8> {
+fn cdma_serving_system_with_profile(profile: &crate::baseband::BasebandRuntime) -> Vec<u8> {
+    use crate::baseband::RegistrationState;
+    if matches!(profile.registration, RegistrationState::NoService | RegistrationState::Searching) {
+        let mut out = Vec::new();
+        let reg = if profile.registration == RegistrationState::Searching { 2u8 } else { 0u8 };
+        tlv(&mut out, 0x01, &[reg, 2, 2, 0, 0]);
+        return out;
+    }
+    let eri = if profile.is_roaming() { 0u8 } else { HOME_ERI };
+    let ps = if profile.data.enabled && (!profile.is_roaming() || profile.data.data_roaming) {
+        1u8
+    } else {
+        2u8
+    };
+    let name_bytes = profile
+        .effective_long_name(None)
+        .map(str::as_bytes)
+        .unwrap_or(CARRIER_NAME);
     let mut out = Vec::new();
-    // TLV 0x01: reg_state=1 (registered), cs_attach=1, ps_attach=1, selected_network=1 (3GPP2/CDMA),
-    // radio_if_len=1, radio_if[0]=1 (CDMA_1X).
-    tlv(&mut out, 0x01, &[1, 1, 1, 1, 1, RADIO_CDMA_1X]);
-    // TLV 0x10: Roaming Indicator = 64 (Verizon HomeERI -> "Verizon" in ERI.plist).
-    tlv(&mut out, 0x10, &[HOME_ERI]);
-    // TLV 0x11: Data service capability = [count=1, cap=1 (CDMA)].
-    tlv(&mut out, 0x11, &[1, 1]);
-    // TLV 0x12: Current PLMN (mcc u16, mnc u16, desc_len u8, desc).
+    tlv(&mut out, 0x01, &[1, 1, ps, 1, 1, RADIO_CDMA_1X]);
+    tlv(&mut out, 0x10, &[eri]);
+    tlv(&mut out, 0x11, if ps == 1 { &[1, 1] } else { &[0] });
     let mut plmn = Vec::new();
     plmn.extend(HOME_MCC.to_le_bytes());
     plmn.extend(HOME_MNC.to_le_bytes());
-    plmn.push(CARRIER_NAME.len() as u8);
-    plmn.extend(CARRIER_NAME);
+    plmn.push(name_bytes.len().min(255) as u8);
+    plmn.extend_from_slice(&name_bytes[..name_bytes.len().min(255)]);
     tlv(&mut out, 0x12, &plmn);
-    // TLV 0x13: CDMA System ID (sid u16, nid u16).
     let mut sid_nid = Vec::new();
     sid_nid.extend(HOME_SID.to_le_bytes());
     sid_nid.extend(HOME_NID.to_le_bytes());
     tlv(&mut out, 0x13, &sid_nid);
-    // TLV 0x14: CDMA Base Station Info (base_id u16, lat i32, lon i32).
     let mut bs = Vec::new();
     bs.extend(1u16.to_le_bytes());
     bs.extend(0i32.to_le_bytes());
     bs.extend(0i32.to_le_bytes());
     tlv(&mut out, 0x14, &bs);
-    // TLV 0x15: Roaming indicator list (count=1, radio_if=CDMA_1X, roam_ind=HOME_ERI).
-    tlv(&mut out, 0x15, &[1, RADIO_CDMA_1X, HOME_ERI]);
-    // TLV 0x16: Default roaming indicator = HOME_ERI.
-    tlv(&mut out, 0x16, &[HOME_ERI]);
+    tlv(&mut out, 0x15, &[1, RADIO_CDMA_1X, eri]);
+    tlv(&mut out, 0x16, &[eri]);
     out
+}
+
+fn cdma_serving_system() -> Vec<u8> {
+    cdma_serving_system_with_profile(&crate::baseband::BasebandRuntime::default())
 }
 
 fn cdma_home_network() -> Vec<u8> {
@@ -517,8 +529,19 @@ impl PhoenixQmiState {
             },
 
             // --- NAS (0x03) ---
-            (3, 0x0020) => extra.extend(cdma_signal_strength()),
-            (3, 0x0024) => extra.extend(cdma_serving_system()),
+            (3, 0x0020) => {
+                let profile = crate::modem_usb::active_profile();
+                if matches!(
+                    profile.registration,
+                    crate::baseband::RegistrationState::NoService
+                        | crate::baseband::RegistrationState::Searching
+                ) {
+                    error = 13;
+                } else {
+                    extra.extend(cdma_signal_strength());
+                }
+            }
+            (3, 0x0024) => extra.extend(cdma_serving_system_with_profile(&crate::modem_usb::active_profile())),
             (3, 0x0025) => extra.extend(cdma_home_network()),
             (3, 0x002c) => tlv(&mut extra, 1, &[0]), // NAS_GET_ACCOLC
             (3, 0x0031) => tlv(&mut extra, 1, &[0]), // NAS_GET_TECHNOLOGY_PREFERENCE
@@ -580,8 +603,9 @@ impl PhoenixQmiState {
                         .push_back(indication(2, cid, 0x0010, &ind_body));
                 }
                 for rmsg in reports {
+                    let profile = crate::modem_usb::active_profile();
                     let ind_body = match rmsg {
-                        0x0024 => cdma_serving_system(),
+                        0x0024 => cdma_serving_system_with_profile(&profile),
                         0x004e => cdma_system_info(),
                         0x0051 => cdma_signal_info(),
                         0x0002 => {
@@ -589,8 +613,13 @@ impl PhoenixQmiState {
                             // {i8 rssi, u8 radio_if}. Do NOT put 0x0020 TLVs (0x11/0x12/0x14)
                             // here because 0x11/0x12/0x14 have different schemas in 0x0002 and
                             // trip QMIParser's "QMI parsing error" assertion.
+                            let rssi = if profile.signal == crate::baseband::SignalCellConfig::default() {
+                                SIGNAL_RSSI
+                            } else {
+                                profile.signal.rssi_dbm
+                            };
                             let mut b = Vec::new();
-                            tlv(&mut b, 0x10, &[SIGNAL_RSSI as u8, RADIO_CDMA_1X]);
+                            tlv(&mut b, 0x10, &[rssi as u8, RADIO_CDMA_1X]);
                             b
                         }
                         _ => Vec::new(),
@@ -667,6 +696,24 @@ impl PhoenixQmiState {
 
             // --- WDS (0x01) / WMS (0x05) / VOICE (0x09) / QOS/WDS-4 ---
             (1, 0x0001 | 0x004d) | (5, 0x0032 | 0x0038 | 0x0039 | 0x003a) => {}
+            (1, 0x0025) => {
+                tlv(&mut extra, 0x01, &[1, 0, 1, 7, b'A', b'l', b'u', b'm', b'i', b'n', b'a']);
+            }
+            (1, 0x0027 | 0x0028) => {
+                let profile = crate::modem_usb::active_profile();
+                tlv(&mut extra, 0x10, b"Alumina");
+                tlv(&mut extra, 0x11, &[0]);
+                tlv(&mut extra, 0x14, profile.effective_apn().as_bytes());
+            }
+            (1, 0x002d) => {
+                let profile = crate::modem_usb::active_profile();
+                if profile.ps_attached(true) {
+                    tlv(&mut extra, 0x11, &[0]);
+                    tlv(&mut extra, 0x14, profile.effective_apn().as_bytes());
+                } else {
+                    error = 15; // QMI_ERR_OUT_OF_CALL
+                }
+            }
             (4, 0x002a) => match fields.get(&1).copied() {
                 Some(&[family @ (4 | 6)]) => {
                     self.ip_families.insert(cid, family);
@@ -1073,5 +1120,31 @@ mod tests {
         // restoreCarrierNV (0xc001) -> Result=0.
         let rnv = qmi.respond("qmux2_c", &make_svc_req(0xe2, 1, 4, 0xc001, &[])).unwrap();
         assert_eq!(&rnv[rnv.len() - 7..], &[2, 4, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn phoenix_wds_reports_configured_apn_and_ps_attach() {
+        let prev_prof = crate::modem_usb::active_profile();
+        let mut qmi = PhoenixQmiState {
+            build: "10B329",
+            ..Default::default()
+        };
+        let mut ctl = Vec::new();
+        tlv(&mut ctl, 1, &[1]); // WDS
+        assert!(qmi.respond("qmux1_c", &make_ctl_req(1, 0x0022, &ctl)).is_some());
+
+        let mut p1 = crate::baseband::BasebandRuntime::default();
+        p1.data.apn = "vzwinternet".into();
+        crate::modem_usb::set_profile(p1.clone());
+        let r1 = qmi.respond("qmux1_c", &make_svc_req(1, 1, 2, 0x0027, &[])).unwrap();
+        assert!(r1.windows(14).any(|w| w == b"\x14\x0b\x00vzwinternet"));
+
+        let mut p2 = p1;
+        p2.data.apn = "vzw.custom".into();
+        crate::modem_usb::set_profile(p2);
+        let r2 = qmi.respond("qmux1_c", &make_svc_req(1, 1, 3, 0x002d, &[])).unwrap();
+        assert!(r2.windows(13).any(|w| w == b"\x14\x0a\x00vzw.custom"));
+
+        crate::modem_usb::set_profile(prev_prof);
     }
 }

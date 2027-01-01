@@ -698,14 +698,21 @@ impl Machine {
                     tree.set_default_address(path, crate::wireless::adapter_address(suffix));
                 }
                 // A mirrored donor identity carries its own WLAN address; the
-                // guest's en0 must publish the same one.
-                let wlan = crate::io_service::Service::Wlan
-                    .tree_path(tree)
-                    .and_then(|path| tree.find(path))
-                    .and_then(|node| tree.properties(node).get("local-mac-address"))
-                    .and_then(|mac| <&[u8; 6]>::try_from(mac.as_slice()).ok().copied());
-                if let Some(address) = wlan.filter(|mac| *mac != [0; 6]) {
-                    crate::wireless::set_adapter_address(address);
+                // guest's en0 must publish the same one unless an explicit
+                // per-environment Device Wi-Fi MAC override is configured.
+                crate::wireless::clear_adapter_address();
+                if let Some(override_mac) = crate::wireless::config().device_mac_bytes() {
+                    tree.set_wlan_mac_override(override_mac);
+                    crate::wireless::set_adapter_address(override_mac);
+                } else {
+                    let wlan = crate::io_service::Service::Wlan
+                        .tree_path(tree)
+                        .and_then(|path| tree.find(path))
+                        .and_then(|node| tree.properties(node).get("local-mac-address"))
+                        .and_then(|mac| <&[u8; 6]>::try_from(mac.as_slice()).ok().copied());
+                    if let Some(address) = wlan.filter(|mac| *mac != [0; 6]) {
+                        crate::wireless::set_adapter_address(address);
+                    }
                 }
             }
             let world = std::rc::Rc::get_mut(&mut m.world).unwrap();
@@ -889,6 +896,9 @@ impl Machine {
             for (addr, _) in springboard_pc_table(&m.pack.build) {
                 m.vm.add_breakpoint(u64::from(*addr));
             }
+        }
+        if program.ends_with("/locationd") {
+            m.world.location_sim.borrow_mut().note_locationd_exec(m.process.pid);
         }
         if is_iphone4s && program.ends_with("/locationd") && std::env::var_os("ALUMINA_TRACE_BB_PC").is_some() {
             for (addr, _) in locationd_pc_table(&m.pack.build) {
@@ -1619,6 +1629,47 @@ impl Machine {
                 self.pump_modem_reboot();
             }
             self.world.poll_port_forwards();
+            #[cfg(target_os = "macos")]
+            {
+                let wifi_gen = crate::wireless::config_generation();
+                if self.world.wifi_config_gen.get() != wifi_gen {
+                    self.world.wifi_config_gen.set(wifi_gen);
+                    self.sync_wifi_link_events(&crate::wireless::snapshot());
+                }
+                let wifi_connected = crate::wireless::outbound_traffic_allowed(self.world.wifi_power.get());
+                let cellular_registered = self.pack.device.has_baseband()
+                    && crate::modem_usb::enabled()
+                    && crate::modem_usb::active_profile().is_camped(true);
+                let reply_port = self
+                    .world
+                    .location_sim
+                    .borrow_mut()
+                    .ensure_reply_port(|| self.rights.alloc("locationSimReply"));
+                let guest_unix_now = self
+                    .world
+                    .clock
+                    .calendar()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(crate::location_config::CF_ABSOLUTE_TIME_OFFSET);
+                let (sim_port, sim_msgs) = {
+                    let mut bridge = self.world.location_sim.borrow_mut();
+                    let msgs = bridge.poll_pending_messages(
+                        self.pack.device,
+                        reply_port,
+                        wifi_connected,
+                        wifi_gen,
+                        cellular_registered,
+                        guest_unix_now,
+                    );
+                    (bridge.sim_port(), msgs)
+                };
+                if let Some(port) = sim_port {
+                    for msg in sim_msgs {
+                        let _ = self.rights.enqueue_location_sim(port, msg);
+                    }
+                }
+            }
             if !self.world.phoenix_pending_writes.borrow().is_empty() {
                 let now = self.world.clock.elapsed();
                 let mut due = Vec::new();
@@ -1688,6 +1739,7 @@ impl Machine {
                 self.rights.release_receive_rights(self.process.pid);
                 for file in self.files.open.values() {crate::record_locks::RecordLock::release(file,self.process.pid);}
                 let status = self.termination_signal.unwrap_or(code << 8);
+                self.world.location_sim.borrow_mut().note_process_exit(self.process.pid, status as i32);
                 self.world.exits.borrow_mut().insert(self.process.pid, status);
                 let mut resources = self.resource_usage();
                 resources.add(self.usage.children);

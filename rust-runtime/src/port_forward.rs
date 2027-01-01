@@ -106,11 +106,20 @@ impl PortForwarder {
     pub fn bind(specs: &[PortForwardSpec]) -> Result<Self> {
         let mut forwards = Vec::with_capacity(specs.len());
         for spec in specs {
-            let listener = TcpListener::bind(spec.host_addr).with_context(|| {
-                format!(
-                    "bind host forward {} -> guest:{}",
-                    spec.host_addr, spec.guest_port
-                )
+            let listener = TcpListener::bind(spec.host_addr).map_err(|e| {
+                if e.kind() == io::ErrorKind::AddrInUse {
+                    anyhow::anyhow!(
+                        "port conflict: host forward {} -> guest:{} is already in use by another instance or process (override with --ssh-port <PORT> or --forward <PORT>:{})",
+                        spec.host_addr,
+                        spec.guest_port,
+                        spec.guest_port
+                    )
+                } else {
+                    anyhow::Error::new(e).context(format!(
+                        "bind host forward {} -> guest:{}",
+                        spec.host_addr, spec.guest_port
+                    ))
+                }
             })?;
             listener
                 .set_nonblocking(true)

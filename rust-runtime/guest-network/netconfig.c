@@ -1,5 +1,6 @@
-/* Publish the virtual NIC's addresses through iOS configd. This also wakes
- * reachability clients and the system DNS configuration writer. */
+/* Publish virtual Wi-Fi (en0) and Cellular (pdp_ip0) addresses through iOS configd.
+ * Handles live 1s failover/switchback between en0 and pdp_ip0 so reachability
+ * clients (Safari, CFNetwork, SCNetworkReachability) and DNS stay synchronized. */
 #include "imports.h"
 #include <stdint.h>
 typedef void *Ref;
@@ -43,6 +44,32 @@ static void texts(Ref d, const char *k, const char *s) {
 #include "resolver.c"
 #endif
 static const char service[] = "A1740000-0000-4000-8000-000000000002";
+static const char cell_service[] = "A1740000-0000-4000-8000-000000000003";
+
+static void copy_name(char dst[16], const char *src) {
+  int i = 0;
+  for (; i < 15 && src[i]; ++i)
+    dst[i] = src[i];
+  for (; i < 16; ++i)
+    dst[i] = 0;
+}
+
+/* Returns -1 if interface does not exist, 0 if DOWN, 1 if UP|RUNNING. */
+static int probe_iface(int fd, const char *ifname) {
+  if (fd < 0)
+    return -1;
+  struct {
+    char name[16];
+    unsigned short flags;
+    char padding[14];
+  } request;
+  copy_name(request.name, ifname);
+  request.flags = 0;
+  if (FN(ioctl, int, int, unsigned, void *)(fd, 0xc0206911, &request) < 0)
+    return -1;
+  return (request.flags & 0x41) == 0x41 ? 1 : 0;
+}
+
 /* Network settings also resolve the active interface through SCPreferences.
  * The restore image has a computer name but no location or network services. */
 static void static_address(Ref config) {
@@ -51,19 +78,22 @@ static void static_address(Ref config) {
   texts(config, "SubnetMasks", "255.255.255.0");
   text(config, "Router", "10.0.2.2");
 }
+
 static int install_location(Ref name, Ref iface, Ref order) {
   Ref prefs = FN(SCPreferencesCreate, Ref, Ref, Ref, Ref)(0, name, 0);
   if (!prefs)
     return 0;
   Ref current_key = string("CurrentSet");
   Ref location = FN(SCPreferencesGetValue, Ref, Ref, Ref)(prefs, current_key);
-  Ref new_location = location ? 0 : string("/Sets/A1740000-0000-4000-8000-000000000001");
+  Ref new_location =
+      location ? 0 : string("/Sets/A1740000-0000-4000-8000-000000000001");
   if (!location)
     location = new_location;
   Ref path = string("/NetworkServices/A1740000-0000-4000-8000-000000000002");
   Ref format = string("%@/Network/Service/%@");
   Ref id = string(service);
-  Ref link = FN(CFStringCreateWithFormat, Ref, Ref, Ref, Ref, ...)(0, 0, format, location, id);
+  Ref link = FN(CFStringCreateWithFormat, Ref, Ref, Ref, Ref, ...)(
+      0, 0, format, location, id);
   drop(format);
   Ref config = dict(), ip = dict(), dns = dict(), airport = dict();
   text(config, "UserDefinedName", "Wi-Fi");
@@ -79,14 +109,19 @@ static int install_location(Ref name, Ref iface, Ref order) {
     put(global, "IPv4", order);
     put(net, "Global", global);
     put(set, "Network", net);
-    ok = FN(SCPreferencesPathSetValue, int, Ref, Ref, Ref)(prefs, location, set) &&
-         FN(SCPreferencesSetValue, int, Ref, Ref, Ref)(prefs, current_key, location);
-    drop(set); drop(net); drop(global);
+    ok = FN(SCPreferencesPathSetValue, int, Ref, Ref, Ref)(prefs, location,
+                                                           set) &&
+         FN(SCPreferencesSetValue, int, Ref, Ref, Ref)(prefs, current_key,
+                                                       location);
+    drop(set);
+    drop(net);
+    drop(global);
   }
   Ref existing = FN(SCPreferencesPathGetValue, Ref, Ref, Ref)(prefs, path);
   if (existing) {
     // Preserve other service preferences when migrating a DHCP-configured NIC.
-    Ref updated = FN(CFDictionaryCreateMutableCopy, Ref, Ref, int, Ref)(0, 0, existing);
+    Ref updated =
+        FN(CFDictionaryCreateMutableCopy, Ref, Ref, int, Ref)(0, 0, existing);
     put(updated, "IPv4", ip);
     drop(config);
     config = updated;
@@ -99,74 +134,157 @@ static int install_location(Ref name, Ref iface, Ref order) {
   if (ok)
     ok = FN(SCPreferencesCommitChanges, int, Ref)(prefs) &&
          FN(SCPreferencesApplyChanges, int, Ref)(prefs);
-  drop(current_key); drop(path); drop(new_location); drop(config); drop(ip);
-  drop(dns); drop(airport); drop(id); drop(link); drop(prefs);
+  drop(current_key);
+  drop(path);
+  drop(new_location);
+  drop(config);
+  drop(ip);
+  drop(dns);
+  drop(airport);
+  drop(id);
+  drop(link);
+  drop(prefs);
   return ok;
 }
-// The guest can suspend and reconfigure en0 independently of its host socket.
-// Change only our interface's state and leave other primary interfaces alone.
-static void maintain_link(Ref store, Ref all, Ref servers) {
-  const char *names[] = {
-    "State:/Network/Service/A1740000-0000-4000-8000-000000000002/IPv4",
-    "State:/Network/Service/A1740000-0000-4000-8000-000000000002/DNS",
-    "State:/Network/Interface/en0/IPv4", "State:/Network/Interface/en0/Link",
-    "State:/Network/Global/IPv4", "State:/Network/Global/DNS"
+
+static int sync_key(Ref values, Ref updates, Ref remove, Ref key, Ref wanted,
+                    Ref prop) {
+  Ref actual = FN(CFDictionaryGetValue, Ref, Ref, Ref)(values, key);
+  if (wanted) {
+    Ref want = FN(CFDictionaryGetValue, Ref, Ref, Ref)(wanted, prop);
+    Ref have =
+        actual ? FN(CFDictionaryGetValue, Ref, Ref, Ref)(actual, prop) : 0;
+    if (have && FN(CFEqual, int, Ref, Ref)(have, want))
+      return 0;
+    FN(CFDictionarySetValue, void, Ref, Ref, Ref)(updates, key, wanted);
+    return 1;
+  } else if (actual) {
+    FN(CFArrayAppendValue, void, Ref, Ref)(remove, key);
+    return 1;
+  }
+  return 0;
+}
+
+// Monitor both en0 (Wi-Fi) and pdp_ip0 (Cellular) every 1 second and arbitrate
+// State:/Network/Global/{IPv4,DNS} cleanly: Wi-Fi wins when up, else Cellular,
+// else offline. Leave any foreign primary interface untouched.
+static void maintain_link(Ref store, Ref templates, Ref global_wifi,
+                          Ref dns_wifi, Ref global_cell, Ref dns_cell,
+                          Ref servers) {
+  const char *names[10] = {
+      "State:/Network/Service/A1740000-0000-4000-8000-000000000002/IPv4",
+      "State:/Network/Service/A1740000-0000-4000-8000-000000000002/DNS",
+      "State:/Network/Interface/en0/IPv4",
+      "State:/Network/Interface/en0/Link",
+      "State:/Network/Service/A1740000-0000-4000-8000-000000000003/IPv4",
+      "State:/Network/Service/A1740000-0000-4000-8000-000000000003/DNS",
+      "State:/Network/Interface/pdp_ip0/IPv4",
+      "State:/Network/Interface/pdp_ip0/Link",
+      "State:/Network/Global/IPv4",
+      "State:/Network/Global/DNS",
   };
-  const char *fields[] = {"Addresses", "ServerAddresses", "Addresses", "Active", "PrimaryInterface", "ServerAddresses"};
-  Ref keys[6], props[6];
-  for (int i = 0; i < 6; ++i) { keys[i] = string(names[i]); props[i] = string(fields[i]); }
-  Ref watch = FN(CFArrayCreate, Ref, Ref, Ref *, int, Ref)(0, keys, 6, OBJ(kCFTypeArrayCallBacks));
-  Ref primary = string("PrimaryInterface"), iface = string("en0");
+  const char *fields[10] = {
+      "Addresses", "ServerAddresses", "Addresses", "Active",
+      "Addresses", "ServerAddresses", "Addresses", "Active",
+      "PrimaryInterface", "InterfaceName",
+  };
+  Ref keys[10], props[10];
+  for (int i = 0; i < 10; ++i) {
+    keys[i] = string(names[i]);
+    props[i] = string(fields[i]);
+  }
+  Ref watch = FN(CFArrayCreate, Ref, Ref, Ref *, int, Ref)(
+      0, keys, 10, OBJ(kCFTypeArrayCallBacks));
+  Ref primary = string("PrimaryInterface");
+  Ref en0_name = string("en0");
+  Ref pdp_name = string("pdp_ip0");
   int fd = FN(socket, int, int, int, int)(2, 2, 0);
 #ifndef CONFIGD_OWNS_DNS
-  int was_up = -1;
+  int was_online = -1;
 #endif
+  int last_mode = -1; // 0=offline, 1=wifi, 2=cellular
   for (;;) {
-    FN(sleep, unsigned, unsigned)(5);
-    if (fd < 0) { fd = FN(socket, int, int, int, int)(2, 2, 0); continue; }
-    struct {char name[16]; unsigned short flags; char padding[14];} request = {"en0",0,{0}};
-    if (FN(ioctl, int, int, unsigned, void *)(fd, 0xc0206911, &request) < 0) continue;
-    int up = (request.flags & 0x41) == 0x41;
-    Ref values = FN(SCDynamicStoreCopyMultiple, Ref, Ref, Ref, Ref)(store, watch, 0);
-    if (!values) continue;
-    Ref updates = dict();
-    Ref remove = FN(CFArrayCreateMutable, Ref, Ref, int, Ref)(0, 0, OBJ(kCFTypeArrayCallBacks));
-    Ref global = FN(CFDictionaryGetValue, Ref, Ref, Ref)(values, keys[4]);
-    Ref owner = global ? FN(CFDictionaryGetValue, Ref, Ref, Ref)(global, primary) : 0;
-    int ours = owner && FN(CFEqual, int, Ref, Ref)(owner, iface);
-    int changes = 0;
-    for (int i = 0; i < 6; ++i) {
-      if (i >= 4 && (up ? owner && !ours : !ours)) continue;
-      Ref actual = FN(CFDictionaryGetValue, Ref, Ref, Ref)(values, keys[i]);
-      if (up) {
-        Ref wanted = FN(CFDictionaryGetValue, Ref, Ref, Ref)(all, keys[i]);
-        Ref want = FN(CFDictionaryGetValue, Ref, Ref, Ref)(wanted, props[i]);
-        Ref have = actual ? FN(CFDictionaryGetValue, Ref, Ref, Ref)(actual, props[i]) : 0;
-        if (have && FN(CFEqual, int, Ref, Ref)(have, want)) continue;
-        FN(CFDictionarySetValue, void, Ref, Ref, Ref)(updates, keys[i], wanted);
-      } else if (actual) {
-        FN(CFArrayAppendValue, void, Ref, Ref)(remove, keys[i]);
-      } else continue;
-      changes++;
+    FN(sleep, unsigned, unsigned)(1);
+    if (fd < 0) {
+      fd = FN(socket, int, int, int, int)(2, 2, 0);
+      continue;
     }
-    if (changes && !FN(SCDynamicStoreSetMultiple, int, Ref, Ref, Ref, Ref)(store, updates, remove, 0)) {
-      drop(updates); drop(remove); drop(values); continue;
+    int wifi_st = probe_iface(fd, "en0");
+    if (wifi_st < 0)
+      continue;
+    int cell_st = probe_iface(fd, "pdp_ip0");
+    int wifi_up = wifi_st == 1;
+    int cell_up = cell_st == 1;
+    int mode = wifi_up ? 1 : (cell_up ? 2 : 0);
+
+    Ref values =
+        FN(SCDynamicStoreCopyMultiple, Ref, Ref, Ref, Ref)(store, watch, 0);
+    if (!values)
+      continue;
+    Ref updates = dict();
+    Ref remove = FN(CFArrayCreateMutable, Ref, Ref, int, Ref)(
+        0, 0, OBJ(kCFTypeArrayCallBacks));
+    Ref global = FN(CFDictionaryGetValue, Ref, Ref, Ref)(values, keys[8]);
+    Ref owner =
+        global ? FN(CFDictionaryGetValue, Ref, Ref, Ref)(global, primary) : 0;
+    int ours = !owner || FN(CFEqual, int, Ref, Ref)(owner, en0_name) ||
+               FN(CFEqual, int, Ref, Ref)(owner, pdp_name);
+    int changes = 0;
+    for (int i = 0; i < 4; ++i) {
+      Ref wanted = wifi_up ? FN(CFDictionaryGetValue, Ref, Ref, Ref)(templates,
+                                                                     keys[i])
+                           : 0;
+      changes += sync_key(values, updates, remove, keys[i], wanted, props[i]);
+    }
+    for (int i = 4; i < 8; ++i) {
+      Ref wanted = cell_up ? FN(CFDictionaryGetValue, Ref, Ref, Ref)(templates,
+                                                                     keys[i])
+                           : 0;
+      changes += sync_key(values, updates, remove, keys[i], wanted, props[i]);
+    }
+    if (ours) {
+      Ref want_global =
+          wifi_up ? global_wifi : (cell_up ? global_cell : (Ref)0);
+      Ref want_dns = wifi_up ? dns_wifi : (cell_up ? dns_cell : (Ref)0);
+      changes +=
+          sync_key(values, updates, remove, keys[8], want_global, props[8]);
+      changes += sync_key(values, updates, remove, keys[9], want_dns, props[9]);
+    }
+    if (changes &&
+        !FN(SCDynamicStoreSetMultiple, int, Ref, Ref, Ref, Ref)(
+            store, updates, remove, 0)) {
+      drop(updates);
+      drop(remove);
+      drop(values);
+      continue;
     }
 #ifndef CONFIGD_OWNS_DNS
-    if (up && (!owner || ours)) {
+    int online = wifi_up || cell_up;
+    if (online && ours) {
       int *config = FN(dns_configuration_copy, int *, void)();
       int missing = !config || config[0] <= 0;
-      if (config) FN(dns_configuration_free, void, void *)(config);
-      if ((missing || changes || was_up == 0) && publish_resolvers(servers))
-        FN(notify_post, int, const char *)(FN(dns_configuration_notify_key, const char *, void)());
+      if (config)
+        FN(dns_configuration_free, void, void *)(config);
+      if ((missing || changes || was_online == 0) && publish_resolvers(servers))
+        FN(notify_post, int, const char *)(
+            FN(dns_configuration_notify_key, const char *, void)());
     }
-    was_up = up;
+    was_online = online;
 #endif
-    if (changes) {
-      const char *message = up ? "Wi-Fi interface state restored\n" : "Wi-Fi interface disconnected\n";
-      FN(write, int, int, const char *, unsigned)(1, message, FN(strlen, unsigned, const char *)(message));
+    if (changes || mode != last_mode) {
+      const char *message =
+          mode == 1 ? "Wi-Fi interface active (en0)\n"
+                    : (mode == 2 ? "Cellular interface active (pdp_ip0)\n"
+                                 : "Network interfaces disconnected\n");
+      if (changes) {
+        FN(write, int, int, const char *, unsigned)(
+            1, message, FN(strlen, unsigned, const char *)(message));
+      }
+      last_mode = mode;
     }
-    drop(updates); drop(remove); drop(values);
+    drop(updates);
+    drop(remove);
+    drop(values);
   }
 }
 
@@ -177,8 +295,16 @@ __attribute__((section(".entry"))) void start(void) {
     if (!store)
       FN(usleep, int, unsigned)(250000);
   }
-  Ref all = dict(), ipv4 = dict(), dns = dict(), global = dict(),
-      iface = dict();
+  int probe_fd = FN(socket, int, int, int, int)(2, 2, 0);
+  int wifi_up = probe_iface(probe_fd, "en0") == 1;
+  int cell_st = probe_iface(probe_fd, "pdp_ip0");
+  int has_pdp = cell_st >= 0;
+  int cell_up = cell_st == 1;
+  if (probe_fd >= 0)
+    FN(close, int, int)(probe_fd);
+
+  Ref all = dict(), templates = dict();
+  Ref ipv4 = dict(), dns = dict(), global = dict(), iface = dict();
   texts(ipv4, "Addresses", "10.0.2.15");
   texts(ipv4, "SubnetMasks", "255.255.255.0");
   text(ipv4, "Router", "10.0.2.2");
@@ -190,9 +316,19 @@ __attribute__((section(".entry"))) void start(void) {
   // network when its service carries this signature.
   text(ipv4, "NetworkSignature",
        "IPv4.Router=10.0.2.2;IPv4.RouterHardwareAddress=02:00:00:00:02:02");
+
+  // Cellular point-to-point IPv4 dictionary (disjoint from en0).
+  Ref cell_ipv4 = dict(), cell_dns = dict(), global_cell = dict(),
+      cell_iface = dict();
+  texts(cell_ipv4, "Addresses", "10.64.0.2");
+  texts(cell_ipv4, "SubnetMasks", "255.255.255.255");
+  texts(cell_ipv4, "DestAddresses", "10.64.0.1");
+  text(cell_ipv4, "Router", "10.64.0.1");
+  text(cell_ipv4, "InterfaceName", "pdp_ip0");
+
   // Read the guest resolver list installed alongside the virtual interface.
-  Ref servers = FN(CFArrayCreateMutable, Ref, Ref, int,
-                   Ref)(0, 0, OBJ(kCFTypeArrayCallBacks));
+  Ref servers = FN(CFArrayCreateMutable, Ref, Ref, int, Ref)(
+      0, 0, OBJ(kCFTypeArrayCallBacks));
   char buf[1024];
   int fd = FN(open, int, const char *, int)("/etc/resolv.conf", 0);
   int count =
@@ -209,8 +345,8 @@ __attribute__((section(".entry"))) void start(void) {
         p++;
       if (*p)
         *p++ = 0;
-      if (FN(strncmp, int, const char *, const char *,
-             unsigned)(line, "nameserver ", 11) == 0 &&
+      if (FN(strncmp, int, const char *, const char *, unsigned)(
+              line, "nameserver ", 11) == 0 &&
           line[11]) {
         Ref val = string(line + 11);
         FN(CFArrayAppendValue, void, Ref, Ref)(servers, val);
@@ -223,13 +359,57 @@ __attribute__((section(".entry"))) void start(void) {
   text(global, "PrimaryService", service);
   text(global, "PrimaryInterface", "en0");
   text(global, "Router", "10.0.2.2");
-  put(all, "State:/Network/Service/A1740000-0000-4000-8000-000000000002/IPv4",
-      ipv4);
-  put(all, "State:/Network/Service/A1740000-0000-4000-8000-000000000002/DNS",
-      dns);
-  put(all, "State:/Network/Interface/en0/IPv4", ipv4);
-  put(all, "State:/Network/Global/IPv4", global);
-  put(all, "State:/Network/Global/DNS", dns);
+
+  put(cell_dns, "ServerAddresses", servers);
+  text(cell_dns, "InterfaceName", "pdp_ip0");
+  text(global_cell, "PrimaryService", cell_service);
+  text(global_cell, "PrimaryInterface", "pdp_ip0");
+  text(global_cell, "Router", "10.64.0.1");
+
+  Ref link = dict();
+  put(link, "Active", *(Ref *)OBJ(kCFBooleanTrue));
+
+  // Populate templates used by maintain_link for live failover/switchback.
+  put(templates,
+      "State:/Network/Service/A1740000-0000-4000-8000-000000000002/IPv4", ipv4);
+  put(templates,
+      "State:/Network/Service/A1740000-0000-4000-8000-000000000002/DNS", dns);
+  put(templates, "State:/Network/Interface/en0/IPv4", ipv4);
+  put(templates, "State:/Network/Interface/en0/Link", link);
+  put(templates,
+      "State:/Network/Service/A1740000-0000-4000-8000-000000000003/IPv4",
+      cell_ipv4);
+  put(templates,
+      "State:/Network/Service/A1740000-0000-4000-8000-000000000003/DNS",
+      cell_dns);
+  put(templates, "State:/Network/Interface/pdp_ip0/IPv4", cell_ipv4);
+  put(templates, "State:/Network/Interface/pdp_ip0/Link", link);
+
+  // Initial active interface publication matches live flags right at boot.
+  if (wifi_up) {
+    put(all, "State:/Network/Service/A1740000-0000-4000-8000-000000000002/IPv4",
+        ipv4);
+    put(all, "State:/Network/Service/A1740000-0000-4000-8000-000000000002/DNS",
+        dns);
+    put(all, "State:/Network/Interface/en0/IPv4", ipv4);
+    put(all, "State:/Network/Interface/en0/Link", link);
+  }
+  if (cell_up) {
+    put(all, "State:/Network/Service/A1740000-0000-4000-8000-000000000003/IPv4",
+        cell_ipv4);
+    put(all, "State:/Network/Service/A1740000-0000-4000-8000-000000000003/DNS",
+        cell_dns);
+    put(all, "State:/Network/Interface/pdp_ip0/IPv4", cell_ipv4);
+    put(all, "State:/Network/Interface/pdp_ip0/Link", link);
+  }
+  if (wifi_up) {
+    put(all, "State:/Network/Global/IPv4", global);
+    put(all, "State:/Network/Global/DNS", dns);
+  } else if (cell_up) {
+    put(all, "State:/Network/Global/IPv4", global_cell);
+    put(all, "State:/Network/Global/DNS", cell_dns);
+  }
+
   text(iface, "DeviceName", "en0");
   text(iface, "Type", "Ethernet");
   text(iface, "Hardware", "AirPort");
@@ -238,7 +418,32 @@ __attribute__((section(".entry"))) void start(void) {
       "Setup:/Network/Service/A1740000-0000-4000-8000-000000000002/Interface",
       iface);
   Ref setup = dict();
-  texts(setup, "ServiceOrder", service);
+  if (has_pdp) {
+    Ref order_items[2];
+    order_items[0] = string(service);
+    order_items[1] = string(cell_service);
+    Ref order_arr = FN(CFArrayCreate, Ref, Ref, Ref *, int, Ref)(
+        0, order_items, 2, OBJ(kCFTypeArrayCallBacks));
+    put(setup, "ServiceOrder", order_arr);
+    drop(order_arr);
+    drop(order_items[0]);
+    drop(order_items[1]);
+
+    text(cell_iface, "DeviceName", "pdp_ip0");
+    text(cell_iface, "Type", "PPP");
+    text(cell_iface, "SubType", "PPPSerial");
+    text(cell_iface, "Hardware", "Modem");
+    text(cell_iface, "UserDefinedName", "Cellular");
+    put(all,
+        "Setup:/Network/Service/A1740000-0000-4000-8000-000000000003/Interface",
+        cell_iface);
+    put(all, "Setup:/Network/Service/A1740000-0000-4000-8000-000000000003/DNS",
+        cell_dns);
+    put(all, "Setup:/Network/Service/A1740000-0000-4000-8000-000000000003/IPv4",
+        cell_ipv4);
+  } else {
+    texts(setup, "ServiceOrder", service);
+  }
   put(all, "Setup:/Network/Global/IPv4", setup);
   put(all, "Setup:/Network/Service/A1740000-0000-4000-8000-000000000002/DNS",
       dns);
@@ -246,9 +451,7 @@ __attribute__((section(".entry"))) void start(void) {
   static_address(setup4);
   put(all, "Setup:/Network/Service/A1740000-0000-4000-8000-000000000002/IPv4",
       setup4);
-  Ref link = dict();
-  put(link, "Active", *(Ref *)OBJ(kCFBooleanTrue));
-  put(all, "State:/Network/Interface/en0/Link", link);
+
   // Wait for configd to finish loading its IP and DNS plug-ins.
   Ref base = string("Setup:");
   for (int i = 0; i < 100; i++) {
@@ -264,46 +467,56 @@ __attribute__((section(".entry"))) void start(void) {
   drop(name);
   if (!configured) {
     const char error[] = "Wi-Fi location configuration failed\n";
-    FN(write, int, int, const char *, unsigned)(2, error, sizeof(error)-1);
+    FN(write, int, int, const char *, unsigned)(2, error, sizeof(error) - 1);
   } else {
     // SCNetworkInterfaceCopyAll waits for InterfaceNamer after subscribing to
     // configd. Publish completion in the same transaction as the virtual NIC.
     Ref key = string("Plugin:InterfaceNamer");
     Ref previous = FN(SCDynamicStoreCopyValue, Ref, Ref, Ref)(store, key);
     Ref state = previous && FN(CFGetTypeID, unsigned, Ref)(previous) ==
-                            FN(CFDictionaryGetTypeID, unsigned, void)()
-        ? FN(CFDictionaryCreateMutableCopy, Ref, Ref, int, Ref)(0, 0, previous)
-        : dict();
+                                FN(CFDictionaryGetTypeID, unsigned, void)()
+                    ? FN(CFDictionaryCreateMutableCopy, Ref, Ref, int, Ref)(
+                          0, 0, previous)
+                    : dict();
     put(state, "*QUIET*", *(Ref *)OBJ(kCFBooleanTrue));
     FN(CFDictionarySetValue, void, Ref, Ref, Ref)(all, key, state);
-    drop(state); drop(previous); drop(key);
+    drop(state);
+    drop(previous);
+    drop(key);
   }
   int ok =
       FN(SCDynamicStoreSetMultiple, int, Ref, Ref, Ref, Ref)(store, all, 0, 0);
   const char *msg = ok ? "Network configuration published\n"
                        : "Network configuration failed\n";
-  FN(write, int, int, const char *,
-     unsigned)(1, msg, FN(strlen, unsigned, const char *)(msg));
-  FN(sleep, unsigned, unsigned)(2);
+  FN(write, int, int, const char *, unsigned)(
+      1, msg, FN(strlen, unsigned, const char *)(msg));
+  FN(sleep, unsigned, unsigned)(1);
 #ifndef CONFIGD_OWNS_DNS
-  int installed = publish_resolvers(servers);
-  if (installed)
-    FN(notify_post, int,
-       const char *)(FN(dns_configuration_notify_key, const char *, void)());
-  if (!installed) {
-    const char msg[] = "DNS configuration unavailable\n";
-    FN(write, int, int, const char *, unsigned)(2, msg, sizeof(msg) - 1);
+  if (wifi_up || cell_up) {
+    int installed = publish_resolvers(servers);
+    if (installed)
+      FN(notify_post, int, const char *)(
+          FN(dns_configuration_notify_key, const char *, void)());
+    if (!installed) {
+      const char dmsg[] = "DNS configuration unavailable\n";
+      FN(write, int, int, const char *, unsigned)(2, dmsg, sizeof(dmsg) - 1);
+    }
   }
 #endif
-  maintain_link(store, all, servers);
+  maintain_link(store, templates, global, dns, global_cell, cell_dns, servers);
   drop(servers);
   drop(link);
   drop(setup4);
   drop(setup);
+  drop(cell_iface);
+  drop(global_cell);
+  drop(cell_dns);
+  drop(cell_ipv4);
   drop(iface);
   drop(global);
   drop(dns);
   drop(ipv4);
+  drop(templates);
   drop(all);
   drop(store);
   FN(_exit, void, int)(ok && configured ? 0 : 1);

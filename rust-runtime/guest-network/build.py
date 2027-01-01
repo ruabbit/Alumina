@@ -7,6 +7,7 @@ parser.add_argument('--output-dir', type=Path)
 modes = parser.add_mutually_exclusive_group()
 modes.add_argument('--input-only', action='store_true', help='build the input forwarder without iOS 5 radio adapters')
 modes.add_argument('--network-only', action='store_true', help='build the iOS 6 SystemConfiguration helper')
+modes.add_argument('--netconfig-only', action='store_true', help='build netconfig.macho for any firmware (iOS 4/5/6)')
 modes.add_argument('--ios4-helpers', action='store_true', help='build inputd and netconfig for iOS 4 shared caches')
 args = parser.parse_args()
 here=Path(__file__).resolve().parent;out=args.output_dir or here.parent/'resources';out.mkdir(parents=True,exist_ok=True);cache=args.dyld_cache.read_bytes();word=lambda at:struct.unpack_from('<I',cache,at)[0]
@@ -75,18 +76,20 @@ if args.ios4_helpers:
   build_netconfig(directory, configd_dns=False)
  raise SystemExit(0)
 
-if args.network_only:
- if graphics_abi != 6:
+if args.network_only or args.netconfig_only:
+ configd_dns = (graphics_abi == 6)
+ if args.network_only and not configd_dns:
   raise ValueError('expected iOS 6 firmware for the configd DNS interface')
  with tempfile.TemporaryDirectory() as temp:
   directory = Path(temp)
   (directory/'imports.h').touch()
-  source = subprocess.check_output(['arm-none-eabi-gcc', '-E', '-DCONFIGD_OWNS_DNS', '-I', directory, here/'netconfig.c'], text=True)
+  pre_flags = ['-DCONFIGD_OWNS_DNS'] if configd_dns else []
+  source = subprocess.check_output(['arm-none-eabi-gcc', '-E', *pre_flags, '-I', directory, here/'netconfig.c'], text=True)
   required = set(re.findall(r'ADDR_(\w+)', source))
   if not required:
    raise ValueError('missing network helper imports')
   (directory/'imports.h').write_text(''.join(f'#define ADDR_{name} {bindings[name]:#x}u\n' for name in sorted(required)))
-  build_netconfig(directory, configd_dns=True)
+  build_netconfig(directory, configd_dns=configd_dns)
  raise SystemExit(0)
 
 if args.input_only:

@@ -255,11 +255,40 @@ fn handle_mdm9615_bsp(
     match (service, msg) {
         (0xe2, 0xc001 | 0xe00d) | (0x06, 0x0034 | 0xaa03) | (0x03, 0x0033 | 0x0039) => Some(build_qmi_reply(packet, 0, &[])),
         // QMI_NAS_GET_PLMN_NAME (0x03/0x0044): TLV 0x10 packs SPN {enc, len} (2B) +
-        // short name {enc, ci, spare, len} (4B) + long name {enc, ci, spare, len} (4B)
-        // = 10 bytes (CommCenter 10A405 0x1ca2a4..0x1ca360 requires remaining == 0).
+        // short name {enc, ci, spare, len} (4B) + long name {enc, ci, spare, len} (4B).
         // Empty names let CommCenter (0x1c1d1c -> 0x1bc6ec -> 0x1bc7ba) compose the
-        // MCC/MNC operator name and let the Carrier Bundle display it.
-        (0x03, 0x0044) => Some(build_qmi_reply(packet, 0, &[0x10, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])),
+        // MCC/MNC operator name and let the Carrier Bundle display it; when custom
+        // names are explicitly configured, populate them with UCS2-BE (enc = 1).
+        (0x03, 0x0044) => {
+            let profile = crate::modem_usb::active_profile();
+            if !profile.has_custom_names() {
+                Some(build_qmi_reply(packet, 0, &[0x10, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+            } else {
+                let ucs2 = |s: &str| -> Vec<u8> {
+                    let mut b = Vec::with_capacity(s.len() * 2);
+                    for u in s.encode_utf16() {
+                        b.extend(u.to_be_bytes());
+                    }
+                    b.truncate(120);
+                    b
+                };
+                let spn = profile.effective_spn(None).map(ucs2).unwrap_or_default();
+                let short = profile.effective_short_name(None).map(ucs2).unwrap_or_default();
+                let long = profile.effective_long_name(None).map(ucs2).unwrap_or_default();
+                let mut v = Vec::new();
+                v.extend([u8::from(!spn.is_empty()), spn.len() as u8]);
+                v.extend_from_slice(&spn);
+                v.extend([u8::from(!short.is_empty()), 0, 0, short.len() as u8]);
+                v.extend_from_slice(&short);
+                v.extend([u8::from(!long.is_empty()), 0, 0, long.len() as u8]);
+                v.extend_from_slice(&long);
+                let mut tlv10 = Vec::with_capacity(3 + v.len());
+                tlv10.push(0x10);
+                tlv10.extend_from_slice(&(v.len() as u16).to_le_bytes());
+                tlv10.extend_from_slice(&v);
+                Some(build_qmi_reply(packet, 0, &tlv10))
+            }
+        }
         (0xe2, 0xa000) => {
             let mut tlv1 = None;
             while body.len() >= 3 {

@@ -1,6 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod camera_frame;
 mod camera_isp;
+mod baseband;
+mod cellular_net;
 mod bplist;
 mod aot;
 mod app_install;
@@ -24,9 +26,14 @@ mod settings;
 mod gli;
 mod gdb_rsp;
 mod inet;
+#[cfg(unix)]
+mod instances;
 #[cfg(target_os="macos")]
 mod host_net;
 mod wireless;
+mod wifi_config;
+mod location_config;
+mod location_sim;
 #[cfg(test)]
 mod isa_tests;
 mod input;
@@ -42,6 +49,8 @@ mod modem_mdm9615;
 mod modem_phoenix;
 mod modem_uart;
 mod modem_usb;
+#[cfg(unix)]
+mod telephony_bus;
 mod perf_trace;
 mod port_forward;
 #[cfg(unix)]
@@ -102,11 +111,23 @@ struct Paths {
     /// Choices made in the macOS interface; empty for a plain command line.
     #[cfg(target_os="macos")]
     settings: settings::Settings,
+    /// Optional explicit `--profile <ID>` override for multi-instance isolation without mutating `settings.json`.
+    #[cfg(target_os="macos")]
+    profile_override: Option<String>,
     /// `--offline-baseband` forces the virtual modem on for this launch.
     #[cfg(target_os="macos")]
     baseband_switch: bool,
     /// Optional CLI override: `Some(true)` for `--hactivate`, `Some(false)` for `--no-hactivate`.
     hactivate_override: Option<bool>,
+    /// Optional human-readable instance label (`--instance <NAME>`).
+    #[cfg(unix)]
+    instance_name: Option<String>,
+    /// Optional isolated log file path (`--log-file <PATH>`).
+    #[cfg(unix)]
+    log_file: Option<PathBuf>,
+    /// When true (`--background`), scale background JIT/translator workers conservatively
+    /// so a foreground interactive instance keeps priority.
+    background_priority: bool,
     /// Host-to-guest inbound TCP port forwards (`--forward [HOST:]HOST_PORT:GUEST_PORT`).
     port_forwards: Vec<port_forward::PortForwardSpec>,
     /// Isolated in-memory OpenSSH / CLI / Cydia developer overlay (`--ssh` / `--dev-overlay` / `--cydia`).
@@ -125,6 +146,12 @@ struct Paths {
     /// External lifecycle action requested over `--control-socket` (stop/quit or reboot).
     #[cfg(unix)]
     external_action: Arc<std::sync::atomic::AtomicU8>,
+    /// Local Unix-domain telephony bus directory for inter-instance Voice/SMS (`--telephony-bus-dir`).
+    #[cfg(unix)]
+    telephony_bus_dir: Option<PathBuf>,
+    /// Local simulated virtual phone number for this instance (`--virtual-number`).
+    #[cfg(unix)]
+    virtual_number: Option<String>,
 }
 impl Paths {
     fn identity(&self) -> Option<PathBuf> {
@@ -168,6 +195,14 @@ impl Paths {
     fn active_profile(&self) -> Option<profiles::Profile> {
         let dir = self.config_dir.as_deref()?;
         let device = self.release.device;
+        if let Some(id) = self.profile_override.as_deref() {
+            if let Ok(profile) = profiles::load(dir, id)
+                && profile.device == device
+            {
+                return Some(profile);
+            }
+            return None;
+        }
         if let Some(id) = self.settings.active_profile(device)
             && let Ok(profile) = profiles::load(dir, id)
             && profile.device == device
@@ -262,6 +297,105 @@ impl Paths {
     fn save_settings(&self) -> Result<()> {
         self.settings.save(self.config_dir.as_deref().context("interface options need the packaged app")?)
     }
+    /// Effective Wi-Fi config for the active profile/environment (isolated per
+    /// profile in `<profile>/wifi.json`, falling back to device settings when no
+    /// profile exists; `ALUMINA_WIFI_CONFIG` env var overrides for headless tests).
+    fn wifi_config(&self) -> wifi_config::WifiConfig {
+        if let Some(raw) = std::env::var_os("ALUMINA_WIFI_CONFIG") {
+            let s = raw.to_string_lossy();
+            let trimmed = s.trim();
+            let json_text = if trimmed.starts_with('{') {
+                Some(trimmed.to_owned())
+            } else {
+                std::fs::read_to_string(trimmed).ok()
+            };
+            if let Some(text) = json_text
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+            {
+                return wifi_config::WifiConfig::from_json(&val);
+            }
+        }
+        if let (Some(dir), Some(profile)) = (self.config_dir.as_deref(), self.active_profile()) {
+            return profiles::load_wifi_config(dir, &profile.id);
+        }
+        self.settings.wifi_config(self.release.device)
+    }
+    fn save_wifi_config(&mut self, cfg: &wifi_config::WifiConfig) -> Result<()> {
+        if let (Some(dir), Some(profile)) = (self.config_dir.as_deref(), self.active_profile()) {
+            profiles::save_wifi_config(dir, &profile.id, cfg)?;
+            return Ok(());
+        }
+        self.settings.set_wifi_config(self.release.device, cfg.clone());
+        self.save_settings()
+    }
+    /// Effective Location & GPS config for the active profile/environment
+    /// (isolated per profile in `<profile>/location.json`, falling back to
+    /// device settings; `ALUMINA_LOCATION_CONFIG` env var overrides for headless tests).
+    fn location_config(&self) -> location_config::LocationConfig {
+        let mut cfg = if let Some(raw) = std::env::var_os("ALUMINA_LOCATION_CONFIG") {
+            let s = raw.to_string_lossy();
+            let trimmed = s.trim();
+            let json_text = if trimmed.starts_with('{') {
+                Some(trimmed.to_owned())
+            } else {
+                std::fs::read_to_string(trimmed).ok()
+            };
+            json_text
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .map(|val| location_config::LocationConfig::from_json(&val))
+                .unwrap_or_default()
+        } else if let (Some(dir), Some(profile)) = (self.config_dir.as_deref(), self.active_profile()) {
+            profiles::load_location_config(dir, &profile.id)
+        } else {
+            self.settings.location_config(self.release.device)
+        };
+        cfg.sanitize_for_device(self.release.device);
+        cfg
+    }
+    fn save_location_config(&mut self, cfg: &location_config::LocationConfig) -> Result<()> {
+        if let (Some(dir), Some(profile)) = (self.config_dir.as_deref(), self.active_profile()) {
+            profiles::save_location_config(dir, &profile.id, cfg)?;
+            return Ok(());
+        }
+        self.settings.set_location_config(self.release.device, cfg.clone());
+        self.save_settings()
+    }
+    /// Effective Baseband & Cellular Data config for the active profile/environment
+    /// (`ALUMINA_BASEBAND_CONFIG` env override -> `<profile>/baseband.json` -> device settings).
+    fn baseband_config_for(&self, device: pack::Device) -> baseband::BasebandConfig {
+        if let Some(raw) = std::env::var_os("ALUMINA_BASEBAND_CONFIG") {
+            let s = raw.to_string_lossy();
+            let trimmed = s.trim();
+            let json_text = if trimmed.starts_with('{') {
+                Some(trimmed.to_owned())
+            } else {
+                std::fs::read_to_string(trimmed).ok()
+            };
+            if let Some(text) = json_text
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+            {
+                return baseband::BasebandConfig::from_json(&val, Some(device));
+            }
+        }
+        if let (Some(dir), Some(profile)) = (self.config_dir.as_deref(), self.active_profile())
+            && profile.device == device
+            && let Some(cfg) = profiles::load_baseband_config(dir, &profile.id, device)
+        {
+            return cfg;
+        }
+        self.settings.baseband_config(device)
+    }
+    fn save_baseband_config(&mut self, device: pack::Device, cfg: &baseband::BasebandConfig) -> Result<()> {
+        self.settings.set_baseband_config(device, cfg.clone());
+        if let (Some(dir), Some(profile)) = (self.config_dir.as_deref(), self.active_profile())
+            && profile.device == device
+        {
+            profiles::save_baseband_config(dir, &profile.id, cfg)?;
+            let _ = self.save_settings();
+            return Ok(());
+        }
+        self.save_settings()
+    }
     fn storage_dir(&self) -> Option<PathBuf> {
         self.config_dir.as_ref().map(|default| {
             self.settings.storage_dir.clone().unwrap_or_else(|| default.clone())
@@ -286,7 +420,7 @@ impl Paths {
     /// CLI/env override runs keep the flat `volumes/<device>-<build>/` path.
     fn active_volume_dir(&self) -> Option<PathBuf> {
         let root = self.storage_dir()?;
-        if !self.has_cli_or_env_override()
+        if (self.profile_override.is_some() || !self.has_cli_or_env_override())
             && let Some(profile) = self.active_profile()
         {
             return Some(self.release.profile_volume_dir(&root, &profile.id));
@@ -351,7 +485,12 @@ fn paths(pack: Option<PathBuf>) -> Result<Paths> {
         return Ok(Paths {
             release, pack: release.system_dir(storage), spec: root.join("resources"),
             config_dir: Some(config_dir), firmware_progress: Default::default(),
-            settings, baseband_switch: false, hactivate_override: None,
+            settings, profile_override: None, baseband_switch: false, hactivate_override: None,
+            #[cfg(unix)]
+            instance_name: None,
+            #[cfg(unix)]
+            log_file: None,
+            background_priority: false,
             port_forwards: Vec::new(),
             dev_overlay: Default::default(),
             #[cfg(unix)]
@@ -363,6 +502,10 @@ fn paths(pack: Option<PathBuf>) -> Result<Paths> {
             control_mode: "gui",
             #[cfg(unix)]
             external_action: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            #[cfg(unix)]
+            telephony_bus_dir: None,
+            #[cfg(unix)]
+            virtual_number: None,
         });
     }
     let pack = explicit
@@ -385,8 +528,15 @@ fn paths(pack: Option<PathBuf>) -> Result<Paths> {
         #[cfg(target_os="macos")]
         settings: Default::default(),
         #[cfg(target_os="macos")]
+        profile_override: None,
+        #[cfg(target_os="macos")]
         baseband_switch: false,
         hactivate_override: None,
+        #[cfg(unix)]
+        instance_name: None,
+        #[cfg(unix)]
+        log_file: None,
+        background_priority: false,
         port_forwards: Vec::new(),
         dev_overlay: Default::default(),
         #[cfg(unix)]
@@ -398,8 +548,66 @@ fn paths(pack: Option<PathBuf>) -> Result<Paths> {
         control_mode: "gui",
         #[cfg(unix)]
         external_action: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        #[cfg(unix)]
+        telephony_bus_dir: None,
+        #[cfg(unix)]
+        virtual_number: None,
     })
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ShutdownStage {
+    StoppingGuest,
+    SavingVolume { written: usize, total: usize },
+    SavingCache,
+    Finalizing,
+}
+
+impl ShutdownStage {
+    #[cfg(not(windows))]
+    pub(crate) fn short_label(&self) -> String {
+        match self {
+            Self::StoppingGuest => "Stopping guest…".to_owned(),
+            Self::SavingVolume { written, total } if *total > 0 => {
+                let pct = ((*written as f64 / *total as f64) * 100.0).clamp(0.0, 100.0).round() as u32;
+                format!("Saving volume {pct}%")
+            }
+            Self::SavingVolume { .. } => "Saving volume…".to_owned(),
+            Self::SavingCache => "Saving cache…".to_owned(),
+            Self::Finalizing => "Finalizing…".to_owned(),
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn detail_label(&self) -> String {
+        match self {
+            Self::StoppingGuest => "Stopping guest runtime…".to_owned(),
+            Self::SavingVolume { written, total } if *total > 0 => {
+                format!("Saving data volume ({written}/{total})…")
+            }
+            Self::SavingVolume { .. } => "Saving data volume…".to_owned(),
+            Self::SavingCache => "Saving compiled JIT cache…".to_owned(),
+            Self::Finalizing => "Finalizing shutdown…".to_owned(),
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn progress_fraction(&self) -> Option<f32> {
+        match self {
+            Self::SavingVolume { written, total } if *total > 0 => {
+                Some((*written as f32 / *total as f32).clamp(0.0, 1.0))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RunOutcome {
+    Exited(u32),
+    Stopped,
+}
+
+#[allow(dead_code)]
 fn run(
     paths: &Paths,
     guest: &str,
@@ -408,31 +616,268 @@ fn run(
     stop: &Arc<AtomicBool>,
     input: input::Input,
     screen: display::Monitor,
-    mut report: impl FnMut(String),
+    report: impl FnMut(String),
 ) -> Result<u32> {
+    let trace_shutdown = std::env::var_os("ALUMINA_TRACE_SHUTDOWN").is_some();
+    match run_with_lifecycle(paths, guest, jit, limit, stop, input, screen, report, |stage| {
+        if trace_shutdown {
+            eprintln!("shutdown-stage: {stage:?}");
+        }
+    })? {
+        RunOutcome::Exited(code) => Ok(code),
+        RunOutcome::Stopped => bail!("stopped"),
+    }
+}
+
+fn run_with_lifecycle(
+    paths: &Paths,
+    guest: &str,
+    jit: bool,
+    limit: u64,
+    stop: &Arc<AtomicBool>,
+    input: input::Input,
+    screen: display::Monitor,
+    mut report: impl FnMut(String),
+    mut on_stage: impl FnMut(ShutdownStage),
+) -> Result<RunOutcome> {
     #[cfg(unix)]
     let control_logs = Arc::new(std::sync::Mutex::new(control_socket::LogRing::default()));
     #[cfg(unix)]
+    let mut log_writer = if let Some(log_path) = &paths.log_file {
+        if let Some(parent) = log_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create log directory {}", parent.display()))?;
+        }
+        let file = std::fs::File::options()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(log_path)
+            .with_context(|| format!("open instance log file {}", log_path.display()))?;
+        Some(std::io::BufWriter::new(file))
+    } else {
+        None
+    };
+    #[cfg(unix)]
     let mut report = |line: String| {
+        if let Some(writer) = log_writer.as_mut() {
+            use std::io::Write;
+            let _ = writeln!(writer, "{}", line.trim_end());
+            let _ = writer.flush();
+        }
         control_logs.lock().unwrap().push(&line);
         report(line);
     };
-    report(format!("Loading {guest}"));
     #[cfg(target_os="macos")]
     let storage = paths.storage_dir();
     #[cfg(target_os="macos")]
-    let image = storage.as_deref().map(|storage| {
+    let active_profile = paths.active_profile();
+    #[cfg(target_os="macos")]
+    let profile_id = active_profile.as_ref().map(|p| p.id.clone());
+    #[cfg(target_os="macos")]
+    let profile_name = active_profile.as_ref().map(|p| p.name.clone());
+    #[cfg(not(target_os="macos"))]
+    let profile_id: Option<String> = None;
+    #[cfg(not(target_os="macos"))]
+    let profile_name: Option<String> = None;
+    #[cfg(target_os="macos")]
+    let launch_device_name = paths.release.device.product_type().to_owned();
+    #[cfg(not(target_os="macos"))]
+    let launch_device_name = "iPhone4,1".to_owned();
+    #[cfg(target_os="macos")]
+    let launch_ios_version = paths.release.version.to_owned();
+    #[cfg(not(target_os="macos"))]
+    let launch_ios_version = "unknown".to_owned();
+    #[cfg(target_os="macos")]
+    let launch_build = paths.release.build.to_owned();
+    #[cfg(not(target_os="macos"))]
+    let launch_build = "unknown".to_owned();
+    #[cfg(unix)]
+    let instance_id = instances::allocate_instance_id(
+        paths.instance_name.as_deref(),
+        &launch_device_name,
+        profile_id.as_deref(),
+    );
+    #[cfg(unix)]
+    let instance_name = paths
+        .instance_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if let Some(pname) = profile_name.as_deref() {
+                format!("{pname} ({launch_ios_version})")
+            } else {
+                format!("{launch_device_name} ({launch_ios_version})")
+            }
+        });
+    #[cfg(unix)]
+    let active_peers = {
+        #[cfg(target_os="macos")]
+        {
+            storage
+                .as_deref()
+                .map(instances::count_live_instances)
+                .unwrap_or(0)
+        }
+        #[cfg(not(target_os="macos"))]
+        {
+            0usize
+        }
+    };
+    #[cfg(unix)]
+    let is_foreground = !paths.background_priority;
+    #[cfg(unix)]
+    let budget = instances::compute_concurrency_budget(
+        instances::probe_host_headroom(),
+        active_peers.saturating_add(1),
+        is_foreground,
+    );
+    #[cfg(unix)]
+    {
+        icicle_vm::SharedLifts::set_jit_worker_limit(budget.jit_workers);
+        startup::set_translator_worker_limit(budget.translator_workers);
+    }
+    let ssh_port_cfg = paths
+        .port_forwards
+        .iter()
+        .find(|f| f.guest_port == 22)
+        .map(|f| f.host_addr.port());
+    let gdb_addr_cfg = paths.gdb.as_ref().map(|g| g.listen_addr.to_string());
+    #[cfg(unix)]
+    let usbmuxd_cfg = paths.usbmuxd_socket.as_ref().map(|p| p.display().to_string());
+    #[cfg(unix)]
+    let log_path_cfg = paths.log_file.as_ref().map(|p| p.display().to_string());
+    #[cfg(target_os="macos")]
+    let planned_vol_dir = storage
+        .as_deref()
+        .filter(|_| guest == "/sbin/launchd")
+        .map(|root| {
+            paths
+                .active_volume_dir()
+                .unwrap_or_else(|| paths.release.volume_dir(root))
+        });
+    #[cfg(not(target_os="macos"))]
+    let planned_vol_dir: Option<PathBuf> = None;
+    #[cfg(all(unix, target_os="macos"))]
+    let mut instance_registry = if guest == "/sbin/launchd"
+        && let Some(root) = storage.as_deref()
+    {
+        let now_ms = instances::unix_now_ms();
+        let rec = instances::InstanceRecord {
+            instance_id: instance_id.clone(),
+            instance_name: instance_name.clone(),
+            pid: std::process::id(),
+            device: launch_device_name.clone(),
+            ios: launch_ios_version.clone(),
+            build: launch_build.clone(),
+            profile_id: profile_id.clone(),
+            profile_name: profile_name.clone(),
+            mode: paths.control_mode.to_owned(),
+            state: "starting".to_owned(),
+            foreground: is_foreground,
+            bg_workers: budget.jit_workers,
+            control_socket: paths.control_socket.as_ref().map(|p| p.display().to_string()),
+            ssh_port: ssh_port_cfg,
+            gdb_addr: gdb_addr_cfg.clone(),
+            usbmuxd_socket: usbmuxd_cfg.clone(),
+            log_path: log_path_cfg.clone(),
+            volume_dir: planned_vol_dir.as_ref().map(|p| p.display().to_string()),
+            started_unix_ms: now_ms,
+            updated_unix_ms: now_ms,
+            exit_code: None,
+            last_error: None,
+        };
+        instances::InstanceRegistryHandle::register(root, rec).ok()
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    if guest == "/sbin/launchd" {
+        report(format!(
+            "Instance launch: id={instance_id} name={instance_name:?} device={launch_device_name} ios={launch_ios_version} profile={} mode={} foreground={is_foreground} active_instances={} jit_workers={} translator_workers={} cpu={} free_mem_mb={}",
+            profile_id.as_deref().unwrap_or("default"),
+            paths.control_mode,
+            budget.active_instances,
+            budget.jit_workers,
+            budget.translator_workers,
+            budget.headroom.cpu_cores,
+            budget.headroom.free_mem_mb,
+        ));
+    }
+    report(format!("Loading {guest}"));
+    let run_outcome = (|| -> Result<RunOutcome> {
+    #[cfg(target_os="macos")]
+    let image = match storage.as_deref().map(|storage| {
         let helper = paths.spec.with_file_name("firmware-tools").join("dmg");
         let installed = firmware::install(paths.release, storage, &helper, stop, &paths.firmware_progress, &mut report);
         paths.firmware_progress.clear();
         installed
-    }).transpose()?;
+    }).transpose() {
+        Ok(image) => image,
+        Err(e)
+            if stop.load(std::sync::atomic::Ordering::Acquire)
+                && e.to_string() == firmware::STOPPED_MESSAGE =>
+        {
+            on_stage(ShutdownStage::Finalizing);
+            return Ok(RunOutcome::Stopped);
+        }
+        Err(e) => return Err(e),
+    };
     #[cfg(not(target_os="macos"))]
     let image = None;
-    // The pack consults the modem switch while it chooses launch jobs, so the
-    // interface option has to be in effect before the pack opens.
+    // The pack consults the modem switch and Wi-Fi IP/DNS config while choosing
+    // launch jobs and building /etc/resolv.conf + netconfig, so apply both
+    // before opening the pack.
     #[cfg(target_os="macos")]
-    modem_usb::set_enabled(paths.baseband_enabled());
+    {
+        modem_usb::set_enabled(paths.baseband_enabled());
+        let wifi_cfg = paths.wifi_config();
+        wireless::set_config(wifi_cfg.clone());
+        let loc_cfg = paths.location_config();
+        location_sim::reset_runtime_snapshot(paths.release.device);
+        location_sim::set_runtime_config(loc_cfg.clone());
+        if guest == "/sbin/launchd" {
+            let ip = wifi_cfg.effective_ipv4();
+            let gw = wifi_cfg.effective_gateway();
+            let dns = wifi_cfg
+                .dns
+                .as_deref()
+                .unwrap_or("host");
+            report(format!(
+                "Wi-Fi launch: source={} state={} ssid={:?} bssid={} security={} rssi={} ch={} device_mac={} ip={}.{}.{}.{} gw={}.{}.{}.{} dns={}",
+                wifi_cfg.source.as_str(),
+                wifi_cfg.state.as_str(),
+                wifi_cfg.ssid,
+                wifi_cfg.bssid,
+                wifi_cfg.security.as_str(),
+                wifi_cfg.rssi_dbm,
+                wifi_cfg.channel,
+                wifi_cfg.device_mac.as_deref().unwrap_or("identity"),
+                ip[0], ip[1], ip[2], ip[3],
+                gw[0], gw[1], gw[2], gw[3],
+                dns,
+            ));
+            report(format!(
+                "Location launch: mode={} source={} resolved={} signal_lost={} lat={:.5} lon={:.5} alt={:.1} hacc={:.1} vacc={:.1} speed={:.1} course={:.1} gpx_pts={}",
+                loc_cfg.mode.as_str(),
+                loc_cfg.source.as_str(),
+                loc_cfg.source.resolve(paths.release.device).as_str(),
+                loc_cfg.signal_lost,
+                loc_cfg.latitude,
+                loc_cfg.longitude,
+                loc_cfg.altitude,
+                loc_cfg.horizontal_accuracy,
+                loc_cfg.vertical_accuracy,
+                loc_cfg.speed,
+                loc_cfg.course,
+                loc_cfg.gpx_points.len(),
+            ));
+        }
+    }
     #[cfg(target_os="macos")]
     let virtual_mode = paths.activation_mode() == settings::ActivationMode::VirtualHactivate;
     #[cfg(not(target_os="macos"))]
@@ -468,14 +913,19 @@ fn run(
         (p, udid)
     };
     #[cfg(target_os="macos")]
-    let user_volume = storage.as_deref().filter(|_| guest == "/sbin/launchd")
-        .map(|root| -> Result<_> {
-            let vol_dir = paths.active_volume_dir().unwrap_or_else(|| paths.release.volume_dir(root));
-            let legacy_dir = paths.release.volume_dir(root);
+    let user_volume = planned_vol_dir
+        .clone()
+        .map(|vol_dir| -> Result<_> {
+            let legacy_dir = paths.release.volume_dir(storage.as_deref().unwrap());
             if vol_dir != legacy_dir {
                 let _ = profiles::migrate_legacy_volume_if_needed(&legacy_dir, &vol_dir);
             }
-            pack::user_volume::UserVolume::open(vol_dir, &p)
+            pack::user_volume::UserVolume::open_with_owner(
+                vol_dir,
+                &p,
+                Some(&instance_name),
+                profile_id.as_deref(),
+            )
         }).transpose()?;
     // A donor activation record belongs to the fresh data volume it is stitched
     // into, exactly like a record restored with the image. Virtual Hactivation
@@ -500,18 +950,159 @@ fn run(
     // except on iPhone 5: its modem only runs on request, and then comes with
     // the test card under either identity.
     #[cfg(target_os = "macos")]
-    modem_usb::set_sim(if std::env::var_os("ALUMINA_SIM_ABSENT").is_some() {
-        // Discriminating control for the iOS 5 Setup crash: a real identity
-        // whose baseband reports no card at all.
-        None
+    {
+        let bb_cfg = paths.baseband_config_for(p.device);
+        let (resolved_rat, rat_warning) = bb_cfg.resolved_rat(p.device);
+        let mut bb_runtime = baseband::BasebandRuntime::from_config(p.device, &bb_cfg);
+        if let Some(rat) = resolved_rat {
+            bb_runtime.rat = rat;
+        }
+        let resolved_sim = if std::env::var_os("ALUMINA_SIM_ABSENT").is_some() {
+            // Discriminating control for the iOS 5 Setup crash: a real identity
+            // whose baseband reports no card at all.
+            bb_runtime.sim_state = baseband::SimCardState::NotInserted;
+            modem_usb::ResolvedSim {
+                sim: None,
+                source: modem_usb::SimSource::Absent,
+                mode: paths.settings.sim_source_mode(p.device),
+                donor_carrier: None,
+                configured_carrier: bb_cfg.carrier.plmn(),
+            }
+        } else {
+            let records = paths.activation_records().filter(|_| !virtual_mode);
+            let default_has_card = guest == "/sbin/launchd"
+                && modem_mdm9615::launch_has_card(
+                    p.device,
+                    virtual_mode,
+                    paths.activation_records().is_some(),
+                    modem_usb::enabled(),
+                );
+            modem_usb::resolve_sim_for_baseband(
+                default_has_card,
+                records.as_deref(),
+                &bb_cfg,
+            )
+        };
+        let effective_plmn = resolved_sim
+            .sim
+            .as_ref()
+            .map(|s| s.carrier.clone())
+            .unwrap_or_else(|| bb_cfg.carrier.plmn());
+        modem_usb::set_profile(bb_runtime.clone());
+        modem_usb::set_sim(resolved_sim.sim.clone());
+        cellular_net::reset_telemetry();
+        cellular_net::configure_runtime(p.device.has_baseband(), &effective_plmn, &bb_runtime.data);
+        if guest == "/sbin/launchd" && p.device.has_baseband() && modem_usb::enabled() {
+            let effective = resolved_sim
+                .sim
+                .as_ref()
+                .map(|s| s.carrier.as_str())
+                .unwrap_or("none");
+            let network_desc = resolved_sim
+                .sim
+                .as_ref()
+                .and_then(|s| bb_runtime.effective_long_name(s.qmi_network_desc()))
+                .unwrap_or("");
+            let donor = resolved_sim.donor_carrier.as_deref().unwrap_or("none");
+            report(format!(
+                "SIM launch: effective={effective} source={} mode={} configured={} donor={donor} network={network_desc:?}",
+                resolved_sim.source.as_str(),
+                resolved_sim.mode.as_str(),
+                resolved_sim.configured_carrier,
+            ));
+            report(format!(
+                "Baseband launch: device={} sim_source={} sim_state={} carrier={effective} rat={} reg={} bars={} rssi={} rscp={} ecio={} lac={:#06x} cid={:#010x} region={} data={} apn={:?} data_roaming={} ps_attached={}",
+                p.device.product_type(),
+                bb_cfg.sim_source.as_str(),
+                bb_runtime.sim_state.as_str(),
+                bb_runtime.rat.as_str(),
+                bb_runtime.registration.as_str(),
+                bb_runtime.signal.bars,
+                bb_runtime.signal.rssi_dbm,
+                bb_runtime.signal.rscp_dbm,
+                bb_runtime.signal.ecio_db,
+                bb_runtime.signal.lac,
+                bb_runtime.signal.cell_id,
+                bb_runtime.signal.region,
+                bb_runtime.data.enabled,
+                bb_runtime.data.apn,
+                bb_runtime.data.data_roaming,
+                bb_runtime.ps_attached(resolved_sim.sim.is_some()),
+            ));
+            let link = cellular_net::active_link_profile();
+            let ip = cellular_net::ipv4_address();
+            report(format!(
+                "Cellular data launch: pdp_ip0_up={} ps_attached={} apn={:?} apn_valid={} rat={} dl_kbps={} ul_kbps={} rtt_ms={} shaping={} pdp_ip={}.{}.{}.{}",
+                cellular_net::cellular_data_active(),
+                cellular_net::simulated_ps_attached(),
+                cellular_net::resolved_apn(),
+                cellular_net::apn_valid(),
+                link.rat.as_str(),
+                link.downlink_kbps,
+                link.uplink_kbps,
+                link.rtt_ms,
+                link.shaping_enabled,
+                ip[0], ip[1], ip[2], ip[3],
+            ));
+            if let Some(warn) = rat_warning {
+                report(format!("Baseband warning: {warn}"));
+            }
+        }
+    }
+    #[cfg(unix)]
+    let _telephony_bus_guard: Option<telephony_bus::TelephonyBusGuard> = if guest == "/sbin/launchd"
+        && p.device.has_baseband()
+        && modem_usb::enabled()
+    {
+        let bus_dir = paths
+            .telephony_bus_dir
+            .clone()
+            .or_else(|| std::env::var_os("ALUMINA_TELEPHONY_BUS_DIR").map(PathBuf::from))
+            .unwrap_or_else(|| {
+                #[cfg(target_os = "macos")]
+                if let Some(root) = paths.storage_dir() {
+                    return root.join("instances/telephony");
+                }
+                std::env::temp_dir().join("alumina-telephony")
+            });
+        #[cfg(target_os = "macos")]
+        let cfg_vnum = paths.baseband_config_for(p.device).virtual_number;
+        #[cfg(not(target_os = "macos"))]
+        let cfg_vnum: Option<String> = None;
+        let vnum = paths
+            .virtual_number
+            .clone()
+            .or_else(|| std::env::var("ALUMINA_VIRTUAL_NUMBER").ok().filter(|s| !s.trim().is_empty()))
+            .or(cfg_vnum)
+            .unwrap_or_else(|| {
+                let seed = format!(
+                    "{}:{}:{}",
+                    if instance_name.is_empty() { instance_id.as_str() } else { instance_name.as_str() },
+                    profile_id.as_deref().unwrap_or("default"),
+                    guest_udid
+                );
+                telephony_bus::default_virtual_number(&seed)
+            });
+        match telephony_bus::start(&bus_dir, &vnum) {
+            Ok(bound_num) => {
+                let snap = telephony_bus::snapshot();
+                report(format!(
+                    "Telephony bus launch: number={bound_num} bus_dir={} voice_sms_ready={} cellular_data_enabled={} tone_hz={:.0}",
+                    bus_dir.display(),
+                    snap.voice_sms_ready,
+                    snap.cellular_data_enabled,
+                    snap.tx_tone_hz,
+                ));
+                Some(telephony_bus::TelephonyBusGuard)
+            }
+            Err(err) => {
+                report(format!("Telephony bus warning: {err}"));
+                None
+            }
+        }
     } else {
-        modem_usb::sim_for_launch(
-            guest == "/sbin/launchd"
-                && modem_mdm9615::launch_has_card(p.device, virtual_mode, paths.activation_records().is_some(), modem_usb::enabled()),
-            paths.activation_records().filter(|_| !virtual_mode),
-            paths.settings.sim_carrier(p.device),
-        )
-    });
+        None
+    };
     screen.lock().unwrap().size = Some(p.device.screen_size());
     let offline_modem = p.n94_snapshot && (p.device == pack::Device::IPhone4_1 || p.device.is_mdm9615_baseband()) && modem_usb::enabled();
     // Experiment hook (env-gated, default off): point the iOS 5 RadioBootController
@@ -648,11 +1239,6 @@ fn run(
     m.world.display.borrow_mut().monitor = screen.clone();
     #[cfg(unix)]
     let _control_server = if let Some(sock_path) = &paths.control_socket {
-        let ssh_port = paths
-            .port_forwards
-            .iter()
-            .find(|f| f.guest_port == 22)
-            .map(|f| f.host_addr.port());
         let forwards: Vec<String> = paths
             .port_forwards
             .iter()
@@ -673,7 +1259,16 @@ fn run(
                 device: m.pack.device.product_type().to_owned(),
                 ios: ios_version,
                 build: m.pack.build.to_owned(),
-                ssh_port,
+                instance_id: instance_id.clone(),
+                instance_name: instance_name.clone(),
+                profile_id: profile_id.clone(),
+                profile_name: profile_name.clone(),
+                volume_dir: planned_vol_dir.as_ref().map(|p| p.display().to_string()),
+                log_path: log_path_cfg.clone(),
+                ssh_port: ssh_port_cfg,
+                gdb_addr: gdb_addr_cfg.clone(),
+                usbmuxd_socket: usbmuxd_cfg.clone(),
+                bg_workers: budget.jit_workers,
                 port_forwards: forwards,
                 started_unix_ms: control_socket::now_unix_ms(),
             },
@@ -685,6 +1280,10 @@ fn run(
     } else {
         None
     };
+    #[cfg(all(unix, target_os="macos"))]
+    if let Some(reg) = instance_registry.as_mut() {
+        reg.update_state("running", None, None);
+    }
     #[cfg(target_os = "macos")]
     let perf_base = paths.storage_dir();
     #[cfg(not(target_os = "macos"))]
@@ -709,21 +1308,54 @@ fn run(
             summary.elapsed_secs,
         );
     }
-    #[cfg(target_os="macos")]
-    if let Some(volume) = &m.world.user_volume && (result.is_ok() || stop.load(std::sync::atomic::Ordering::Relaxed)) {
-        volume.save(&m.pack).context("save iPhone data volume")?;
-    }
-    if let Some((cache_dir, fp)) = jit_cache.as_ref()
-        && (result.is_ok() || stop.load(std::sync::atomic::Ordering::Relaxed))
-    {
-        if let Err(e) =
-            startup::save_disk_cache(&m.world.lifts, &m.vm.cpu, &spec, cache_dir, fp)
-        {
-            eprintln!("jit-cache save skipped: {e:#}");
+    let user_stopped = stop.load(std::sync::atomic::Ordering::Acquire)
+        && result
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.to_string() == "stopped");
+    let clean_shutdown = result.is_ok() || user_stopped;
+    if clean_shutdown {
+        #[cfg(all(unix, target_os="macos"))]
+        if let Some(reg) = instance_registry.as_mut() {
+            reg.update_state("stopping", None, None);
         }
+        if user_stopped {
+            on_stage(ShutdownStage::StoppingGuest);
+        }
+        #[cfg(target_os="macos")]
+        if let Some(volume) = &m.world.user_volume {
+            volume
+                .save_with_progress(&m.pack, |written, total| {
+                    on_stage(ShutdownStage::SavingVolume { written, total });
+                })
+                .context("save iPhone data volume")?;
+        }
+        if let Some((cache_dir, fp)) = jit_cache.as_ref() {
+            on_stage(ShutdownStage::SavingCache);
+            if let Err(e) =
+                startup::save_disk_cache(&m.world.lifts, &m.vm.cpu, &spec, cache_dir, fp)
+            {
+                eprintln!("jit-cache save skipped: {e:#}");
+            }
+        }
+        on_stage(ShutdownStage::Finalizing);
+    }
+    if user_stopped {
+        return Ok(RunOutcome::Stopped);
     }
     result?;
-    m.exit_code.context("missing exit code")
+    let exit_code = m.exit_code.context("missing exit code")?;
+    Ok(RunOutcome::Exited(exit_code))
+    })();
+    #[cfg(all(unix, target_os="macos"))]
+    if let Some(reg) = instance_registry.as_mut() {
+        match &run_outcome {
+            Ok(RunOutcome::Stopped) => reg.update_state("stopped", Some(0), None),
+            Ok(RunOutcome::Exited(code)) => reg.update_state("stopped", Some(*code as i32), None),
+            Err(err) => reg.update_state("error", Some(1), Some(format!("{err:#}"))),
+        }
+    }
+    run_outcome
 }
 
 fn precompile_cache(
@@ -814,6 +1446,19 @@ fn start() -> Result<i32> {
     let mut ssh_password = "alpine".to_owned();
     #[cfg(target_os="macos")]
     let (mut cli_device, mut cli_ios) = (None::<pack::Device>, None::<String>);
+    #[cfg(target_os="macos")]
+    let mut cli_profile: Option<String> = None;
+    #[cfg(target_os="macos")]
+    let mut clone_profile: Option<String> = None;
+    #[cfg(target_os="macos")]
+    let mut clone_name: Option<String> = None;
+    #[cfg(target_os="macos")]
+    let mut copy_volume = false;
+    #[cfg(unix)]
+    let mut instance_name: Option<String> = None;
+    #[cfg(unix)]
+    let mut log_file: Option<PathBuf> = None;
+    let mut background_priority = false;
     let mut check_display = None;
     let mut jit = true;
     let mut limit = None;
@@ -824,6 +1469,10 @@ fn start() -> Result<i32> {
     let mut install_app: Option<PathBuf> = None;
     #[cfg(unix)]
     let mut control_socket: Option<PathBuf> = None;
+    #[cfg(unix)]
+    let mut telephony_bus_dir: Option<PathBuf> = None;
+    #[cfg(unix)]
+    let mut virtual_number: Option<String> = None;
     #[cfg(unix)]
     let mut usbmuxd_socket: Option<PathBuf> = None;
     let mut gdb_addr: Option<std::net::SocketAddr> = None;
@@ -840,7 +1489,7 @@ fn start() -> Result<i32> {
                 let version = args.next().context("--ios needs a version")?;
                 cli_ios = Some(version);
             }
-            "--offline-baseband" => modem_usb::enable(),
+            "--baseband-emulation" | "--offline-baseband" => modem_usb::enable(),
             "--dev-board" => sysctl::set_dev_board(true),
             "--hactivate" => hactivate_override = Some(true),
             "--no-hactivate" => hactivate_override = Some(false),
@@ -949,9 +1598,65 @@ fn start() -> Result<i32> {
                         .context("--control-socket needs a Unix domain socket path")?,
                 ));
             }
+            #[cfg(unix)]
+            "--telephony-bus-dir" => {
+                telephony_bus_dir = Some(PathBuf::from(
+                    args.next()
+                        .context("--telephony-bus-dir needs a directory path")?,
+                ));
+            }
+            #[cfg(unix)]
+            "--virtual-number" => {
+                virtual_number = Some(
+                    args.next()
+                        .context("--virtual-number needs a local simulated number (e.g. 5550101)")?,
+                );
+            }
+            #[cfg(target_os="macos")]
+            "--profile" => {
+                cli_profile = Some(
+                    args.next()
+                        .context("--profile needs a profile identifier")?,
+                );
+            }
+            #[cfg(unix)]
+            "--instance" => {
+                instance_name = Some(
+                    args.next()
+                        .context("--instance needs an instance name")?,
+                );
+            }
+            #[cfg(unix)]
+            "--log-file" => {
+                log_file = Some(PathBuf::from(
+                    args.next()
+                        .context("--log-file needs a file path")?,
+                ));
+            }
+            "--background" => {
+                background_priority = true;
+            }
+            #[cfg(target_os="macos")]
+            "--clone-profile" => {
+                clone_profile = Some(
+                    args.next()
+                        .context("--clone-profile needs a source profile identifier")?,
+                );
+            }
+            #[cfg(target_os="macos")]
+            "--clone-name" => {
+                clone_name = Some(
+                    args.next()
+                        .context("--clone-name needs a display name")?,
+                );
+            }
+            #[cfg(target_os="macos")]
+            "--copy-volume" => {
+                copy_volume = true;
+            }
             "--help" | "-h" => {
                 println!(
-                    "armv7-runtime [--pack DIRECTORY] [--device DEVICE] [--ios VERSION] [--offline-baseband] [--hactivate | --no-hactivate] [--dev-board] [--ssh] [--ssh-port PORT] [--ssh-authorized-key PUBKEY] [--dev-overlay DIR] [--cydia] [--forward [HOST:]HOST_PORT:GUEST_PORT] [--usbmuxd PATH.sock] [--gdb [HOST:]PORT] [--gdb-target SUBSTR] [--control-socket PATH.sock] [--install-app PATH.app|PATH.ipa] [--run /guest/program] [--interp] [--limit INSTRUCTIONS]\nRun without --run to open the native desktop interface. Its toolbar and Device panel on macOS select the device (iPhone4,1 or iPod4,1), iOS version, activation mode (Virtual Hactivation or Real Donor Dump), offline baseband, device identity and activation record.\n--hactivate activates offline on the retail board using a synthetic random identity.\n--no-hactivate disables Hactivation and keeps stock unmodified lockdownd.\n--dev-board reports the DEV board name, which lockdownd activates without an activation record.\n--ssh enables the isolated in-memory OpenSSH/CLI dev overlay and forwards 127.0.0.1:2222 -> guest:22 (override with --ssh-port or --forward).\n--cydia enables the optional Cydia.app / dpkg / apt developer overlay in memory (never modifies system.raw).\n--forward [HOST:]HOST_PORT:GUEST_PORT forwards inbound host TCP connections into the guest.\n--usbmuxd PATH exposes a user-space virtual usbmuxd Unix socket for libimobiledevice tools (USBMUXD_SOCKET_ADDRESS=UNIX:PATH).\n--gdb [HOST:]PORT starts the built-in ARMv7 GDB/LLDB RSP debugging stub (filter multi-process target with --gdb-target SUBSTR).\n--control-socket PATH exposes a local Unix-domain JSON-RPC 2.0 control server (screenshot, touch, keyboard, button, logs, perf_snapshot, stop/reboot) in both GUI and headless modes.\n--install-app PATH installs an ARMv7 .app bundle or .ipa archive into the active profile's persistent data volume.\n--check-display REFERENCE_DIR EVIDENCE_DIR verifies lock, sleep, wake and unlock without opening a window."
+                    "armv7-runtime [--pack DIRECTORY] [--device DEVICE] [--ios VERSION] [--profile PROFILE_ID] [--instance NAME] [--log-file PATH] [--background] [--clone-profile SOURCE_ID [--clone-name NAME] [--copy-volume]] [--baseband-emulation | --offline-baseband] [--hactivate | --no-hactivate] [--dev-board] [--ssh] [--ssh-port PORT] [--ssh-authorized-key PUBKEY] [--dev-overlay DIR] [--cydia] [--forward [HOST:]HOST_PORT:GUEST_PORT] [--usbmuxd PATH.sock] [--gdb [HOST:]PORT] [--gdb-target SUBSTR] [--control-socket PATH.sock] [--install-app PATH.app|PATH.ipa] [--run /guest/program] [--interp] [--limit INSTRUCTIONS]\nRun without --run to open the native desktop interface. Its toolbar and Device panel on macOS select the device (iPhone4,1 or iPod4,1), iOS version, activation mode (Virtual Hactivation or Real Donor Dump), baseband emulation, device identity and activation record.\n--profile ID selects a specific managed profile/environment for this instance without mutating shared settings.\n--instance NAME labels this instance in the instance registry, window title, volume lock, and control socket status.\n--log-file PATH writes an isolated per-instance console log file.\n--background lowers background JIT/translator worker concurrency so foreground interactive instances keep priority.\n--clone-profile ID creates a sibling environment under the same device identity (add --copy-volume to copy the last saved data volume snapshot).\n--hactivate activates offline on the retail board using a synthetic random identity.\n--no-hactivate disables Hactivation and keeps stock unmodified lockdownd.\n--dev-board reports the DEV board name, which lockdownd activates without an activation record.\n--ssh enables the isolated in-memory OpenSSH/CLI dev overlay and forwards 127.0.0.1:2222 -> guest:22 (override with --ssh-port or --forward).\n--cydia enables the optional Cydia.app / dpkg / apt developer overlay in memory (never modifies system.raw).\n--forward [HOST:]HOST_PORT:GUEST_PORT forwards inbound host TCP connections into the guest.\n--usbmuxd PATH exposes a user-space virtual usbmuxd Unix socket for libimobiledevice tools (USBMUXD_SOCKET_ADDRESS=UNIX:PATH).\n--gdb [HOST:]PORT starts the built-in ARMv7 GDB/LLDB RSP debugging stub (filter multi-process target with --gdb-target SUBSTR).\n--control-socket PATH exposes a local Unix-domain JSON-RPC 2.0 control server (screenshot, touch, keyboard, button, logs, perf_snapshot, stop/reboot) in both GUI and headless modes.\n--install-app PATH installs an ARMv7 .app bundle or .ipa archive into the active profile's persistent data volume.\n--check-display REFERENCE_DIR EVIDENCE_DIR verifies lock, sleep, wake and unlock without opening a window."
                 );
                 return Ok(0);
             }
@@ -980,10 +1685,34 @@ fn start() -> Result<i32> {
         paths.usbmuxd_socket = usbmuxd_socket;
         paths.control_socket = control_socket;
         paths.control_mode = if program.is_some() { "headless" } else { "gui" };
+        paths.instance_name = instance_name;
+        paths.log_file = log_file;
+        paths.telephony_bus_dir = telephony_bus_dir;
+        paths.virtual_number = virtual_number;
     }
+    paths.background_priority = background_priority;
     #[cfg(target_os="macos")]
     {
         paths.baseband_switch = modem_usb::enabled();
+        if let Some(profile_id) = cli_profile {
+            let config_dir = paths
+                .config_dir
+                .as_deref()
+                .context("--profile requires the packaged app storage")?;
+            let profile = profiles::load(config_dir, &profile_id)
+                .with_context(|| format!("load profile {profile_id:?}"))?;
+            if let Some(dev) = cli_device {
+                ensure!(
+                    profile.device == dev,
+                    "profile {profile_id:?} belongs to {}, not {}",
+                    profile.device.product_type(),
+                    dev.product_type()
+                );
+            } else {
+                cli_device = Some(profile.device);
+            }
+            paths.profile_override = Some(profile_id);
+        }
         if cli_device.is_some() || cli_ios.is_some() {
             ensure!(paths.config_dir.is_some(), "--device and --ios require the packaged installer");
             let device = cli_device.unwrap_or(pack::Device::IPhone4_1);
@@ -994,6 +1723,48 @@ fn start() -> Result<i32> {
                     .with_context(|| format!("no iOS release for {}", device.product_type()))?,
             };
             paths.select(release);
+        }
+        if let Some(src_profile_id) = clone_profile {
+            let config_dir = paths
+                .config_dir
+                .as_deref()
+                .context("--clone-profile requires the packaged app storage")?;
+            let src_profile = profiles::load(config_dir, &src_profile_id)
+                .with_context(|| format!("load source profile {src_profile_id:?}"))?;
+            let target_release = if cli_ios.is_some() || src_profile.device == paths.release.device {
+                if paths.release.device == src_profile.device {
+                    paths.release
+                } else {
+                    firmware::Release::find_by_device_and_version(
+                        src_profile.device,
+                        cli_ios.as_deref().unwrap_or(paths.release.version),
+                    )
+                    .or_else(|| firmware::Release::default_for_device(src_profile.device))
+                    .with_context(|| format!("no iOS release for {}", src_profile.device.product_type()))?
+                }
+            } else {
+                firmware::Release::default_for_device(src_profile.device)
+                    .with_context(|| format!("no iOS release for {}", src_profile.device.product_type()))?
+            };
+            let res = profiles::clone_environment_with_volume(
+                config_dir,
+                paths.storage_dir().as_deref(),
+                &src_profile_id,
+                target_release,
+                clone_name.as_deref(),
+                copy_volume,
+            )?;
+            println!(
+                "cloned profile={} name={:?} device={} ios={} volume_copied={} bytes={} source_locked={}",
+                res.profile.id,
+                res.profile.name,
+                res.profile.device.product_type(),
+                target_release.version,
+                res.volume_copied,
+                res.copied_volume_bytes,
+                res.source_locked,
+            );
+            return Ok(0);
         }
     }
     if let Some((refs, evidence)) = check_display {
@@ -1057,18 +1828,36 @@ fn start() -> Result<i32> {
             udid: udid.unwrap_or_default(),
             password: ssh_password,
             config_dir,
+            storage_dir: paths.storage_dir(),
             name: None,
         };
-        let outcome = crate::device_export::export_from_device(&request, &|message| println!("{message}"))?;
-        println!(
-            "exported profile={} serial={} udid={} records={} mode={} bundle={}",
-            outcome.profile_id,
-            outcome.serial,
-            outcome.udid,
-            outcome.records,
-            outcome.mode,
-            outcome.bundle.display()
-        );
+        match crate::device_export::export_from_device(&request, &|message| println!("{message}"))? {
+            crate::device_export::ExportImportResult::Imported(outcome) => {
+                println!(
+                    "exported profile={} serial={} udid={} records={} mode={} bundle={}",
+                    outcome.profile_id,
+                    outcome.serial,
+                    outcome.udid,
+                    outcome.records,
+                    outcome.mode,
+                    outcome.bundle.display()
+                );
+            }
+            crate::device_export::ExportImportResult::NeedsDuplicateDecision(pending) => {
+                let ids: Vec<String> = pending
+                    .inspection
+                    .matching_environments
+                    .iter()
+                    .map(|e| e.profile.id.clone())
+                    .collect();
+                let serial = pending.serial.clone();
+                crate::device_export::cancel_pending_usb_export(pending);
+                anyhow::bail!(
+                    "device identity ({serial}) already exists in profile library ({}); use Device Inspector to choose Reuse or Create new environment without overwriting existing data",
+                    ids.join(", ")
+                );
+            }
+        }
         return Ok(0);
     }
     if precompile {

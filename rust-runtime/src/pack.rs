@@ -458,6 +458,97 @@ fn network_helper(device: Device, build: &str) -> Result<&'static [u8]> {
     }
 }
 
+/// Relocate the IPv4 address, subnet mask, router, and router-signature strings
+/// inside a prebuilt `netconfig.macho` into the unused zero padding at the end
+/// of its `__TEXT` segment so `SCDynamicStore`, `SCPreferences`, and iOS
+/// Settings reflect custom per-environment IPv4 / Gateway settings on all
+/// supported firmwares without modifying the bundled static binary.
+pub(crate) fn patch_network_helper(
+    raw: &[u8],
+    ip: [u8; 4],
+    mask: [u8; 4],
+    router: [u8; 4],
+) -> Result<Vec<u8>> {
+    use crate::wifi_config::{DEFAULT_GATEWAY, DEFAULT_IPV4, DEFAULT_ROUTER_MAC, DEFAULT_SUBNET_MASK};
+    if ip == DEFAULT_IPV4 && mask == DEFAULT_SUBNET_MASK && router == DEFAULT_GATEWAY {
+        return Ok(raw.to_vec());
+    }
+    let mut out = raw.to_vec();
+    ensure!(out.len() >= 0x1000, "network helper truncated");
+    let ncmds = u32::from_le_bytes(out[16..20].try_into()?) as usize;
+    let mut off = 28usize;
+    let mut text_vm = 0u32;
+    let mut text_vmsize = 0usize;
+    let mut sec_size = 0usize;
+    let mut sec_off = 0usize;
+    for _ in 0..ncmds {
+        ensure!(off + 8 <= out.len(), "network helper load command truncated");
+        let cmd = u32::from_le_bytes(out[off..off + 4].try_into()?);
+        let cmdsize = u32::from_le_bytes(out[off + 4..off + 8].try_into()?) as usize;
+        if cmd == 1 && off + 56 <= out.len() {
+            let name = &out[off + 8..off + 24];
+            if name.starts_with(b"__TEXT\0") {
+                text_vm = u32::from_le_bytes(out[off + 24..off + 28].try_into()?);
+                text_vmsize = u32::from_le_bytes(out[off + 28..off + 32].try_into()?) as usize;
+                let nsects = u32::from_le_bytes(out[off + 48..off + 52].try_into()?) as usize;
+                if nsects >= 1 && off + 56 + 44 <= out.len() {
+                    sec_size = u32::from_le_bytes(out[off + 56 + 36..off + 56 + 40].try_into()?) as usize;
+                    sec_off = u32::from_le_bytes(out[off + 56 + 40..off + 56 + 44].try_into()?) as usize;
+                }
+                break;
+            }
+        }
+        off += cmdsize;
+    }
+    ensure!(
+        text_vm != 0 && sec_off >= 0x1000 && sec_off + sec_size <= text_vmsize && text_vmsize <= out.len(),
+        "network helper __TEXT layout unrecognized"
+    );
+    let mut cursor = (sec_off + sec_size).next_multiple_of(4);
+    let ip_str = format!("{}.{}.{}.{}\0", ip[0], ip[1], ip[2], ip[3]);
+    let mask_str = format!("{}.{}.{}.{}\0", mask[0], mask[1], mask[2], mask[3]);
+    let router_str = format!("{}.{}.{}.{}\0", router[0], router[1], router[2], router[3]);
+    let sig_str = format!(
+        "IPv4.Router={}.{}.{}.{};IPv4.RouterHardwareAddress={DEFAULT_ROUTER_MAC}\0",
+        router[0], router[1], router[2], router[3]
+    );
+    let replacements: &[(&[u8], &[u8])] = &[
+        (b"10.0.2.15\0", ip_str.as_bytes()),
+        (b"10.0.2.2\0", router_str.as_bytes()),
+        (b"255.255.255.0\0", mask_str.as_bytes()),
+        (
+            b"IPv4.Router=10.0.2.2;IPv4.RouterHardwareAddress=02:00:00:00:02:02\0",
+            sig_str.as_bytes(),
+        ),
+    ];
+    for &(needle, replacement) in replacements {
+        let Some(rel) = raw[sec_off..sec_off + sec_size]
+            .windows(needle.len())
+            .position(|w| w == needle)
+        else {
+            bail!("network helper missing literal {:?}", String::from_utf8_lossy(needle));
+        };
+        let old_va = text_vm + (sec_off + rel) as u32;
+        let new_off = cursor;
+        let new_end = new_off + replacement.len();
+        ensure!(new_end <= text_vmsize, "network helper __TEXT tail out of space");
+        out[new_off..new_end].copy_from_slice(replacement);
+        cursor = new_end.next_multiple_of(4);
+        let new_va = text_vm + new_off as u32;
+        let old_bytes = old_va.to_le_bytes();
+        let new_bytes = new_va.to_le_bytes();
+        let mut patched = 0usize;
+        for pos in (sec_off..sec_off + sec_size).step_by(4) {
+            if pos + 4 <= sec_off + sec_size && out[pos..pos + 4] == old_bytes {
+                out[pos..pos + 4].copy_from_slice(&new_bytes);
+                patched += 1;
+            }
+        }
+        ensure!(patched > 0, "network helper missing literal pool pointer for {old_va:#x}");
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod helper_tests {
     use super::*;
@@ -559,6 +650,34 @@ mod helper_tests {
         assert!(network_helper(Device::IPhone4_1, "8B118").is_err());
         assert!(input_forwarder(Device::IPhone4_1, "8L1").is_err());
         assert!(network_helper(Device::IPod4_1, "8B117").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn network_helper_patching_relocates_custom_ipv4_and_gateway_across_all_firmwares() -> Result<()> {
+        for (product, builds) in SUPPORTED {
+            let device = Device::from_arg(product).context("known product type")?;
+            for build in builds {
+                let raw = network_helper(device, build)?;
+                // Default config returns byte-identical binary.
+                assert_eq!(
+                    patch_network_helper(raw, [10, 0, 2, 15], [255, 255, 255, 0], [10, 0, 2, 2])?,
+                    raw
+                );
+                // Longest 15-char IPv4 and router strings relocate cleanly on every build.
+                let patched = patch_network_helper(
+                    raw,
+                    [192, 168, 123, 234],
+                    [255, 255, 255, 0],
+                    [192, 168, 123, 254],
+                )?;
+                assert_eq!(patched.len(), raw.len(), "{product} {build}");
+                assert!(patched.windows(b"192.168.123.234\0".len()).any(|w| w == b"192.168.123.234\0"));
+                assert!(patched.windows(b"192.168.123.254\0".len()).any(|w| w == b"192.168.123.254\0"));
+                let sig = b"IPv4.Router=192.168.123.254;IPv4.RouterHardwareAddress=02:00:00:00:02:02\0";
+                assert!(patched.windows(sig.len()).any(|w| w == sig));
+            }
+        }
         Ok(())
     }
 }
@@ -906,9 +1025,14 @@ impl Pack {
                     Entry { owner: [0,0], inode: next_inode, value: serde_json::json!([profiles,"d",0o755,0,0]), packed:false }
                 });
             }
-            let config = network_helper(device, build)?;
+            let config = patch_network_helper(
+                network_helper(device, build)?,
+                crate::wireless::ipv4_address(),
+                crate::wireless::ipv4_mask(),
+                crate::wireless::ipv4_router(),
+            )?;
             for (path, mode, data) in [
-                ("/Developer/host/netconfig", 0o755, config),
+                ("/Developer/host/netconfig", 0o755, config.as_slice()),
                 ("/System/Library/LaunchDaemons/dev.armv7.netconfig.plist", 0o644, include_bytes!("../guest-network/netconfig.plist").as_slice()),
             ] {
                 next_inode += 1;
@@ -994,8 +1118,16 @@ impl Pack {
         #[cfg(target_os="macos")]
         {
             let path="/private/etc/resolv.conf";
-            let config=std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-            let bytes=config.lines().filter_map(|l| {let mut w=l.split_whitespace();if w.next()? != "nameserver" {return None;}let ip=w.next()?.parse::<std::net::IpAddr>().ok()?;(!ip.is_loopback()&&!ip.is_unspecified()).then(||format!("nameserver {ip}\n"))}).collect::<String>();
+            let custom_dns = crate::wireless::dns_servers();
+            let bytes = if !custom_dns.is_empty() {
+                custom_dns
+                    .into_iter()
+                    .map(|ip| format!("nameserver {}.{}.{}.{}\n", ip[0], ip[1], ip[2], ip[3]))
+                    .collect::<String>()
+            } else {
+                let config=std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+                config.lines().filter_map(|l| {let mut w=l.split_whitespace();if w.next()? != "nameserver" {return None;}let ip=w.next()?.parse::<std::net::IpAddr>().ok()?;(!ip.is_loopback()&&!ip.is_unspecified()).then(||format!("nameserver {ip}\n"))}).collect::<String>()
+            };
             if !bytes.is_empty(){next_inode+=1;entries.insert(path.into(),Entry{owner:[0,0],inode:next_inode,value:serde_json::json!([path,"f",420,0,bytes.len()]),packed:false});files.insert(path.into(),Arc::from(bytes.into_bytes()));}
         }
         let block = num(&index["block"])?;

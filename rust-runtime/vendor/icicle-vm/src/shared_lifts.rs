@@ -91,12 +91,26 @@ struct AsyncCompilePool {
     workers: Vec<thread::JoinHandle<()>>,
 }
 
+static JIT_WORKER_LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl AsyncCompilePool {
     fn start(template: Arc<VmTemplate>, config: cpu::Config) -> Self {
-        let n = thread::available_parallelism()
+        let default_n = thread::available_parallelism()
             .map_or(2, usize::from)
             .saturating_sub(2)
             .clamp(2, 12);
+        let configured = JIT_WORKER_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+        let n = std::env::var("ALUMINA_JIT_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|v| v.clamp(1, 12))
+            .unwrap_or_else(|| {
+                if configured > 0 {
+                    configured.clamp(1, 12)
+                } else {
+                    default_n
+                }
+            });
         let flush_before_mem = std::env::var_os("ALUMINA_KEEP_FLUSH_BEFORE_MEM").is_some();
         let (tx, job_rx) = mpsc::sync_channel::<CompileJob>(8192);
         let (res_tx, rx) = mpsc::channel::<CompileResult>();
@@ -522,6 +536,12 @@ impl PreparedLift {
     }
 }
 impl SharedLifts {
+    /// Set the adaptive Tier-1 background JIT worker limit (1..=12; 0 = default).
+    /// An explicit `ALUMINA_JIT_WORKERS` environment variable still takes precedence.
+    pub fn set_jit_worker_limit(limit: usize) {
+        JIT_WORKER_LIMIT.store(limit, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Called only with a scratch VM configured identically to the consumer.
     pub fn prepare_owned(&self, vm: &mut Vm, addr: u64, mode: u8, hot: bool) -> Option<PreparedLift> {
         let key = (addr, *vm.cpu.arch.isa_mode_context.get(mode as usize)?);

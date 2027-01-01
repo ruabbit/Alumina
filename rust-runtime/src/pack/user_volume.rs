@@ -13,9 +13,51 @@ pub(crate) struct UserVolume {
 }
 impl UserVolume {
     pub(crate) fn open(dir: PathBuf, pack: &Pack) -> Result<Self> {
+        Self::open_with_owner(dir, pack, None, None)
+    }
+
+    pub(crate) fn open_with_owner(
+        dir: PathBuf,
+        pack: &Pack,
+        instance_label: Option<&str>,
+        profile_id: Option<&str>,
+    ) -> Result<Self> {
         fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-        let lock = File::options().create(true).truncate(false).write(true).mode(0o600).open(dir.join("user-volume.lock"))?;
-        lock.try_lock().context("cannot acquire this iPhone's data volume for writing")?;
+        let lock_path = dir.join("user-volume.lock");
+        let mut lock = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&lock_path)?;
+        if let Err(err) = lock.try_lock() {
+            let holder = fs::read_to_string(&lock_path)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            if let Some(info) = holder {
+                anyhow::bail!(
+                    "data volume {} is already locked by another running instance ({info}); select a different Profile or create a volume copy to run in parallel ({err})",
+                    dir.display()
+                );
+            }
+            return Err(anyhow::Error::new(err)).with_context(|| {
+                format!(
+                    "cannot acquire this iPhone's data volume {} for writing (already in use by another instance; select another Profile or create a volume copy)",
+                    dir.display()
+                )
+            });
+        }
+        let _ = lock.set_len(0);
+        let owner_line = format!(
+            "pid={} instance={} profile={}",
+            std::process::id(),
+            instance_label.unwrap_or("default"),
+            profile_id.unwrap_or("default"),
+        );
+        let _ = writeln!(lock, "{owner_line}");
+        let _ = lock.flush();
         let mut volume = Self { dir, _lock: lock, fresh: true };
         match File::open(volume.dir.join("user-volume.bin")) {
             Ok(file) => {
@@ -26,6 +68,26 @@ impl UserVolume {
             Err(e) => return Err(e.into()),
         }
         Ok(volume)
+    }
+
+    /// Non-destructively probe whether a volume directory is currently locked by
+    /// another running instance. Returns `Some(owner_summary)` when locked.
+    pub(crate) fn active_lock_owner(dir: &Path) -> Option<String> {
+        let lock_path = dir.join("user-volume.lock");
+        let file = File::options().read(true).write(true).open(&lock_path).ok()?;
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+                None
+            }
+            Err(_) => Some(
+                fs::read_to_string(&lock_path)
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "running instance".to_owned()),
+            ),
+        }
     }
     fn restore(mut input: impl Read, pack: &Pack) -> Result<()> {
         let mut magic = [0; 8];
@@ -61,12 +123,32 @@ impl UserVolume {
         Ok(())
     }
     pub(crate) fn save(&self, pack: &Pack) -> Result<()> {
+        self.save_with_progress(pack, |_, _| {})
+    }
+
+    pub(crate) fn save_with_progress(
+        &self,
+        pack: &Pack,
+        mut on_progress: impl FnMut(usize, usize),
+    ) -> Result<()> {
         if !pack.data_mounted.get() { return Ok(()); }
-        let pending = self.dir.join("user-volume.pending");
+        let overlay = pack.overlay.borrow();
+        let total = overlay
+            .iter()
+            .filter(|(p, node)| {
+                persistent(p)
+                    && !node
+                        .as_ref()
+                        .is_some_and(|n| !matches!(n.borrow().meta[1].as_str(), Some("f" | "l" | "d")))
+            })
+            .count();
+        on_progress(0, total);
+        let pending = self.dir.join(format!("user-volume.{}.pending", std::process::id()));
         let file = File::options().create(true).truncate(true).write(true).mode(0o600).open(&pending)?;
         let mut writer = BufWriter::new(file);
         writer.write_all(b"N94DATA1")?;
-        for (path, node) in pack.overlay.borrow().iter().filter(|(p, _)| persistent(p)) {
+        let mut written = 0usize;
+        for (path, node) in overlay.iter().filter(|(p, _)| persistent(p)) {
             let borrowed = node.as_ref().map(|n| n.borrow());
             if borrowed.as_ref().is_some_and(|n| !matches!(n.meta[1].as_str(), Some("f" | "l" | "d"))) { continue; }
             let bytes = borrowed.as_ref().filter(|n| n.meta[1] == "f").and_then(|n| n.bytes.as_ref())
@@ -83,12 +165,19 @@ impl UserVolume {
                 let size = num(&borrowed.as_ref().unwrap().meta[4])?;
                 writer.write_all(bytes.get(..size).context("incomplete file backing")?)?;
             }
+            written += 1;
+            if written == total || written % 64 == 0 {
+                on_progress(written, total);
+            }
         }
         writer.write_all(&0u32.to_le_bytes())?;
         writer.flush()?;
         writer.get_ref().sync_all()?;
         fs::rename(pending, self.dir.join("user-volume.bin"))?;
         File::open(&self.dir)?.sync_all()?;
+        if written != total {
+            on_progress(total, total);
+        }
         Ok(())
     }
 }
@@ -119,6 +208,40 @@ mod tests {
             Ok(())
         })();
         fs::remove_dir_all(dir)?;
+        result
+    }
+
+    #[test]
+    fn save_with_progress_reports_real_entry_counts() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("n94-volume-progress-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir)?;
+        let result = (|| -> Result<()> {
+            let mut pack = Pack::empty();
+            let volume = UserVolume::open(dir.clone(), &pack)?;
+            for path in ["/private", "/private/var", "/private/var/mobile", "/private/var/mobile/bulk"] {
+                pack.create(path, "d", 0o755).unwrap();
+            }
+            for i in 0..80 {
+                let p = format!("/private/var/mobile/bulk/file_{i:03}");
+                let node = pack.create(&p, "f", 0o600).unwrap();
+                pack.write_node(&node, 0, format!("payload-{i}").as_bytes())?;
+            }
+            let mut steps = Vec::new();
+            volume.save_with_progress(&pack, |written, total| steps.push((written, total)))?;
+            assert!(steps.len() >= 3, "expected start, intermediate, and final progress, got {steps:?}");
+            let total = steps[0].1;
+            assert!(total >= 80, "expected >=80 persistent entries, got {total}");
+            assert_eq!(steps.first().copied(), Some((0, total)));
+            assert!(steps.iter().any(|&(w, t)| w == 64 && t == total));
+            assert_eq!(steps.last().copied(), Some((total, total)));
+            drop(volume);
+            let mut next = Pack::empty();
+            let _opened = UserVolume::open(dir.clone(), &next)?;
+            assert_eq!(&*next.file("/private/var/mobile/bulk/file_079")?, b"payload-79");
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(dir);
         result
     }
 
@@ -220,6 +343,47 @@ mod tests {
             Ok(())
         })();
         fs::remove_dir_all(dir)?;
+        result
+    }
+
+    #[test]
+    fn open_with_owner_reports_lock_holder_and_active_lock_owner_probes_truthfully() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("n94-volume-owner-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let result = (|| -> Result<()> {
+            assert!(UserVolume::active_lock_owner(&dir).is_none());
+            let pack = Pack::empty();
+            let vol = UserVolume::open_with_owner(
+                dir.clone(),
+                &pack,
+                Some("alpha-inst"),
+                Some("virtual-iPhone4,1"),
+            )?;
+            let owner = UserVolume::active_lock_owner(&dir).expect("lock should be reported active");
+            assert!(owner.contains("alpha-inst"), "unexpected owner string: {owner}");
+            assert!(owner.contains("virtual-iPhone4,1"), "unexpected owner string: {owner}");
+
+            let err = UserVolume::open_with_owner(
+                dir.clone(),
+                &pack,
+                Some("beta-inst"),
+                Some("virtual-iPhone4,1"),
+            )
+            .err()
+            .expect("second open on locked volume must fail");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("alpha-inst"), "conflict error must name lock holder: {msg}");
+            assert!(
+                msg.contains("volume copy") || msg.contains("different Profile"),
+                "conflict error must guide recovery: {msg}"
+            );
+
+            drop(vol);
+            assert!(UserVolume::active_lock_owner(&dir).is_none());
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
         result
     }
 }

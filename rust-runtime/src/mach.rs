@@ -500,14 +500,58 @@ impl Ports {
     }
     pub fn readable(&self, port: u32) -> Option<u32> {
         let queues = self.queues.borrow();
+        let (&min_q, _) = queues.first_key_value()?;
         if queues.get(&port).is_some_and(|q| !q.is_empty()) {
             return Some(port);
         }
-        self.members.range((port,0)..=(port,u32::MAX))
-            .filter_map(|(&(_,member),&rotated)| {
-                let queue=queues.get(&member)?;
-                (!queue.is_empty()).then_some((rotated.max(queue.posted),member))
-            }).min().map(|(_,member)| member)
+        if self.members.is_empty() {
+            return None;
+        }
+        let (&max_q, _) = queues.last_key_value()?;
+        if min_q == max_q {
+            return (self.members.contains_key(&(port, min_q))
+                && queues.get(&min_q).is_some_and(|q| !q.is_empty()))
+            .then_some(min_q);
+        }
+        // Stateless bounded range probing: narrow `self.members` to the active
+        // queued port ID span `[min_q, max_q]` and scan at most `queues.len()`
+        // in-range members. Small sets (90%+ of boot/interactive calls, avg ~3
+        // members) finish immediately against the sparse L1-hot `queues` tree;
+        // large sets with more in-range members than queued ports switch to
+        // probing only the remaining `queues.range(next_member..=max_q)` keys,
+        // giving O(min(M_in_range, Q)) work with zero extra state.
+        let budget = queues.len();
+        let mut best: Option<(u64, u32)> = None;
+        let mut iter = self.members.range((port, min_q)..=(port, max_q));
+        let mut probed = 0usize;
+        for (&(_, member), &rotated) in &mut iter {
+            if let Some(queue) = queues.get(&member) {
+                if !queue.is_empty() {
+                    let cand = (rotated.max(queue.posted), member);
+                    if best.is_none_or(|b| cand < b) {
+                        best = Some(cand);
+                    }
+                }
+            }
+            probed += 1;
+            if probed >= budget {
+                if let Some((&(_, next_member), _)) = iter.next() {
+                    for (&q_member, queue) in queues.range(next_member..=max_q) {
+                        if queue.is_empty() {
+                            continue;
+                        }
+                        if let Some(&q_rotated) = self.members.get(&(port, q_member)) {
+                            let cand = (q_rotated.max(queue.posted), q_member);
+                            if best.is_none_or(|b| cand < b) {
+                                best = Some(cand);
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        best.map(|(_, member)| member)
     }
     fn next_name(&self) -> u32 {
         let next = self.next.get() + 1;
@@ -1054,12 +1098,13 @@ impl Machine {
             ports.devices.refresh(now, display_on, |port| {
                 !ports.destroyed.borrow().contains(&port) && ports.queues.borrow().get(&port).map_or(0,|q|q.len()) < ports.limits.borrow().get(&port).copied().unwrap_or(5) as usize
             }, |port, bytes| {
+                if ports.destroyed.borrow().contains(&port) {
+                    return;
+                }
+                let limit = ports.limits.borrow().get(&port).copied().unwrap_or(5) as usize;
                 let mut queues = ports.queues.borrow_mut();
-                let queue = queues.entry(port).or_default();
-                if !ports.destroyed.borrow().contains(&port)
-                    && queue.len() < ports.limits.borrow().get(&port).copied().unwrap_or(5) as usize
-                {
-                    queue.push_back(Envelope {
+                if queues.get(&port).map_or(0, |q| q.len()) < limit {
+                    queues.entry(port).or_default().push_back(Envelope {
                         timer_expiration: false,
                         _sends: None,
                         receive_rights: Box::default(),
@@ -1120,12 +1165,15 @@ impl Machine {
             if opts & 4 != 0 && cap >= 8 {
                 self.put(addr + 4, &(bytes.len() as u32).to_le_bytes())?;
             } else if opts & 4 == 0 {
-                let discarded = self.rights
-                    .queues
-                    .borrow_mut()
-                    .get_mut(&source)
-                    .unwrap()
-                    .pop_front().unwrap();
+                let discarded = {
+                    let mut queues = self.rights.queues.borrow_mut();
+                    let queue = queues.get_mut(&source).unwrap();
+                    let msg = queue.pop_front().unwrap();
+                    if queue.is_empty() {
+                        queues.remove(&source);
+                    }
+                    msg
+                };
                 self.rights.dispose_receive_rights(discarded.receive_rights.into_vec());
                 self.rights.notify_writable(source);
             }
@@ -1236,12 +1284,15 @@ impl Machine {
             }
         }
         self.rights.seq.insert(source, sequence.wrapping_add(1));
-        self.rights
-            .queues
-            .borrow_mut()
-            .get_mut(&source)
-            .unwrap()
-            .pop_front();
+        {
+            let mut queues = self.rights.queues.borrow_mut();
+            if let Some(queue) = queues.get_mut(&source) {
+                queue.pop_front();
+                if queue.is_empty() {
+                    queues.remove(&source);
+                }
+            }
+        }
         self.rights.notify_writable(source);
         self.usage.received = self.usage.received.wrapping_add(1);
         Ok(Some(0))
@@ -2783,6 +2834,166 @@ mod tests {
             assert_eq!(machine.receive_msg(0x2000,128,set,0)?,Some(0));
             assert_eq!(machine.u32(0x2014)?,expected);
         }
+        Ok(())
+    }
+    #[test]
+    fn sparse_queues_and_fast_readable_match_full_port_set_scan() -> Result<()> {
+        fn oracle_readable(rights: &Ports, port: u32) -> Option<u32> {
+            let queues = rights.queues.borrow();
+            if queues.get(&port).is_some_and(|q| !q.is_empty()) {
+                return Some(port);
+            }
+            rights
+                .members
+                .range((port, 0)..=(port, u32::MAX))
+                .filter_map(|(&(_, member), &rotated)| {
+                    let queue = queues.get(&member)?;
+                    (!queue.is_empty()).then_some((rotated.max(queue.posted), member))
+                })
+                .min()
+                .map(|(_, member)| member)
+        }
+        let assert_eq_oracle = |rights: &Ports, ports: &[u32], label: &str| {
+            for &p in ports {
+                assert_eq!(
+                    rights.readable(p),
+                    oracle_readable(rights, p),
+                    "readable mismatch for port {p:#x} ({label})"
+                );
+            }
+        };
+
+        let mut machine = Machine::empty(
+            Pack::empty(),
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"),
+            "/probe",
+            false,
+        )?;
+        map(&mut machine.vm.cpu, 0x2000, 4096, 3)?;
+
+        let empty_set = machine.rights.alloc("set");
+        let small_set = machine.rights.alloc("set");
+        let big_set = machine.rights.alloc("set");
+        let other_set = machine.rights.alloc("set");
+
+        let mut small_members = Vec::new();
+        for _ in 0..3 {
+            let p = machine.rights.alloc("receive");
+            machine.rights.members.insert((small_set, p), ready_order());
+            small_members.push(p);
+        }
+        let mut big_members = Vec::new();
+        for _ in 0..80 {
+            let p = machine.rights.alloc("receive");
+            machine.rights.members.insert((big_set, p), ready_order());
+            big_members.push(p);
+        }
+        let shared = big_members[40];
+        machine.rights.members.insert((other_set, shared), ready_order());
+
+        let mut unrelated = Vec::new();
+        for _ in 0..12 {
+            unrelated.push(machine.rights.alloc("receive"));
+        }
+        let all_sets = [empty_set, small_set, big_set, other_set, unrelated[0]];
+
+        // 1. Empty queues & empty set -> None, matches oracle.
+        assert!(machine.rights.queues.borrow().is_empty());
+        assert_eq_oracle(&machine.rights, &all_sets, "empty queues");
+
+        // 2. Single non-empty queue (min_q == max_q fast path) + wake epoch.
+        let seen_before = crate::threads::mach_wake_epoch();
+        machine.rights.enqueue_kernel(unrelated[0], vec![0, 24, 0, unrelated[0], 0, 10]);
+        assert!(crate::threads::mach_woke_any(seen_before, &machine.rights.owns));
+        assert_eq_oracle(&machine.rights, &all_sets, "single unrelated queue");
+        assert_eq!(machine.rights.readable(empty_set), None);
+        assert_eq!(machine.rights.readable(small_set), None);
+        assert_eq!(machine.rights.readable(big_set), None);
+        assert_eq!(machine.rights.readable(unrelated[0]), Some(unrelated[0]));
+
+        // 3. Small set (M=3 < Q=12, boot-like regime) and exact M==Q boundary.
+        for (idx, &u) in unrelated.iter().skip(1).enumerate() {
+            machine.rights.enqueue_kernel(u, vec![0, 24, 0, u, 0, 20 + idx as u32]);
+        }
+        machine.rights.enqueue_kernel(small_members[2], vec![0, 24, 0, small_members[2], 0, 31]);
+        machine.rights.enqueue_kernel(small_members[0], vec![0, 24, 0, small_members[0], 0, 32]);
+        assert_eq_oracle(&machine.rights, &all_sets, "small set M < Q");
+        assert_eq!(machine.rights.readable(small_set), Some(small_members[2]));
+
+        // Remove member from small_set, verify excluded, then re-insert and verify FIFO order.
+        machine.rights.members.remove(&(small_set, small_members[2]));
+        assert_eq_oracle(&machine.rights, &all_sets, "after member removal");
+        assert_eq!(machine.rights.readable(small_set), Some(small_members[0]));
+        machine.rights.members.insert((small_set, small_members[2]), ready_order());
+        assert_eq_oracle(&machine.rights, &all_sets, "after member re-insertion");
+        assert_eq!(machine.rights.readable(small_set), Some(small_members[0]));
+
+        // Drain small_set & unrelated ports and verify sparse pruning.
+        assert_eq!(machine.receive_msg(0x2000, 128, small_set, 0)?, Some(0));
+        assert_eq!(machine.u32(0x2014)?, 32);
+        assert!(!machine.rights.queues.borrow().contains_key(&small_members[0]));
+        assert_eq!(machine.receive_msg(0x2000, 128, small_set, 0)?, Some(0));
+        assert_eq!(machine.u32(0x2014)?, 31);
+        assert!(!machine.rights.queues.borrow().contains_key(&small_members[2]));
+        for &u in &unrelated {
+            assert_eq!(machine.receive_msg(0x2000, 128, u, 0)?, Some(0));
+        }
+        assert!(machine.rights.queues.borrow().is_empty());
+
+        // 4. Big set (M=80 > Q=3, triggers bounded probe -> queues.range switch):
+        // queued members span low, mid (shared), and high indices to exercise both sides of `next_member`.
+        machine.rights.enqueue_kernel(big_members[75], vec![0, 24, 0, big_members[75], 0, 51]);
+        machine.rights.enqueue_kernel(shared, vec![0, 24, 0, shared, 0, 52]);
+        machine.rights.enqueue_kernel(big_members[1], vec![0, 24, 0, big_members[1], 0, 53]);
+        machine.rights.enqueue_kernel(big_members[75], vec![0, 24, 0, big_members[75], 0, 54]);
+        assert_eq_oracle(&machine.rights, &all_sets, "big set M=80 > Q=3");
+
+        // 5. TOO_LARGE preserve (opts & 4 != 0 / MACH_RCV_LARGE) keeps queue intact;
+        //    TOO_LARGE discard (opts & 4 == 0) drops message and prunes empty queue.
+        assert_eq!(machine.receive_msg(0x2000, 8, other_set, 4)?, Some(0x10004004));
+        assert!(machine.rights.queues.borrow().contains_key(&shared));
+        assert_eq!(machine.rights.readable(other_set), Some(shared));
+        assert_eq!(machine.receive_msg(0x2000, 8, other_set, 0)?, Some(0x10004004));
+        assert!(!machine.rights.queues.borrow().contains_key(&shared));
+        assert_eq!(machine.rights.readable(other_set), None);
+
+        // Remaining FIFO rotation on big_set: 51 (75), 53 (1), 54 (75).
+        for expected in [51u32, 53, 54] {
+            assert_eq_oracle(&machine.rights, &all_sets, "big set FIFO drain");
+            assert_eq!(machine.receive_msg(0x2000, 128, big_set, 0)?, Some(0));
+            assert_eq!(machine.u32(0x2014)?, expected);
+        }
+        assert!(machine.rights.queues.borrow().is_empty());
+
+        // 6. Send-possible wakeup (notify_writable) fires when draining a full port.
+        let full_port = small_members[1];
+        let watcher_notify = machine.rights.alloc("receive");
+        machine.rights.limits.borrow_mut().insert(full_port, 1);
+        machine.rights.enqueue_kernel(full_port, vec![0, 24, 0, full_port, 0, 77]);
+        machine.rights.death_watchers.borrow_mut().insert(
+            (full_port, machine.process.pid),
+            PortWatch { notify: watcher_notify, send_possible: true, armed: true },
+        );
+        let wake_before = crate::threads::mach_wake_epoch();
+        assert_eq!(machine.receive_msg(0x2000, 128, full_port, 0)?, Some(0));
+        assert!(!machine.rights.queues.borrow().contains_key(&full_port));
+        assert!(crate::threads::mach_woke_any(wake_before, &machine.rights.owns));
+        assert_eq!(machine.rights.readable(watcher_notify), Some(watcher_notify));
+        assert_eq!(machine.receive_msg(0x2000, 128, watcher_notify, 0)?, Some(0));
+        assert_eq!(machine.u32(0x2014)?, 66);
+        assert!(machine.rights.queues.borrow().is_empty());
+
+        // 7. Large queue set (> 32 non-empty ports) matches oracle throughout full drain.
+        for (idx, &p) in big_members.iter().take(40).enumerate() {
+            machine.rights.enqueue_kernel(p, vec![0, 24, 0, p, 0, 100 + idx as u32]);
+        }
+        assert!(machine.rights.queues.borrow().len() > 32);
+        for expected in 0..40 {
+            assert_eq_oracle(&machine.rights, &all_sets, "large queue drain");
+            assert_eq!(machine.receive_msg(0x2000, 128, big_set, 0)?, Some(0));
+            assert_eq!(machine.u32(0x2014)?, 100 + expected as u32);
+        }
+        assert!(machine.rights.queues.borrow().is_empty());
         Ok(())
     }
     #[test]

@@ -26,7 +26,7 @@
 | **Wave 1** | `M1` | 动态关闭蜂窝数据时主动刷新状态栏旧 `3G` 图标 | A · 必须修复 | **已完成（独立审计 PASS，`candidate275`）** | 全后台隔离无头，同实例零重启 7 态实测通过 |
 | **Wave 1** | `M2` | `SCNetworkReachabilityFlags` 的 `IsWWAN (0x40000)` 定位与修复 | A · 必须修复 | **已完成（独立审计 PASS，`candidate276`）** | 全后台隔离无头，`iPhone4,1` 6.1.3 同实例 5 态实测通过 |
 | **Wave 1** | `M3` | iOS 5 实时 GPS 回放 + 开启 Baseband 的蜂窝定位补证 | A · 必须修复 | **已完成（独立审计 PASS，`candidate277`）** | 全后台隔离无头，iOS 5.1.1 GPS 8/8 + iOS 6.1.3 Baseband `cl_type=6`/`4` 8/8 全过 |
-| **Wave 2** | `M4` | 60 FPS 可见窗口目标实测与交互长尾收尾 | A · 必须修复 | **进行中（基线 + Opt-1 + Opt-2 + Opt-3 + QMI BSP `0xB003` 修复验收通过，`candidate281` 已安装；Opt-4 与 60 FPS 仍未完成）** | Opt-1 消除 144 Hz 空转、Opt-2 消除每片无线/定位锁、Opt-3 保留非代码映射变更时的 JIT 快查表并顺带修复首启基带 `TLV 0x13` 竞态；Safari 长尾与 60 FPS 待续 |
+| **Wave 2** | `M4` | 60 FPS 可见窗口目标实测与交互长尾收尾 | A · 必须修复 | **进行中（基线 + Opt-1–Opt-4 验收通过，`candidate283` 已安装；Opt-5 与 60 FPS 仍未完成）** | Opt-1 消除 144 Hz 空转、Opt-2 消除每片无线/定位锁、Opt-3 保留非代码映射变更 JIT 快查表、Opt-4 稀疏 Mach 队列与无状态有界端口集探测；Safari 长尾与 60 FPS 待续 |
 | **Wave 3** | `O1` | 原版 `Messages.app` 原生 MO SMS 协议链路打通 | B · 可选增强 | 待逐项立项 | 全后台隔离无头（不绕过系统 entitlement 校验） |
 | **Wave 3** | `O2` | 其他机型（`Mav5` → `ICE3` → `Phoenix`）多开语音短信矩阵 | B · 可选增强 | 待逐项立项 | 全后台隔离无头，按协议族分步推进 |
 | **Wave 3** | `O3` | 外部 DNS 抓包证据、公网蜂窝数据与 `HostMac` CoreWLAN | B · 可选增强 | **公网/宿主权限暂缓** | 本地可控 DNS 可无头测；公网蜂窝与 `HostMac` 须单独放行 |
@@ -89,8 +89,16 @@
     - **本机安装至 `~/Applications/Alumina.app`（`candidate281`）后隔离冒烟 6/6 PASS**：严格验签与双哈希一致（`armv7-runtime` `604ded0c9809d5b485d3c01cfa4a5f67b4e9935f1f5c9bbdc2a6b1fb98025e7a`、`alumina-mcp` `022b58958c2c997c8a35430c95894086d2c35a9bca7dea9a9c60f929b917baa2`）、`candidate279` 回退完整、`alumina-mcp` 29 工具初始化 PASS、已安装路径空闲可见窗口实测（`mode=visible_window`、`main_cpu=1.3%`、`sample_sleep=98.2%`、点击跳转 `Country or Region`、干净退出 `rc=0`，无未执行项）、5/5 连续无追踪冷启 PASS（均 `460/01`、`3G`、`locationd 4/4`、`0` reset）、iOS 6.1.3 M1–M3 **11/11 PASS**、iOS 5.1.1（`9B206`）M3 **5/5 PASS**。
     - **保留边界**：① `candidate279` 也能复现首启 `65535`，但未排除时序影响；② `TLV 0x11` 仍沿用历史低半字节优先 IMSI 字节（`&sim.imsi[1..9]`）以维持 `0x202D06` 门控兼容，其 `IMEI` 语义待单独核对；③ Opt-3 交错 A/B 性能对比数字来自 `candidate280`（`candidate281` 未改 JIT/VM 代码）。
     - 证据：`work/perf-opt/wave2-m4/opt3/REPORT.md`、`SHA256SUMS`（34/34）、`post-install-smoke/SHA256SUMS`（10/10，历史失败原件）、`c281-reverify/SHA256SUMS`（36/36）、`c281-post-install-smoke/SHA256SUMS`（15/15）。
-- [ ] **尚未收尾边界（M4 未完成，继续推进 Opt-4）**：
-  - 60 FPS 持续帧率目标仍未达成；Safari 地址栏长尾（Guest 侧 `fixupMethodList`）、剩余 VM 单核执行、线程切换 `switch_ms`、首用 Sleigh lift 及剩余 `loop_ms` 仍待先量化归因后再实施 Opt-4 单变量实验。
+  - [x] **Opt-4 单变量优化（稀疏 Mach 队列 + 无状态有界范围探测）与装后验收**（`candidate283` 已安装至 `~/Applications/Alumina.app`，保留 `candidate281` 回退，`candidate282` 仅作历史对照）：
+    - **量化归因与迭代**：Opt-3 非重叠拆解中 `switch_ms` 为全交互 #2 热点（`post_boot_all` `11.0%`，`round2` `8.3%`），硬件 `sample` 证实 `Ports::readable()` 占 `switch_thread` ~65%。首版 `candidate282` 因固定 `queues.len() <= 32` 反查导致启动期回退 `+12.2%`（计数证实启动期 96.6% 调用为 `M <= Q`，均值 `M=3.04` vs `Q=16.79`）；改在 [mach.rs](../rust-runtime/src/mach.rs) 采用零额外状态方案：保持 `Ports::queues` 稀疏非空（正常取件与 `TOO_LARGE` 丢弃均清零键、`devices.refresh` 先检后插），`Ports::readable()` 收缩至 `[min_q, max_q]` 移除冗余 `self.kind` 查找，`min_q == max_q` 直接 `contains_key`，一般情况在 `members.range((port, min_q)..=(port, max_q))` 内做上限 `queues.len()` 的有界探测，超预算时经 `iter.next()` 切至 `queues.range(next_member..=max_q)`，并补全 7 场景参考 oracle 等价性单测。
+    - Release 单线程全量单测：**470 passed / 0 failed / 5 ignored**；`candidate283` 严格验签 PASS（`armv7-runtime` `2767c7b6bac77836897a9c0ff521c08e7c7c6f6ed6359f280519b87a15a13065`、`alumina-mcp` `bad56a3edf5e17d52372da3863b4b40a480fd624ecf2a1164612ddcc5c8bf729`），JIT 缓存 100% 兼容（`569,904 groups / 331,498 native`）。
+    - **严格 `en_US` 交错可见窗口 A/B（`281` vs `283`，`A1 → B1 → A2 → B2`）+ 6 轮反序启动专项复测（`B1 → A1 → B2 → A2 → B3 → A3`）**：
+      - 6 轮反序启动专项证实无启动回退：`seq 13` 严格锁定在 `guest_sum = 14,000 ms`，墙钟波动由 `lockdownd` 随机 RSA 密钥生成（356M–1550M 指令，`r=-0.996`）主导；`283` 较 `281` 在 `seq 1` 均值 `-276.5 ms`、`0–20s` `switch_ms` `-6.2%`、`seq 22` `switch_ms` `-7.4%`、`active_ms` `-287 ms`，解锁首响应 `in->swap` `66.6 → 30.3 ms`（3/3 对均更快）；
+      - 全交互 `post_boot_all` `switch_ms` **-19.4%**（`2,906.0 → 2,343.0 ms`）、`active_ms` **-3.3%**；温态 `round2` `switch_ms` **-23.8%**（5/5 温态场景均降 `-15.1% ~ -28.0%`）、`active_ms` **-1.9%**（两对均降）、`active_mips` **+1.6%**；10s 静止总 CPU **-10.3%**；硬件 `sample` 中 `slice()` 内 `switch_thread` 采样由 `127/652 (19.5%)` 降至 `85/667 (12.7%)`（原始采样 `-33.1%`、占比相对降 `-34.6%`）；`40/40` 帧提交匹配。
+    - **本机安装至 `~/Applications/Alumina.app`（`candidate283`）后隔离冒烟 6/6 PASS**：验签与双哈希一致、`candidate281` 回退完整、`alumina-mcp` 29 工具 PASS、可见窗口实测（`mode=visible_window`、`idle_seq=0`、`main_cpu=1.2%`、`tot=10.4%`、`sample_sleep=97.1%`、点击跳转 `Country or Region`、干净退出 `rc=0`，无未执行项）、5/5 无追踪冷启 PASS（`460/01`、`3G`、`locationd 4/4`、`0` reset）、iOS 6.1.3 M1–M3 **11/11 PASS**、iOS 5.1.1（`9B206`）**5/5 PASS**。
+    - 证据：`work/perf-opt/wave2-m4/opt4/REPORT.md`（`candidate282` 对照）、`work/perf-opt/wave2-m4/opt4-c283/REPORT.md`、`SHA256SUMS`（36/36）、`boot-ab/SHA256SUMS`（29/29）、`post-install-smoke/SHA256SUMS`（15/15）。
+- [ ] **尚未收尾边界（M4 未完成，继续量化推进 Opt-5）**：
+  - 60 FPS 持续帧率目标仍未达成；纯 JIT `vm_ms`（`64.6%`）、剩余 `switch_ms`（`7.7%`）、首用 Sleigh lift（`7.6%`）、`restore_ms`（`6.7%`）及 `loop_ms`（`5.9%`）待按量化收益排序推进 Opt-5。
 
 ---
 

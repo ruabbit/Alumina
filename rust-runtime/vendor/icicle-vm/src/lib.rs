@@ -608,9 +608,12 @@ impl Vm {
                 }
             }
 
-            if std::mem::take(&mut self.cpu.mem.mapping_changed) && self.enable_jit {
-                self.jit.clear_fast_lookup();
-            }
+            // Executed-page unmap/reprotect/write already records `changed_code_ranges` and
+            // calls `invalidate_changed_code()` -> `self.jit.clear()` above; whole-address-space
+            // restores (`Vm::restore`, `Vm::reset`) clear JIT state explicitly. Clearing
+            // `mapping_changed` here preserves the mid-block interpreter hook check without
+            // flushing the 65,536-entry fast lookup cache on every data mmap/munmap/vm_protect.
+            self.cpu.mem.mapping_changed = false;
 
             let instructions_to_exec = self.next_timer.saturating_sub(self.cpu.icount);
             // If we stopped part way through an instruction (e.g., after a fault), then the
@@ -1944,6 +1947,9 @@ impl Vm {
     pub fn restore(&mut self, snapshot: &Snapshot) {
         self.cpu.restore(&snapshot.cpu);
         self.cpu.mem.restore(snapshot.mem.clone());
+        if self.enable_jit {
+            self.jit.clear_fast_lookup();
+        }
         self.env.restore(&snapshot.env);
         self.update_context(0);
 

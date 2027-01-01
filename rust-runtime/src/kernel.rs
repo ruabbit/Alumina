@@ -2291,6 +2291,7 @@ impl Machine {
                         );
                     }
                     mem.restore_virtual_mapping(merged);
+                    self.vm.jit.clear_fast_lookup();
                     self.cache_mapped = true;
                 }
                 let mut executable = Vec::new();
@@ -2347,6 +2348,7 @@ impl Machine {
                     mem.restore_virtual_mapping(cache);
                     let image = mem.snapshot();
                     mem.restore_virtual_mapping(current);
+                    self.vm.jit.clear_fast_lookup();
                     *self.world.shared_cache.borrow_mut() = Some(image);
                 }
                 if self.pack.device == crate::pack::Device::IPhone4_1 && self.pack.build == "9A334" && self.world.n94_boot && self.vm.enable_jit && !self.world.lifts.has_archive() && std::env::var_os("ARMV7_TRAIN_LIFTS").is_none() {

@@ -4851,4 +4851,80 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn non_executed_mapping_changes_preserve_jit_fast_lookup_and_code_changes_invalidate() -> Result<()> {
+        use icicle_vm::cpu::mem::{Mapping, perm};
+        let mut m = fixture()?;
+        m.vm.enable_jit = true;
+        m.vm.jit_warmup = 0;
+        // 0x1000: add r0, r0, #1; b 0x1000 (ARM)
+        let code_inc1: [u32; 2] = [0xe280_0001, 0xeaff_fffd];
+        // 0x1000: add r0, r0, #5; b 0x1000 (ARM)
+        let code_inc5: [u32; 2] = [0xe280_0005, 0xeaff_fffd];
+        for (i, w) in code_inc1.iter().enumerate() {
+            m.put(0x1000 + (i as u32) * 4, &w.to_le_bytes())?;
+        }
+        m.vm.cpu.set_isa_mode(0);
+        m.vm.cpu.write_pc(0x1000);
+        set(&mut m.vm.cpu, 0, 0);
+        // Warm up JIT entry into fast lookup table.
+        assert_eq!(m.vm.step(20), VmExit::InstructionLimit);
+        assert_eq!(reg(&m.vm.cpu, 0), 10);
+
+        // Non-executed data page map/protect/unmap must NOT flush JIT fast lookup.
+        let misses_before = m.vm.jit.jit_miss;
+        let hits_before = m.vm.jit.jit_hit;
+        assert!(m.vm.cpu.mem.map_memory_len(
+            0x20000,
+            0x2000,
+            Mapping { perm: perm::READ | perm::WRITE | perm::INIT, value: 0x00 },
+        ));
+        m.vm.cpu.mem.update_perm(0x20000, 0x1000, perm::READ | perm::INIT).unwrap();
+        assert!(m.vm.cpu.mem.unmap_memory_len(0x20000, 0x2000));
+        assert!(m.vm.cpu.mem.mapping_changed);
+
+        assert_eq!(m.vm.step(20), VmExit::InstructionLimit);
+        assert_eq!(reg(&m.vm.cpu, 0), 20);
+        assert_eq!(
+            m.vm.jit.jit_miss, misses_before,
+            "non-executed data mapping mutation should not cause JIT fast-lookup misses"
+        );
+        assert!(m.vm.jit.jit_hit > hits_before);
+
+        // Reprotecting an executed page to non-exec MUST invalidate JIT and fault on exec.
+        m.vm.cpu.mem.update_perm(0x1000, 0x1000, perm::READ | perm::INIT).unwrap();
+        assert!(!m.vm.cpu.mem.changed_code_ranges.is_empty());
+        assert_eq!(
+            m.vm.step(4),
+            VmExit::UnhandledException((ExceptionCode::ExecViolation, 0x1000))
+        );
+
+        // Unmapping and remapping an executed page with new code MUST execute the new code.
+        assert!(m.vm.cpu.mem.unmap_memory_len(0x1000, 0x1000));
+        assert!(m.vm.cpu.mem.map_memory_len(
+            0x1000,
+            0x1000,
+            Mapping { perm: perm::READ | perm::EXEC | perm::INIT, value: 0x00 },
+        ));
+        for (i, w) in code_inc5.iter().enumerate() {
+            m.vm.cpu.mem.write_bytes(0x1000 + (i as u64) * 4, &w.to_le_bytes(), perm::NONE).unwrap();
+        }
+        set(&mut m.vm.cpu, 0, 0);
+        m.vm.cpu.write_pc(0x1000);
+        assert_eq!(m.vm.step(2), VmExit::InstructionLimit);
+        assert_eq!(reg(&m.vm.cpu, 0), 5);
+
+        // Whole-address-space VM snapshot restore MUST flush JIT fast lookup.
+        let snap = m.vm.snapshot();
+        m.vm.restore(&snap);
+        let misses_pre_restore = m.vm.jit.jit_miss;
+        assert_eq!(m.vm.step(2), VmExit::InstructionLimit);
+        assert!(
+            m.vm.jit.jit_miss > misses_pre_restore,
+            "Vm::restore must flush JIT fast lookup"
+        );
+        assert_eq!(reg(&m.vm.cpu, 0), 10);
+        Ok(())
+    }
 }

@@ -26,7 +26,7 @@
 | **Wave 1** | `M1` | 动态关闭蜂窝数据时主动刷新状态栏旧 `3G` 图标 | A · 必须修复 | **已完成（独立审计 PASS，`candidate275`）** | 全后台隔离无头，同实例零重启 7 态实测通过 |
 | **Wave 1** | `M2` | `SCNetworkReachabilityFlags` 的 `IsWWAN (0x40000)` 定位与修复 | A · 必须修复 | **已完成（独立审计 PASS，`candidate276`）** | 全后台隔离无头，`iPhone4,1` 6.1.3 同实例 5 态实测通过 |
 | **Wave 1** | `M3` | iOS 5 实时 GPS 回放 + 开启 Baseband 的蜂窝定位补证 | A · 必须修复 | **已完成（独立审计 PASS，`candidate277`）** | 全后台隔离无头，iOS 5.1.1 GPS 8/8 + iOS 6.1.3 Baseband `cl_type=6`/`4` 8/8 全过 |
-| **Wave 2** | `M4` | 60 FPS 可见窗口目标实测与交互长尾收尾 | A · 必须修复 | **进行中（基线 + Opt-1–Opt-4 验收通过，`candidate283` 已安装；Opt-5 与 60 FPS 仍未完成）** | Opt-1 消除 144 Hz 空转、Opt-2 消除每片无线/定位锁、Opt-3 保留非代码映射变更 JIT 快查表、Opt-4 稀疏 Mach 队列与无状态有界端口集探测；Safari 长尾与 60 FPS 待续 |
+| **Wave 2** | `M4` | 60 FPS 可见窗口目标实测与交互长尾收尾 | A · 必须修复 | **进行中（基线 + Opt-1–Opt-5 验收通过，`candidate286` 已安装；60 FPS 与 Safari/Spotlight 长尾仍未完成）** | Opt-1 消除 144 Hz 空转、Opt-2 消除每片无线/定位锁、Opt-3 保留非代码映射变更 JIT 快查表、Opt-4 稀疏 Mach 队列与无状态有界端口集探测、Opt-5 4 路组相联 JIT 快查表与分发组合优化；60 FPS 待续 |
 | **Wave 3** | `O1` | 原版 `Messages.app` 原生 MO SMS 协议链路打通 | B · 可选增强 | 待逐项立项 | 全后台隔离无头（不绕过系统 entitlement 校验） |
 | **Wave 3** | `O2` | 其他机型（`Mav5` → `ICE3` → `Phoenix`）多开语音短信矩阵 | B · 可选增强 | 待逐项立项 | 全后台隔离无头，按协议族分步推进 |
 | **Wave 3** | `O3` | 外部 DNS 抓包证据、公网蜂窝数据与 `HostMac` CoreWLAN | B · 可选增强 | **公网/宿主权限暂缓** | 本地可控 DNS 可无头测；公网蜂窝与 `HostMac` 须单独放行 |
@@ -97,8 +97,18 @@
       - 全交互 `post_boot_all` `switch_ms` **-19.4%**（`2,906.0 → 2,343.0 ms`）、`active_ms` **-3.3%**；温态 `round2` `switch_ms` **-23.8%**（5/5 温态场景均降 `-15.1% ~ -28.0%`）、`active_ms` **-1.9%**（两对均降）、`active_mips` **+1.6%**；10s 静止总 CPU **-10.3%**；硬件 `sample` 中 `slice()` 内 `switch_thread` 采样由 `127/652 (19.5%)` 降至 `85/667 (12.7%)`（原始采样 `-33.1%`、占比相对降 `-34.6%`）；`40/40` 帧提交匹配。
     - **本机安装至 `~/Applications/Alumina.app`（`candidate283`）后隔离冒烟 6/6 PASS**：验签与双哈希一致、`candidate281` 回退完整、`alumina-mcp` 29 工具 PASS、可见窗口实测（`mode=visible_window`、`idle_seq=0`、`main_cpu=1.2%`、`tot=10.4%`、`sample_sleep=97.1%`、点击跳转 `Country or Region`、干净退出 `rc=0`，无未执行项）、5/5 无追踪冷启 PASS（`460/01`、`3G`、`locationd 4/4`、`0` reset）、iOS 6.1.3 M1–M3 **11/11 PASS**、iOS 5.1.1（`9B206`）**5/5 PASS**。
     - 证据：`work/perf-opt/wave2-m4/opt4/REPORT.md`（`candidate282` 对照）、`work/perf-opt/wave2-m4/opt4-c283/REPORT.md`、`SHA256SUMS`（36/36）、`boot-ab/SHA256SUMS`（29/29）、`post-install-smoke/SHA256SUMS`（15/15）。
-- [ ] **尚未收尾边界（M4 未完成，继续量化推进 Opt-5）**：
-  - 60 FPS 持续帧率目标仍未达成；纯 JIT `vm_ms`（`64.6%`）、剩余 `switch_ms`（`7.7%`）、首用 Sleigh lift（`7.6%`）、`restore_ms`（`6.7%`）及 `loop_ms`（`5.9%`）待按量化收益排序推进 Opt-5。
+  - [x] **Opt-5 VM 快查表与分发组合优化（`candidate286` 已安装至 `~/Applications/Alumina.app`，保留 `candidate283` 回退；`candidate284`/`285` 仅作历史对照且未合入）**：
+    - **改动定性与范围（组合优化，非单变量归因）**：仅修改 [icicle-jit/src/lib.rs](../rust-runtime/vendor/icicle-jit/src/lib.rs)、[icicle-vm/src/lib.rs](../rust-runtime/vendor/icicle-vm/src/lib.rs) 与 [machine.rs](../rust-runtime/src/machine.rs) 三处源码，不改 `build.rs` / `ARMV7_COMPILER_BUILD` 以保持既有 `NAT2` 预编译缓存 100% 兼容：将 JIT 64K 1 路直映快查表改为同体积（2.0 MiB）128B 缓存行对齐的 4 路组相联 `FastSet`（`16,384 × 4`，合并 `gen_mode` 标签与 Way 1..3 命中晋升 Way 0）、合并 `entry_points`/`compiled_base`/`compiled_tier` 为单一 `EntryTable`、在 `run_block_jit` 外提 `isa_mode_offset` 并寄存器累加 `local_hits`、在 `get_or_compile_jit_block`（限 `breakpoints.is_empty()`）增加单一 `EntryTable` 的 `reload_fast_lookup` 热重填路径；新增 2 项 ARM/Thumb 端到端 4 路碰撞/升级/失效单测。
+    - **装前语义复核 PASS**：确认 `native_accel::install` / `register_native_override` 全局仅唯一生产注册点（[kernel.rs](../rust-runtime/src/kernel.rs#L2361-L2364) `shared_region_map_np`，在 `dyld_shared_cache` 任何代码执行前一次性注册且无运行时动态更新/注销路径）；快查表逐出重填沿用 `EntryTable` 原 `(entry, base, tier)`，`invalidate`/`clear` 同步清表；断点路径受 `self.code.breakpoints.is_empty()` 与 `add_breakpoint` 内 `self.jit.invalidate(id)` 双重保护。
+    - **构建、单测与严格 `en_US` 交错可见窗口 A/B（`283` vs `286`，无追踪 2v2 + 追踪 2v2）**：
+      - Release 单线程全量单测：**472 passed / 0 failed / 5 ignored**；`candidate286` 严格验签 PASS（`armv7-runtime` `99f89f8a5ae9d90e13969bf124ae7a5a39b1ce129c2974660c03d63c1f4fe702`、`alumina-mcp` `91285a5f11c6548fde627766f30fb72ed37e4740711261ddaf7b7356b842a67c`）；
+      - 无追踪 2v2：`R1 seq_delta` `+6.07%`（`346 → 367`）、`R2` 温态 CPU `-1.46%`（`11.30 → 11.13s`）、10s 静止总 CPU `-8.72%`（`0.98 → 0.89s`）、末期 RSS `-80 MB`（`-1.29%`）；硬件 `sample` 无追踪 `lookup_fast` miss 由 `52/677 (7.68%)` 降至 `6/621 (0.97%)`（`-88.5%` 采样）；
+      - 追踪 2v2（两对交错同向改善）：`boot vm_mips` `+11.83%`、`post_boot vm_ms` `-7.41%` / `vm_mips` `+8.63%`、`R1 vm_ms` `-10.40%` / `vm_mips` `+10.03%`、`R2 vm_ms` `-7.25%` / `vm_mips` `+7.70%` / `active_ms` `-4.66%` / `R2 CPU` `-1.98%`；10/10 场景 `vm_mips` 全升；`r2_safari_urlbar_warm` 首个 `>500` 行变化延迟 `-12.2%`（`519.9 → 456.2 ms`）；`40/40` 帧提交一致；
+      - **负面 / 未达标项如实披露**：无追踪 R1 总 CPU `+3.69%`（同期 `seq_delta +6.07%` 吞吐增加）、追踪 R2 stall 总墙钟 `+4.25%`；Safari 与 Spotlight 交互长尾仍显著低于 60 FPS。
+    - **本机安装至 `~/Applications/Alumina.app`（`candidate286`）后隔离冒烟 6/6 PASS**：严格验签与双哈希匹配 `candidate286`、`candidate283` 回退完整、`alumina-mcp` 29 工具初始化 PASS、既有 `NAT2` 实测命中 `image_hits=203,632` / `sync_compiles=5` / `lift_hit_pct=99.0%`、已安装路径可见窗口实测（`mode=visible_window`、`hid_idle=20102.8s`、`144Hz`、`r1_seq=439`、`10s` 静止 `seq_delta=0` / `main_cpu=1.0%` / `tot=0.94s`、干净退出 `rc=0`）、3 次独立冷启 `iPhone4,1` iOS 6.1.3 均 `11/11 PASS`（`460/01`、`CHN-UNICOM`、`3G`、M1–M3、`locationd 4/4`、`0` reset、`exit=0`）、`iPhone4,1` iOS 5.1.1（`9B206`）GPS M3 `5/5 PASS`（`locationd 4/4`、`0` reset、`exit=0`）。
+    - 证据：`work/perf-opt/wave2-m4/opt5-vm-audit/SHA256SUMS`（5/5）、`work/perf-opt/wave2-m4/opt5-c286/REPORT.md`、`SHA256SUMS`（44/44）、`work/perf-opt/wave2-m4/opt5-c286-install-smoke/results.json`、`SHA256SUMS`（18/18）。
+- [ ] **尚未收尾边界（M4 未完成，继续按单变量量化推进真实交互长尾）**：
+  - 60 FPS 持续帧率目标仍未达成；Safari 地址栏/重开与 Spotlight/解锁交互长尾仍存在数百毫秒单帧停顿（温态 R2 纯 `vm_ms` 仍占 `56.7%`，其次 `gl_ms` `9.0%`、`loop_ms` `7.2%`、`switch_ms` `6.6%`、`mach_ms` `5.3%`），后续严格按单变量隔离验证推进。
 
 ---
 

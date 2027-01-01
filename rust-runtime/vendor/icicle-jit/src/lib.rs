@@ -111,7 +111,70 @@ impl<'a> CompilationTarget<'a> {
     }
 }
 
-const FAST_LOOKUP_TABLE_SIZE: usize = 0x10000;
+const FAST_LOOKUP_WAYS: usize = 4;
+const FAST_LOOKUP_SETS: usize = 0x4000; // 16,384 sets x 4 ways = 65,536 entries (2 MiB, 128B/set)
+
+#[derive(Clone, Copy)]
+pub struct CompiledEntry {
+    pub entry: JitFunction,
+    pub base: u32,
+    pub tier: u8,
+}
+
+/// Consolidated compiled-entry map keeping `Index<&BlockKey, Output = JitFunction>` compatibility.
+#[derive(Default)]
+pub struct EntryTable(HashMap<BlockKey, CompiledEntry>);
+
+impl EntryTable {
+    #[inline]
+    pub fn new() -> Self {
+        Self(HashMap::new())
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[inline]
+    pub fn get(&self, key: &BlockKey) -> Option<&JitFunction> {
+        self.0.get(key).map(|e| &e.entry)
+    }
+
+    #[inline]
+    pub fn get_entry(&self, key: &BlockKey) -> Option<CompiledEntry> {
+        self.0.get(key).copied()
+    }
+
+    #[inline]
+    pub fn insert_entry(&mut self, key: BlockKey, entry: CompiledEntry) -> Option<CompiledEntry> {
+        self.0.insert(key, entry)
+    }
+
+    #[inline]
+    pub fn remove(&mut self, key: &BlockKey) -> Option<CompiledEntry> {
+        self.0.remove(key)
+    }
+}
+
+impl std::ops::Index<&BlockKey> for EntryTable {
+    type Output = JitFunction;
+
+    #[inline]
+    fn index(&self, key: &BlockKey) -> &Self::Output {
+        &self.0[key].entry
+    }
+}
 
 /// Relocatable code produced by another compiler in this process for the same CPU layout.
 /// Private fields keep executable input inside this crate's code generator.
@@ -162,18 +225,11 @@ pub struct JIT {
     /// Number of times we missed the fast lookup table.
     pub jit_miss: u64,
 
-    /// Cached JIT functions indexed by entrypoint.
-    pub entry_points: HashMap<BlockKey, JitFunction>,
+    /// Cached JIT functions, shared block-id bases, and optimization tiers indexed by entrypoint.
+    pub entry_points: EntryTable,
 
-    /// The block-id base for entry points whose code came from [JIT::install_shared]. Entries
-    /// compiled by this JIT are absent and use a base of zero.
-    entry_base: HashMap<BlockKey, u32>,
-
-    /// Optimization tier for entries in [entry_points]: 0=Tier-0, 1=Tier-1 shared, 2=Tier-2/terminal.
-    entry_tier: HashMap<BlockKey, u8>,
-
-    /// Direct-mapped fast lookup table for JIT functions (32 bytes per entry).
-    active: Box<[FastEntry; FAST_LOOKUP_TABLE_SIZE]>,
+    /// 4-way set-associative, 128-byte cache-line aligned fast lookup table (2 MiB total).
+    active: Box<[FastSet; FAST_LOOKUP_SETS]>,
     generation: u32,
 
     /// Keeps track of the guest entry points of all code compiled by the JIT.
@@ -196,25 +252,39 @@ const TIER1_PROMOTE_HITS: u16 = 12;
 const TIER2_PROMOTE_HITS: u16 = 128;
 
 #[derive(Clone, Copy)]
+#[repr(C)]
 struct FastEntry {
     vaddr: u64,
+    /// Packed `((generation as u64) << 8) | (isa_mode as u64)` so a single 16-byte `ldp` +
+    /// two comparisons validate `(vaddr, generation, isa_mode)` together.
+    gen_mode: u64,
     entry: JitFunction,
-    generation: u32,
     base: u32,
-    isa_mode: u8,
-    tier: u8,
     hits: u16,
+    tier: u8,
+    _pad: u8,
 }
+
+#[derive(Clone, Copy)]
+#[repr(C, align(128))]
+struct FastSet([FastEntry; FAST_LOOKUP_WAYS]);
+
+const _: () = {
+    assert!(std::mem::size_of::<FastEntry>() == 32);
+    assert!(std::mem::size_of::<FastSet>() == 128);
+};
 
 const INITIAL_LOOKUP_TABLE_VALUE: FastEntry = FastEntry {
     vaddr: INVALID_JUMP_TARGET,
+    gen_mode: 0,
     entry: runtime::bad_lookup_error,
-    generation: 0,
     base: 0,
-    isa_mode: 0,
-    tier: 2,
     hits: 0,
+    tier: 2,
+    _pad: 0,
 };
+
+const INITIAL_LOOKUP_SET: FastSet = FastSet([INITIAL_LOOKUP_TABLE_VALUE; FAST_LOOKUP_WAYS]);
 
 impl JIT {
     pub fn new(cpu: &icicle_cpu::Cpu) -> Self { Self::new_for_image(cpu, false) }
@@ -286,16 +356,14 @@ impl JIT {
             jit_hit: 0,
             jit_miss: 0,
             // Exploit the fact that `vec![]` has a specialized implementation using `#[rustc_box]`
-            generation:1,
-            active: vec![INITIAL_LOOKUP_TABLE_VALUE; FAST_LOOKUP_TABLE_SIZE]
+            generation: 1,
+            active: vec![INITIAL_LOOKUP_SET; FAST_LOOKUP_SETS]
                 .into_boxed_slice()
                 .try_into()
                 .ok()
                 .unwrap(),
             compiled: vec![],
-            entry_points: HashMap::new(),
-            entry_base: HashMap::new(),
-            entry_tier: HashMap::new(),
+            entry_points: EntryTable::new(),
             block_mapping: HashMap::new(),
             dead: 0,
             declared_functions: vec![],
@@ -309,8 +377,6 @@ impl JIT {
         self.clear_fast_lookup();
         self.compiled.clear();
         self.entry_points.clear();
-        self.entry_base.clear();
-        self.entry_tier.clear();
         self.block_mapping.clear();
         self.dead = 0;
         self.declared_functions.clear();
@@ -355,80 +421,153 @@ impl JIT {
     pub fn invalidate(&mut self, block_id: usize) {
         if let Some(&id) = self.block_mapping.get(&block_id) {
             for &entry in &self.compiled[id] {
-                self.active[Self::lookup_key(entry.vaddr)] = INITIAL_LOOKUP_TABLE_VALUE;
+                let set = &mut self.active[Self::lookup_set(entry.vaddr)].0;
+                for slot in set.iter_mut() {
+                    if slot.vaddr == entry.vaddr && (slot.gen_mode & 0xff) == (entry.isa_mode & 0xff) {
+                        *slot = INITIAL_LOOKUP_TABLE_VALUE;
+                    }
+                }
                 self.entry_points.remove(&entry);
-                self.entry_base.remove(&entry);
-                self.entry_tier.remove(&entry);
                 self.dead += 1;
             }
         }
     }
 
     #[inline(always)]
-    fn lookup_key(addr: u64) -> usize {
-        addr as usize % FAST_LOOKUP_TABLE_SIZE
+    pub fn lookup_set(addr: u64) -> usize {
+        // Shift out Thumb alignment bit 0 and fold upper address bits to prevent 64 KiB
+        // direct-mapped stride aliasing across dyld_shared_cache dylibs.
+        (((addr >> 1) ^ (addr >> 15)) as usize) & (FAST_LOOKUP_SETS - 1)
+    }
+
+    #[inline(always)]
+    fn pack_gen_mode(generation: u32, isa_mode: u64) -> u64 {
+        (u64::from(generation) << 8) | (isa_mode & 0xff)
+    }
+
+    #[inline(always)]
+    fn finish_fast_hit(slot: &mut FastEntry) -> (JitFunction, u64, u8) {
+        let entry = slot.entry;
+        let base = slot.base as u64;
+        if slot.tier >= 2 {
+            return (entry, base, 0);
+        }
+        if slot.hits > 1 {
+            slot.hits -= 1;
+            return (entry, base, 0);
+        }
+        let promote = slot.tier + 1;
+        slot.tier = 2;
+        slot.hits = 0;
+        (entry, base, promote)
     }
 
     #[inline(always)]
     pub fn lookup_fast(&mut self, key: BlockKey) -> Option<(JitFunction, u64, u8)> {
-        let slot = &mut self.active[Self::lookup_key(key.vaddr)];
-        if slot.generation == self.generation && slot.vaddr == key.vaddr && u64::from(slot.isa_mode) == key.isa_mode {
-            let entry = slot.entry;
-            let base = slot.base as u64;
-            if slot.tier >= 2 {
-                return Some((entry, base, 0));
-            }
-            if slot.hits > 1 {
-                slot.hits -= 1;
-                return Some((entry, base, 0));
-            }
-            let promote = slot.tier + 1;
-            slot.tier = 2;
-            slot.hits = 0;
-            return Some((entry, base, promote));
+        let gen_mode = Self::pack_gen_mode(self.generation, key.isa_mode);
+        let ways = &mut self.active[Self::lookup_set(key.vaddr)].0;
+        if ways[0].vaddr == key.vaddr && ways[0].gen_mode == gen_mode {
+            return Some(Self::finish_fast_hit(&mut ways[0]));
+        }
+        if ways[1].vaddr == key.vaddr && ways[1].gen_mode == gen_mode {
+            ways.swap(0, 1);
+            return Some(Self::finish_fast_hit(&mut ways[0]));
+        }
+        if ways[2].vaddr == key.vaddr && ways[2].gen_mode == gen_mode {
+            ways.swap(0, 2);
+            return Some(Self::finish_fast_hit(&mut ways[0]));
+        }
+        if ways[3].vaddr == key.vaddr && ways[3].gen_mode == gen_mode {
+            ways.swap(0, 3);
+            return Some(Self::finish_fast_hit(&mut ways[0]));
         }
         None
     }
 
+    /// Single-map reload path for `lookup_fast` misses on already-compiled blocks.
+    #[inline]
+    pub fn reload_fast_lookup(&mut self, key: BlockKey) -> Option<CompiledEntry> {
+        let compiled = self.entry_points.get_entry(&key)?;
+        self.insert_fast_entry(key, compiled.entry, compiled.base, compiled.tier);
+        Some(compiled)
+    }
+
     /// The block-id base that must be passed when calling the entry point registered for `key`.
     pub fn entry_base(&self, key: BlockKey) -> u64 {
-        self.entry_base.get(&key).map_or(0, |base| *base as u64)
+        self.entry_points.get_entry(&key).map_or(0, |e| u64::from(e.base))
     }
 
     pub fn entry_tier(&self, key: BlockKey) -> u8 {
-        self.entry_tier.get(&key).copied().unwrap_or(2)
+        self.entry_points.get_entry(&key).map_or(2, |e| e.tier)
     }
 
     pub fn add_fast_lookup(&mut self, key: BlockKey, entry: JitFunction) {
-        let tier = self.entry_tier(key);
-        self.add_fast_lookup_tiered(key, entry, tier);
+        let (base, tier) = self
+            .entry_points
+            .get_entry(&key)
+            .map_or((0, 2), |e| (e.base, e.tier));
+        self.insert_fast_entry(key, entry, base, tier);
     }
 
     pub fn add_fast_lookup_tiered(&mut self, key: BlockKey, entry: JitFunction, tier: u8) {
-        let base = self.entry_base.get(&key).copied().unwrap_or(0);
+        let base = self.entry_points.get_entry(&key).map_or(0, |e| e.base);
+        self.insert_fast_entry(key, entry, base, tier);
+    }
+
+    fn insert_fast_entry(&mut self, key: BlockKey, entry: JitFunction, base: u32, tier: u8) {
         let hits = match tier {
             0 => TIER1_PROMOTE_HITS,
             1 => TIER2_PROMOTE_HITS,
             _ => 0,
         };
-        self.active[Self::lookup_key(key.vaddr)] = FastEntry {
+        let gen_mode = Self::pack_gen_mode(self.generation, key.isa_mode);
+        let new_entry = FastEntry {
             vaddr: key.vaddr,
+            gen_mode,
             entry,
-            generation: self.generation,
             base,
-            isa_mode: key.isa_mode as u8,
-            tier,
             hits,
+            tier,
+            _pad: 0,
         };
+        let ways = &mut self.active[Self::lookup_set(key.vaddr)].0;
+        // Deduplicate in place if already live in this set, otherwise prefer a stale/empty slot.
+        let mut target = FAST_LOOKUP_WAYS - 1;
+        let mut first_stale = None;
+        for (i, slot) in ways.iter().enumerate() {
+            if slot.vaddr == key.vaddr && slot.gen_mode == gen_mode {
+                target = i;
+                first_stale = None;
+                break;
+            }
+            if first_stale.is_none() && (slot.gen_mode >> 8) != u64::from(self.generation) {
+                first_stale = Some(i);
+            }
+        }
+        if let Some(stale) = first_stale {
+            target = stale;
+        }
+        for i in (1..=target).rev() {
+            ways[i] = ways[i - 1];
+        }
+        ways[0] = new_entry;
     }
 
     pub fn remove_fast_lookup(&mut self, addr: u64) {
-        self.active[Self::lookup_key(addr)] = INITIAL_LOOKUP_TABLE_VALUE;
+        let ways = &mut self.active[Self::lookup_set(addr)].0;
+        for slot in ways.iter_mut() {
+            if slot.vaddr == addr {
+                *slot = INITIAL_LOOKUP_TABLE_VALUE;
+            }
+        }
     }
 
     pub fn clear_fast_lookup(&mut self) {
-        self.generation=self.generation.wrapping_add(1);
-        if self.generation==0 {self.active.fill(INITIAL_LOOKUP_TABLE_VALUE);self.generation=1;}
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.active.fill(INITIAL_LOOKUP_SET);
+            self.generation = 1;
+        }
     }
 
     pub fn compile(&mut self, target: &CompilationTarget) -> ModuleResult<()> {
@@ -437,13 +576,15 @@ impl JIT {
 
         for entry in target.entry_points() {
             let jit_fn = self.get_jit_func(func);
-            if self.entry_points.insert(entry, jit_fn).is_some() {
+            // Code compiled here embeds this VM's block ids (base = 0).
+            if self
+                .entry_points
+                .insert_entry(entry, CompiledEntry { entry: jit_fn, base: 0, tier: 2 })
+                .is_some()
+            {
                 self.dead += 1;
             }
-            // Code compiled here embeds this VM's block ids.
-            self.entry_base.remove(&entry);
-            self.entry_tier.insert(entry, 2);
-            self.add_fast_lookup_tiered(entry, jit_fn, 2);
+            self.insert_fast_entry(entry, jit_fn, 0, 2);
         }
         let group_id = self.compiled.len();
         self.compiled.push(target.entry_points().collect());
@@ -495,12 +636,14 @@ impl JIT {
         blocks: std::ops::Range<usize>,
         tier: u8,
     ) {
-        if self.entry_points.insert(entry, func).is_some() {
+        if self
+            .entry_points
+            .insert_entry(entry, CompiledEntry { entry: func, base, tier })
+            .is_some()
+        {
             self.dead += 1;
         }
-        self.entry_base.insert(entry, base);
-        self.entry_tier.insert(entry, tier);
-        self.add_fast_lookup_tiered(entry, func, tier);
+        self.insert_fast_entry(entry, func, base, tier);
 
         let group_id = self.compiled.len();
         self.compiled.push(vec![entry]);
@@ -512,16 +655,15 @@ impl JIT {
     /// Upgrade an already-installed shared entry from a lower tier (e.g. Tier-0 -> Tier-1)
     /// without overwriting a Tier-2 superblock.
     pub fn upgrade_shared_entry(&mut self, entry: BlockKey, func: JitFunction, base: u32, tier: u8) {
-        let Some(&cur_tier) = self.entry_tier.get(&entry) else {
+        let Some(cur) = self.entry_points.get_entry(&entry) else {
             return;
         };
-        if cur_tier >= tier {
+        if cur.tier >= tier {
             return;
         }
-        self.entry_points.insert(entry, func);
-        self.entry_base.insert(entry, base);
-        self.entry_tier.insert(entry, tier);
-        self.add_fast_lookup_tiered(entry, func, tier);
+        self.entry_points
+            .insert_entry(entry, CompiledEntry { entry: func, base, tier });
+        self.insert_fast_entry(entry, func, base, tier);
     }
 
     /// Install a VM-local superblock (block_base = 0) covering multiple entry points and block IDs.
@@ -529,10 +671,9 @@ impl JIT {
         let group_id = self.compiled.len();
         self.compiled.push(entries.to_vec());
         for &entry in entries {
-            self.entry_points.insert(entry, func);
-            self.entry_base.remove(&entry);
-            self.entry_tier.insert(entry, 2);
-            self.add_fast_lookup_tiered(entry, func, 2);
+            self.entry_points
+                .insert_entry(entry, CompiledEntry { entry: func, base: 0, tier: 2 });
+            self.insert_fast_entry(entry, func, 0, 2);
         }
         for &block_id in block_ids {
             self.block_mapping.insert(block_id, group_id);

@@ -4927,4 +4927,165 @@ mod tests {
         assert_eq!(reg(&m.vm.cpu, 0), 10);
         Ok(())
     }
+
+    #[test]
+    fn fast_lookup_four_way_eliminates_64k_stride_and_same_set_thrashing() -> Result<()> {
+        use icicle_vm::cpu::mem::{Mapping, perm};
+        // Four functions placed 64 KiB apart (which all aliased the exact same slot under
+        // `addr % 0x10000`) plus a 4-way same-set loop calling across ARM and Thumb modes.
+        let mut m = fixture()?;
+        m.vm.jit_warmup = 0;
+        let rx = Mapping { perm: perm::READ | perm::EXEC | perm::INIT, value: 0x00 };
+        let bases: [u64; 4] = [0x10000, 0x20000, 0x30000, 0x40000];
+        for &b in &bases {
+            assert!(m.vm.cpu.mem.map_memory_len(b, 0x1000, rx));
+        }
+        // Main loop at 0x10000 (ARM): calls 0x20000 (ARM), 0x30000 (ARM), 0x40001 (Thumb), repeats.
+        // r4 = target 0x20000, r5 = target 0x30000, r6 = target 0x40001 (Thumb)
+        let main_arm: [u32; 7] = [
+            0xe12f_ff34, // blx r4 (0x20000 ARM)
+            0xe12f_ff35, // blx r5 (0x30000 ARM)
+            0xe12f_ff36, // blx r6 (0x40001 Thumb)
+            0xe280_0001, // add r0, r0, #1
+            0xe251_1001, // subs r1, r1, #1
+            0x1aff_fff9, // bne 0x10000
+            0xeaff_fffe, // b .
+        ];
+        // 0x20000 (ARM): r0 += 2; bx lr
+        let fn2_arm: [u32; 2] = [0xe280_0002, 0xe12f_ff1e];
+        // 0x30000 (ARM): r0 += 4; bx lr
+        let fn3_arm: [u32; 2] = [0xe280_0004, 0xe12f_ff1e];
+        // 0x40000 (Thumb): adds r0, #8; bx lr
+        let fn4_thumb: [u16; 2] = [0x3008, 0x4770];
+
+        for (i, w) in main_arm.iter().enumerate() {
+            m.vm.cpu.mem.write_bytes(bases[0] + (i as u64) * 4, &w.to_le_bytes(), perm::NONE).unwrap();
+        }
+        for (i, w) in fn2_arm.iter().enumerate() {
+            m.vm.cpu.mem.write_bytes(bases[1] + (i as u64) * 4, &w.to_le_bytes(), perm::NONE).unwrap();
+        }
+        for (i, w) in fn3_arm.iter().enumerate() {
+            m.vm.cpu.mem.write_bytes(bases[2] + (i as u64) * 4, &w.to_le_bytes(), perm::NONE).unwrap();
+        }
+        for (i, h) in fn4_thumb.iter().enumerate() {
+            m.vm.cpu.mem.write_bytes(bases[3] + (i as u64) * 2, &h.to_le_bytes(), perm::NONE).unwrap();
+        }
+
+        m.vm.cpu.set_isa_mode(0);
+        m.vm.cpu.write_pc(bases[0]);
+        set(&mut m.vm.cpu, 0, 0);
+        set(&mut m.vm.cpu, 1, 20);
+        set(&mut m.vm.cpu, 4, bases[1] as u32);
+        set(&mut m.vm.cpu, 5, bases[2] as u32);
+        set(&mut m.vm.cpu, 6, (bases[3] as u32) | 1);
+
+        // Warm up 1 iteration (12 instructions: 6 in main + 2*3 callees).
+        assert_eq!(m.vm.step(12), VmExit::InstructionLimit);
+        assert_eq!(reg(&m.vm.cpu, 0), 15);
+        let misses_after_warmup = m.vm.jit.jit_miss;
+        let hits_after_warmup = m.vm.jit.jit_hit;
+
+        // Remaining 19 iterations (228 instructions) must incur ZERO fast-lookup misses.
+        assert_eq!(m.vm.step(228), VmExit::InstructionLimit);
+        assert_eq!(reg(&m.vm.cpu, 0), 20 * 15);
+        assert_eq!(reg(&m.vm.cpu, 1), 0);
+        assert_eq!(m.vm.cpu.isa_mode(), 0);
+        assert_eq!(
+            m.vm.jit.jit_miss, misses_after_warmup,
+            "64 KiB-stride ARM/Thumb callees must not thrash in 4-way hashed fast lookup"
+        );
+        assert!(m.vm.jit.jit_hit > hits_after_warmup + 50);
+
+        // Breakpoint on a compiled entry must still trap cleanly and not be bypassed by reload_fast_lookup.
+        assert!(m.vm.add_breakpoint(bases[1]));
+        set(&mut m.vm.cpu, 1, 2);
+        m.vm.cpu.write_pc(bases[0]);
+        assert_eq!(m.vm.step(50), VmExit::Breakpoint);
+        assert_eq!(m.vm.cpu.read_pc(), bases[1]);
+        assert!(m.vm.remove_breakpoint(bases[1]));
+
+        // After removing breakpoint and clearing fast lookup, reload_fast_lookup + recompilation resume cleanly.
+        m.vm.jit.clear_fast_lookup();
+        assert_eq!(m.vm.step(50), VmExit::InstructionLimit);
+        assert_eq!(reg(&m.vm.cpu, 0), 22 * 15);
+        Ok(())
+    }
+
+    #[test]
+    fn fast_lookup_four_way_collision_upgrade_invalidate_and_reload() -> Result<()> {
+        use icicle_vm::{NativeCompiler, cpu::lifter::BlockKey};
+
+        unsafe extern "C" fn stub_a(_: *mut Cpu, addr: u64, _: u64) -> u64 { addr }
+        unsafe extern "C" fn stub_b(_: *mut Cpu, addr: u64, _: u64) -> u64 { addr }
+        unsafe extern "C" fn stub_c(_: *mut Cpu, addr: u64, _: u64) -> u64 { addr }
+        unsafe extern "C" fn stub_d(_: *mut Cpu, addr: u64, _: u64) -> u64 { addr }
+        unsafe extern "C" fn stub_e(_: *mut Cpu, addr: u64, _: u64) -> u64 { addr }
+
+        // 64 KiB-stride and adjacent Thumb PCs must map to distinct sets.
+        assert_ne!(NativeCompiler::lookup_set(0x38e4_25a0), NativeCompiler::lookup_set(0x38e5_25a0));
+        assert_ne!(NativeCompiler::lookup_set(0x38e4_25a0), NativeCompiler::lookup_set(0x38e4_25a2));
+
+        let mut m = fixture()?;
+        let jit = &mut m.vm.jit;
+        // 4 keys engineered to land in the exact same 4-way set.
+        let base_addr = 0x38e4_25a0_u64;
+        let keys = [
+            BlockKey { vaddr: base_addr, isa_mode: 1 },
+            BlockKey { vaddr: base_addr + (1 << 29), isa_mode: 1 },
+            BlockKey { vaddr: base_addr + (2 << 29), isa_mode: 1 },
+            BlockKey { vaddr: base_addr + (3 << 29), isa_mode: 1 },
+        ];
+        let set_idx = NativeCompiler::lookup_set(keys[0].vaddr);
+        for k in &keys {
+            assert_eq!(NativeCompiler::lookup_set(k.vaddr), set_idx);
+        }
+        let funcs: [icicle_vm::JitFunction; 4] = [stub_a, stub_b, stub_c, stub_d];
+        for (i, (&k, &f)) in keys.iter().zip(funcs.iter()).enumerate() {
+            unsafe { jit.install_shared_tiered(k, f, 100 + i as u32, i..(i + 1), if i == 0 { 0 } else { 2 }) };
+        }
+        // All 4 colliding keys hit without evicting each other.
+        for (i, (&k, &f)) in keys.iter().zip(funcs.iter()).enumerate() {
+            let (got_f, got_base, _) = jit.lookup_fast(k).expect("expected 4-way hit");
+            assert_eq!(got_f as usize, f as usize);
+            assert_eq!(got_base, 100 + i as u64);
+        }
+        // Upgrade keys[0] while it is in a non-zero way -> must update in place without leaving stale entry.
+        jit.upgrade_shared_entry(keys[0], stub_e, 100, 2);
+        let (got_f, got_base, promote) = jit.lookup_fast(keys[0]).unwrap();
+        assert_eq!(got_f as usize, stub_e as usize);
+        assert_eq!(got_base, 100);
+        assert_eq!(promote, 0);
+        assert_eq!(jit.entry_points[&keys[0]] as usize, stub_e as usize);
+
+        // Push keys[0] out of way 0, then invalidate block_id 0 -> must clear keys[0] while preserving keys[1..4].
+        let _ = jit.lookup_fast(keys[1]).unwrap();
+        jit.invalidate(0);
+        assert!(jit.lookup_fast(keys[0]).is_none());
+        assert!(jit.reload_fast_lookup(keys[0]).is_none());
+        assert!(jit.lookup_fast(keys[1]).is_some());
+
+        // Same vaddr with different isa_mode must remain distinct.
+        let k1_arm = BlockKey { vaddr: keys[1].vaddr, isa_mode: 0 };
+        unsafe { jit.install_shared_tiered(k1_arm, stub_a, 200, 10..11, 2) };
+        assert_eq!(jit.lookup_fast(keys[1]).unwrap().0 as usize, stub_b as usize);
+        assert_eq!(jit.lookup_fast(k1_arm).unwrap().0 as usize, stub_a as usize);
+
+        // 5th colliding entry evicts one way; reload_fast_lookup restores it in 1 lookup.
+        let k5 = BlockKey { vaddr: base_addr + (4 << 29), isa_mode: 1 };
+        unsafe { jit.install_shared_tiered(k5, stub_e, 300, 11..12, 2) };
+        assert!(jit.lookup_fast(k5).is_some());
+        let all5 = [keys[1], keys[2], keys[3], k1_arm, k5];
+        let evicted = all5.iter().copied().find(|k| jit.lookup_fast(*k).is_none()).expect("5th entry should evict one way");
+        let reloaded = jit.reload_fast_lookup(evicted).expect("must remain in consolidated EntryTable");
+        assert_eq!(
+            jit.lookup_fast(evicted).map(|(f, b, _)| (f as usize, b)),
+            Some((reloaded.entry as usize, u64::from(reloaded.base)))
+        );
+
+        // clear_fast_lookup invalidates all ways; reload restores from consolidated EntryTable.
+        jit.clear_fast_lookup();
+        assert!(jit.lookup_fast(keys[1]).is_none());
+        assert_eq!(jit.reload_fast_lookup(keys[1]).unwrap().base, 101);
+        Ok(())
+    }
 }

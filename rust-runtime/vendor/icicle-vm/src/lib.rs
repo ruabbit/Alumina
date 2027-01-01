@@ -986,21 +986,32 @@ impl Vm {
             print_jit_enter(self, next_addr);
         }
         let record_hot = diag_hotspots::recording();
+        // Hoist the constant isa_mode register offset check out of the per-block dispatch loop.
+        let isa_mode_offset: Option<isize> = self.cpu.arch.reg_isa_mode.and_then(|var| {
+            (var.size == 1 && icicle_cpu::Regs::check_bounds(var, 1))
+                .then(|| icicle_cpu::Regs::var_offset(var))
+        });
+        let mut local_hits = 0u64;
         while self.cpu.exception.code == ExceptionCode::None as u32 {
-            let key = self.get_block_key(next_addr);
+            let isa_mode = match isa_mode_offset {
+                // Safety: `isa_mode_offset` was validated once via `Regs::check_bounds(var, 1)`.
+                Some(off) => u64::from(unsafe { self.cpu.regs.read_at::<1>(off)[0] }),
+                None => 0,
+            };
+            let key = BlockKey { vaddr: next_addr, isa_mode };
             if record_hot {
                 diag_hotspots::record(key);
             }
             let (jit_func, block_base) =
                 match self.jit.lookup_fast(key) {
                     Some((func, base, promote)) => {
-                        self.jit.jit_hit += 1;
+                        local_hits += 1;
                         if promote != 0 {
                             self.promote_hot_block(key, promote);
                         }
                         (func, base)
                     }
-                    None => self.get_or_compile_jit_block(next_addr),
+                    None => self.get_or_compile_jit_block(key),
                 };
 
             // Safety: the JIT must generate code that is safe to execute.
@@ -1008,6 +1019,7 @@ impl Vm {
                 next_addr = jit_func(self.cpu.as_mut(), next_addr, block_base);
             }
         }
+        self.jit.jit_hit += local_hits;
 
         if self.cpu.block_offset != 0 {
             self.jit_exit_before_end_of_block();
@@ -1441,12 +1453,26 @@ impl Vm {
 
     #[inline(never)]
     #[cold]
-    fn get_or_compile_jit_block(&mut self, addr: u64) -> (icicle_jit::JitFunction, u64) {
+    fn get_or_compile_jit_block(&mut self, key: BlockKey) -> (icicle_jit::JitFunction, u64) {
+        // Fast path: reload an already-compiled block from the consolidated JIT entry map in a
+        // single HashMap lookup without re-probing `code.map`, breakpoints, or `native_override`.
+        if self.code.breakpoints.is_empty()
+            && let Some(compiled) = self.jit.reload_fast_lookup(key)
+        {
+            if self.prev_isa_mode != key.isa_mode as u8 {
+                self.prev_isa_mode = key.isa_mode as u8;
+                if let Some(ctx) = self.cpu.arch.isa_mode_context.get(key.isa_mode as usize) {
+                    self.lifter.set_context(*ctx);
+                }
+            }
+            self.jit.jit_miss += 1;
+            return (compiled.entry, u64::from(compiled.base));
+        }
+
         // Runtime stubs never report a block id, so they take no block-id base.
         let stub = |func: icicle_jit::JitFunction| (func, 0_u64);
 
         // Try to find the block corresponding to the target address.
-        let key = self.get_block_key(addr);
         let group = match self.code.map.get(&key) {
             Some(group) => *group,
             None => return stub(icicle_jit::runtime::address_not_translated),
@@ -1463,9 +1489,11 @@ impl Vm {
         self.jit.jit_miss += 1;
 
         // Check if there is a breakpoint set on any of the blocks in the group.
-        for block in &self.code.blocks[group.range()] {
-            if block.breakpoints > 0 {
-                return stub(icicle_jit::runtime::switch_to_interpreter);
+        if !self.code.breakpoints.is_empty() {
+            for block in &self.code.blocks[group.range()] {
+                if block.breakpoints > 0 {
+                    return stub(icicle_jit::runtime::switch_to_interpreter);
+                }
             }
         }
 
@@ -1477,10 +1505,9 @@ impl Vm {
             return (func, u64::from(base));
         }
 
-        // See if we already have compile the block, but it was inactive.
-        if let Some(&fn_ptr) = self.jit.entry_points.get(&key) {
-            self.jit.add_fast_lookup(key, fn_ptr);
-            return (fn_ptr, self.jit.entry_base(key));
+        // See if we already have compiled the block, but it was inactive (e.g. breakpoints active).
+        if let Some(compiled) = self.jit.reload_fast_lookup(key) {
+            return (compiled.entry, u64::from(compiled.base));
         }
 
         // Another VM may already have compiled this exact group; there is nothing to warm up.

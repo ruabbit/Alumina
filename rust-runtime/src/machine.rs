@@ -789,6 +789,7 @@ impl Machine {
         crate::neon::install(&mut vm);
         crate::armv7s::install(&mut vm);
         vm.cpu.mem.allow_code_updates = true;
+        vm.lifter.settings.optimize = false;
         vm.jit_warmup = 24;
         vm.enable_recompilation = false;
         let mut m = Self {
@@ -5561,6 +5562,451 @@ mod tests {
         assert_eq!(reg(&m.vm.cpu, 0), 57);
         assert_eq!(m.world.lifts.stats().3, 0, "fallback prepared must link without sync compile");
         assert_eq!(m.world.lifts.dirty_counts().1, 3, "dirty_native must not double-count on prepared link");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn opt13_runtime_lifter_unoptimized_differential_arm_thumb_flags_mem_exceptions() -> Result<()> {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Snapshot {
+            exit: VmExit,
+            exc_code: u32,
+            exc_val: u64,
+            icount: u64,
+            regs: [u32; 16],
+            flags: [u8; 4],
+            fpscr: u32,
+            mem: Vec<u8>,
+        }
+
+        let run_case = |optimize: bool,
+                        jit: bool,
+                        isa_mode: u8,
+                        code: &[u8],
+                        init_regs: &[(usize, u32)],
+                        init_mem: &[(u32, &[u8])],
+                        mem_dump: (u32, usize),
+                        max_steps: u64|
+         -> Result<Snapshot> {
+            let mut m = fixture()?;
+            m.vm.lifter.settings.optimize = optimize;
+            m.vm.enable_jit = jit;
+            m.vm.jit_warmup = 0;
+            // Executable code page at 0x1000, RW data scratch page at 0x2000.
+            m.put(0x1000, code)?;
+            m.put(0x2000, &[0u8; 64])?;
+            for &(addr, bytes) in init_mem {
+                m.put(addr, bytes)?;
+            }
+            m.vm.cpu.set_isa_mode(isa_mode);
+            for &(r, v) in init_regs {
+                set(&mut m.vm.cpu, r, v);
+            }
+            m.vm.cpu.write_pc(0x1000);
+            let exit = m.vm.step(max_steps);
+            let mut regs = [0u32; 16];
+            for i in 0..15 {
+                regs[i] = reg(&m.vm.cpu, i);
+            }
+            regs[15] = m.vm.cpu.read_pc() as u32;
+            let flags = [
+                m.vm.cpu.read_var::<u8>(m.vm.cpu.arch.sleigh.get_varnode("NG").unwrap()),
+                m.vm.cpu.read_var::<u8>(m.vm.cpu.arch.sleigh.get_varnode("ZR").unwrap()),
+                m.vm.cpu.read_var::<u8>(m.vm.cpu.arch.sleigh.get_varnode("CY").unwrap()),
+                m.vm.cpu.read_var::<u8>(m.vm.cpu.arch.sleigh.get_varnode("OV").unwrap()),
+            ];
+            let fpscr = m.vm.cpu.read_var::<u32>(m.vm.cpu.arch.sleigh.get_varnode("fpscr").unwrap());
+            let mut mem = vec![0u8; mem_dump.1];
+            m.vm.cpu.mem.read_bytes(mem_dump.0 as u64, &mut mem, icicle_vm::cpu::mem::perm::NONE)?;
+            let (exc_code, exc_val) = if matches!(exit, VmExit::InstructionLimit) {
+                (0, 0)
+            } else {
+                (m.vm.cpu.exception.code, m.vm.cpu.exception.value)
+            };
+            Ok(Snapshot {
+                exit,
+                exc_code,
+                exc_val,
+                icount: m.vm.cpu.icount,
+                regs,
+                flags,
+                fpscr,
+                mem,
+            })
+        };
+
+        let check_4way = |label: &str,
+                          isa_mode: u8,
+                          code: &[u8],
+                          init_regs: &[(usize, u32)],
+                          init_mem: &[(u32, &[u8])],
+                          mem_dump: (u32, usize),
+                          max_steps: u64|
+         -> Result<Snapshot> {
+            let oracle_interp = run_case(true, false, isa_mode, code, init_regs, init_mem, mem_dump, max_steps)?;
+            let oracle_jit = run_case(true, true, isa_mode, code, init_regs, init_mem, mem_dump, max_steps)?;
+            let unopt_interp = run_case(false, false, isa_mode, code, init_regs, init_mem, mem_dump, max_steps)?;
+            let unopt_jit = run_case(false, true, isa_mode, code, init_regs, init_mem, mem_dump, max_steps)?;
+            assert_eq!(oracle_jit, oracle_interp, "{label}: opt+jit diverged from opt+interp");
+            assert_eq!(unopt_interp, oracle_interp, "{label}: unopt+interp diverged from opt+interp");
+            assert_eq!(unopt_jit, oracle_interp, "{label}: unopt+jit diverged from opt+interp");
+            Ok(oracle_interp)
+        };
+
+        // Case 1: ARM conditional execution, flags (ADDS/SUBS/CMP/ADCS vs non-S ADD), conditional
+        // stores/loads (taken & skipped), PC-relative LDR, BL/BX lr, and BNE loop.
+        let arm_words: [u32; 16] = [
+            0xe3a0_0005, // mov r0, #5
+            0xe350_0005, // cmp r0, #5          -> Z=1, C=1, N=0, V=0
+            0x0280_100a, // addeq r1, r0, #10   -> taken: r1 = 15 (flags unchanged!)
+            0x1280_2014, // addne r2, r0, #20   -> skipped: r2 stays init
+            0xe281_3001, // add r3, r1, #1      -> non-S: r3 = 16, must NOT clobber Z/C/N/V
+            0x0584_1000, // streq r1, [r4]      -> taken: mem[0x3000] = 15
+            0x1584_2004, // strne r2, [r4, #4]  -> skipped: mem[0x3004] unchanged
+            0xe59f_5014, // ldr r5, [pc, #20]   -> loads literal at 0x101c + 8 + 20 = 0x1038
+            0xeb00_0003, // bl +12 -> 0x1020 + 8 + 12 = 0x1034 (helper: adcs r6, r6, #1; bx lr)
+            0xe250_0001, // subs r0, r0, #1     -> loop counter 5..0
+            0x1aff_fffc, // bne 0x1020 (0x1028 + 8 - 16 = 0x1020: repeat bl + subs 5 times)
+            0xe594_7000, // ldr r7, [r4]        -> r7 = 15
+            0xeaff_fffe, // b . (halt loop)
+            0xe2b6_6001, // 0x1034: adcs r6, r6, #1
+            0xe12f_ff1e, // 0x1038: bx lr  (note: literal at 0x1038!)
+            0xdead_beef, // 0x103c: padding
+        ];
+        let mut arm_bytes = Vec::new();
+        for w in arm_words {
+            arm_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let s1 = check_4way(
+            "arm_cond_flags_mem_loop",
+            0,
+            &arm_bytes,
+            &[(2, 0x77), (4, 0x2000), (6, 0)],
+            &[(0x2004, &0x1234_5678u32.to_le_bytes())],
+            (0x2000, 16),
+            64,
+        )?;
+        assert_eq!(s1.regs[0], 0);
+        assert_eq!(s1.regs[1], 15);
+        assert_eq!(s1.regs[2], 0x77);
+        assert_eq!(s1.regs[3], 16);
+        assert_eq!(s1.regs[5], 0xe12f_ff1e);
+        assert_eq!(s1.regs[6], 10, "BL helper adcs r6, r6, #1 must run 5 times with C=1");
+        assert_eq!(s1.regs[7], 15);
+        assert_eq!(&s1.mem[0..8], &[15, 0, 0, 0, 0x78, 0x56, 0x34, 0x12]);
+
+        // Case 2: Thumb / Thumb-2 IT blocks (ITE EQ, ITTE NE, IT AL), flag suppression inside IT,
+        // conditional memory store inside IT, CBZ/CBNZ, and POP {r4, pc}.
+        // Layout at 0x1000 (Thumb, isa_mode=1):
+        let thumb_halfs: [u16; 16] = [
+            0x2803, // 0x1000: cmp r0, #3           (r0=3 -> Z=1, C=1)
+            0xbf0c, // 0x1002: ite eq               (T=eq, E=ne)
+            0x310a, // 0x1004: addeq r1, #10        (taken, inside IT -> flags untouched!)
+            0x3214, // 0x1006: addne r2, #20        (skipped)
+            0xbf14, // 0x1008: ite ne               (T=ne, E=eq)
+            0x6022, // 0x100a: strne r2, [r4]       (skipped)
+            0x6061, // 0x100c: streq r1, [r4, #4]   (taken -> [0x3004] = r1)
+            0xbfe8, // 0x100e: it al                (cond_full=14 edge case!)
+            0x3307, // 0x1010: addal r3, #7         (always taken -> r3 += 7)
+            0xb908, // 0x1012: cbnz r0, +2 -> 0x1018 (r0=3 -> taken)
+            0x20ff, // 0x1014: movs r0, #0xff       (skipped)
+            0xbf00, // 0x1016: nop
+            0xb125, // 0x1018: cbz r5, +8 -> 0x1024 (r5=0 -> taken)
+            0x20ee, // 0x101a: movs r0, #0xee       (skipped)
+            0xbf00, // 0x101c: nop
+            0xe7fe, // 0x101e: b .
+        ];
+        let mut thumb_bytes = Vec::new();
+        for h in thumb_halfs {
+            thumb_bytes.extend_from_slice(&h.to_le_bytes());
+        }
+        // Append at 0x1020..0x1028: nop; nop; pop {r4, pc}; b .
+        for h in [0xbf00u16, 0xbf00, 0xbd10, 0xe7fe] {
+            thumb_bytes.extend_from_slice(&h.to_le_bytes());
+        }
+        // Stack at 0x3020 holds [saved_r4 = 0x55aa, return_pc = 0x1027 (Thumb -> 0x1026 `b .`)]
+        let mut stack_init = Vec::new();
+        stack_init.extend_from_slice(&0x55aa_1122u32.to_le_bytes());
+        stack_init.extend_from_slice(&0x1027u32.to_le_bytes());
+        let s2 = check_4way(
+            "thumb_it_ital_cbz_pop_pc",
+            1,
+            &thumb_bytes,
+            &[(0, 3), (1, 1), (2, 2), (3, 10), (4, 0x2000), (5, 0), (13, 0x2020)],
+            &[(0x2000, &0xaabb_ccdd_u32.to_le_bytes()), (0x2020, &stack_init)],
+            (0x2000, 40),
+            32,
+        )?;
+        assert_eq!(s2.regs[0], 3);
+        assert_eq!(s2.regs[1], 11);
+        assert_eq!(s2.regs[2], 2);
+        assert_eq!(s2.regs[3], 17);
+        assert_eq!(s2.regs[4], 0x55aa_1122);
+        assert_eq!(&s2.mem[0..8], &[0xdd, 0xcc, 0xbb, 0xaa, 11, 0, 0, 0]);
+
+        // Case 3: Mid-block unmapped MemRead fault (verifies partial icount & exception state).
+        let fault_read: [u32; 4] = [
+            0xe280_0001, // add r0, r0, #1
+            0xe280_0002, // add r0, r0, #2
+            0xe591_2000, // ldr r2, [r1]   -> unmapped 0x4000_0000 fault!
+            0xe280_0004, // add r0, r0, #4 (must NOT execute)
+        ];
+        let mut fr_bytes = Vec::new();
+        for w in fault_read {
+            fr_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let s3 = check_4way("mid_block_mem_read_fault", 0, &fr_bytes, &[(0, 10), (1, 0x4000_0000)], &[], (0x2000, 8), 16)?;
+        assert_eq!(s3.regs[0], 13);
+        assert_eq!(s3.icount, 3);
+        assert_eq!(s3.exc_val, 0x4000_0000);
+
+        // Case 4: Unmapped MemWrite fault.
+        let fault_write: [u32; 3] = [
+            0xe280_0005, // add r0, r0, #5
+            0xe581_0000, // str r0, [r1]   -> unmapped 0x4000_0004 fault!
+            0xe280_0009, // add r0, r0, #9 (must NOT execute)
+        ];
+        let mut fw_bytes = Vec::new();
+        for w in fault_write {
+            fw_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let s4 = check_4way("mem_write_fault", 0, &fw_bytes, &[(0, 7), (1, 0x4000_0004)], &[], (0x2000, 8), 16)?;
+        assert_eq!(s4.regs[0], 12);
+        assert_eq!(s4.icount, 2);
+        assert_eq!(s4.exc_val, 0x4000_0004);
+
+        // Case 5: SVC #0 trap (exact PC/regs/flags/icount).
+        let svc_words: [u32; 3] = [
+            0xe350_0000, // cmp r0, #0 -> Z=1, C=1
+            0xef00_0000, // svc #0
+            0xe280_0001, // add r0, r0, #1
+        ];
+        let mut svc_bytes = Vec::new();
+        for w in svc_words {
+            svc_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let s5 = check_4way("svc_trap", 0, &svc_bytes, &[(0, 0), (12, 0x20)], &[], (0x2000, 8), 16)?;
+        assert_eq!(s5.icount, 2);
+        assert_eq!(s5.flags, [0, 1, 1, 0]);
+
+        // Case 6: UDF (InvalidInstruction) trap.
+        let udf_words: [u32; 2] = [0xe280_0003, 0xe7f0_00f0]; // add r0, #3; udf #0
+        let mut udf_bytes = Vec::new();
+        for w in udf_words {
+            udf_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let s6 = check_4way("udf_invalid_insn", 0, &udf_bytes, &[(0, 4)], &[], (0x2000, 8), 16)?;
+        assert_eq!(s6.regs[0], 7);
+
+        // Case 7: Self-modifying code (allow_code_updates = true) on RWX page.
+        // First calls 0x1014 (`add r0, #1; bx lr`) so it is lifted/JITted into code cache,
+        // then overwrites 0x1014 with `add r0, #9` (0xe280_0009) triggering real SMC invalidation,
+        // then calls 0x1014 again (10 + 1 + 9 = 20).
+        let smc_words: [u32; 7] = [
+            0xeb00_0003, // 0x1000: bl 0x1014 (0x1000 + 8 + 12 = 0x1014 -> add r0, #1)
+            0xe581_2000, // 0x1004: str r2, [r1] (r1=0x1014, r2=0xe280_0009 -> triggers SMC!)
+            0xeb00_0001, // 0x1008: bl 0x1014 (0x1008 + 8 + 4 = 0x1014 -> add r0, #9)
+            0xeaff_fffe, // 0x100c: b .
+            0xe1a0_0000, // 0x1010: nop
+            0xe280_0001, // 0x1014: initially add r0, #1 -> overwritten to add r0, #9
+            0xe12f_ff1e, // 0x1018: bx lr
+        ];
+        let mut smc_bytes = Vec::new();
+        for w in smc_words {
+            smc_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let s7 = check_4way(
+            "self_modifying_code",
+            0,
+            &smc_bytes,
+            &[(0, 10), (1, 0x1014), (2, 0xe280_0009)],
+            &[],
+            (0x1000, 28),
+            24,
+        )?;
+        assert_eq!(s7.regs[0], 20, "SMC must invalidate cached block and execute patched add r0, #9 (10+1+9=20)");
+        Ok(())
+    }
+
+    #[test]
+    fn opt13_unoptimized_cache_export_and_optimized_reload_roundtrip() -> Result<()> {
+        let tmp_dir = std::env::temp_dir().join(format!("alumina-opt13-cache-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir)?;
+
+        // Program 1 (0x1000, ARM): conditional flag + store + return (will be async-compiled into native.bin).
+        let prog_arm: [u32; 5] = [
+            0xe350_0005, // cmp r0, #5
+            0x0280_100a, // addeq r1, r0, #10
+            0x0584_1000, // streq r1, [r4]
+            0xe281_1001, // add r1, r1, #1
+            0xe12f_ff1e, // bx lr
+        ];
+        let mut arm_bytes = Vec::new();
+        for w in prog_arm {
+            arm_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+
+        // Program 2 (0x1100, Thumb): IT block + mid-block MemRead fault (exercising jit_exit_before_end_of_block
+        // + ensure_block_pcode materializing unoptimized FastRecord IR inside an optimize=true consumer!).
+        let prog_thumb: [u16; 6] = [
+            0x2803, // cmp r0, #3
+            0xbf08, // it eq
+            0x3104, // addeq r1, #4
+            0x6812, // ldr r2, [r2] -> unmapped 0x4000_0000 fault!
+            0x3109, // adds r1, #9 (must NOT run)
+            0x4770, // bx lr
+        ];
+        let mut thumb_bytes = Vec::new();
+        for h in prog_thumb {
+            thumb_bytes.extend_from_slice(&h.to_le_bytes());
+        }
+
+        // Program 3 (0x1200, ARM): executed ONLY ONCE (no native_slot -> tests uncompiled IR restore by optimize=true!).
+        let prog_cold: [u32; 3] = [
+            0xe280_002a, // add r0, r0, #42
+            0xe250_3002, // subs r3, r0, #2
+            0xe12f_ff1e, // bx lr
+        ];
+        let mut cold_bytes = Vec::new();
+        for w in prog_cold {
+            cold_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+
+        let spec = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+        let fingerprint = "opt13-roundtrip-fp";
+
+        // 1. Producer VM (candidate298: optimize=false) lifts & exports disk cache.
+        {
+            let mut prod = fixture()?;
+            assert!(!prod.vm.lifter.settings.optimize, "runtime VM default must have optimize=false");
+            prod.vm.enable_jit = true;
+            prod.vm.jit_warmup = 16;
+            prod.world.lifts.enable_persistence(true);
+            prod.put(0x1000, &arm_bytes)?;
+            prod.put(0x1100, &thumb_bytes)?;
+            prod.put(0x1200, &cold_bytes)?;
+            prod.put(0x2000, &[0u8; 16])?;
+            prod.world
+                .lifts
+                .start_async_compiler(prod.template.clone(), Machine::cpu_config(true));
+            prod.vm.share_text(0x1000..0x2000, &prod.world.lifts);
+
+            // Warm prog_arm & prog_thumb (3 visits -> enqueued for async compile into native.bin).
+            prod.vm.cpu.set_isa_mode(0);
+            for _ in 0..3 {
+                set(&mut prod.vm.cpu, 0, 5);
+                set(&mut prod.vm.cpu, 1, 0);
+                set(&mut prod.vm.cpu, 4, 0x2000);
+                set(&mut prod.vm.cpu, 14, 0x1000);
+                prod.vm.cpu.write_pc(0x1000);
+                assert_eq!(prod.vm.step(5), VmExit::InstructionLimit);
+                assert_eq!(reg(&prod.vm.cpu, 1), 16);
+            }
+            prod.vm.cpu.set_isa_mode(1);
+            for _ in 0..3 {
+                set(&mut prod.vm.cpu, 0, 3);
+                set(&mut prod.vm.cpu, 1, 10);
+                set(&mut prod.vm.cpu, 2, 0x4000_0000);
+                set(&mut prod.vm.cpu, 14, 0x1101);
+                prod.vm.cpu.write_pc(0x1100);
+                let _ = prod.vm.step(10);
+                assert_eq!(reg(&prod.vm.cpu, 1), 14);
+            }
+            // Visit prog_cold only ONCE -> stays in lifts.ir WITHOUT native_slot.
+            prod.vm.cpu.set_isa_mode(0);
+            set(&mut prod.vm.cpu, 0, 10);
+            set(&mut prod.vm.cpu, 14, 0x1200);
+            prod.vm.cpu.write_pc(0x1200);
+            assert_eq!(prod.vm.step(3), VmExit::InstructionLimit);
+            assert_eq!(reg(&prod.vm.cpu, 0), 52);
+            assert_eq!(reg(&prod.vm.cpu, 3), 50);
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while prod.world.lifts.async_link_stats().pending < 2 && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                prod.world.lifts.collect_async_compiled();
+            }
+            assert!(prod.world.lifts.async_link_stats().pending >= 2);
+            let saved = crate::startup::save_disk_cache(
+                &prod.world.lifts,
+                &prod.vm.cpu,
+                &spec,
+                &tmp_dir,
+                fingerprint,
+            )?;
+            let (groups, native) = saved.expect("disk cache should be saved");
+            assert_eq!(groups, 3);
+            assert_eq!(native, 2);
+        }
+
+        // 2. Reload into BOTH an optimize=true VM (simulating candidate297 reading candidate298's cache!)
+        //    AND an optimize=false VM (same-volume reload), verifying identical results & cache hits.
+        for consumer_optimize in [true, false] {
+            let mut cons = fixture()?;
+            cons.vm.lifter.settings.optimize = consumer_optimize;
+            cons.vm.enable_jit = true;
+            cons.vm.jit_warmup = 0;
+            cons.put(0x1000, &arm_bytes)?;
+            cons.put(0x1100, &thumb_bytes)?;
+            cons.put(0x1200, &cold_bytes)?;
+            cons.put(0x2000, &[0u8; 16])?;
+            let loaded = crate::startup::install_disk_cache(
+                &cons.world.lifts,
+                &cons.vm.cpu,
+                &spec,
+                &tmp_dir,
+                fingerprint,
+            )?;
+            assert!(loaded, "consumer optimize={consumer_optimize} must load candidate298 cache");
+            cons.vm.share_text(0x1000..0x2000, &cons.world.lifts);
+
+            // Execute native-backed ARM block
+            cons.vm.cpu.set_isa_mode(0);
+            set(&mut cons.vm.cpu, 0, 5);
+            set(&mut cons.vm.cpu, 1, 0);
+            set(&mut cons.vm.cpu, 4, 0x2000);
+            set(&mut cons.vm.cpu, 14, 0x1000);
+            cons.vm.cpu.write_pc(0x1000);
+            assert_eq!(cons.vm.step(5), VmExit::InstructionLimit);
+            assert_eq!(reg(&cons.vm.cpu, 1), 16);
+            let mut word = [0u8; 4];
+            cons.vm.cpu.mem.read_bytes(0x2000, &mut word, icicle_vm::cpu::mem::perm::NONE)?;
+            assert_eq!(u32::from_le_bytes(word), 15);
+
+            // Execute native-backed Thumb IT block that faults mid-block (forces ensure_block_pcode!)
+            cons.vm.cpu.set_isa_mode(1);
+            let ic_before = cons.vm.cpu.icount;
+            set(&mut cons.vm.cpu, 0, 3);
+            set(&mut cons.vm.cpu, 1, 10);
+            set(&mut cons.vm.cpu, 2, 0x4000_0000);
+            set(&mut cons.vm.cpu, 14, 0x1101);
+            cons.vm.cpu.write_pc(0x1100);
+            let _ = cons.vm.step(10);
+            assert_eq!(reg(&cons.vm.cpu, 1), 14);
+            assert_eq!(cons.vm.cpu.exception.value, 0x4000_0000);
+            assert_eq!(
+                cons.vm.cpu.icount - ic_before,
+                4,
+                "mid-block fault icount must match exact instruction count via ensure_block_pcode (consumer optimize={consumer_optimize})"
+            );
+
+            // Execute IR-only (no native_slot) ARM block restored from candidate298 lifts.ir
+            cons.vm.cpu.set_isa_mode(0);
+            set(&mut cons.vm.cpu, 0, 10);
+            set(&mut cons.vm.cpu, 14, 0x1200);
+            cons.vm.cpu.write_pc(0x1200);
+            assert_eq!(cons.vm.step(3), VmExit::InstructionLimit);
+            assert_eq!(reg(&cons.vm.cpu, 0), 52);
+            assert_eq!(reg(&cons.vm.cpu, 3), 50);
+
+            let (hits, misses, image_hits, _, _) = cons.world.lifts.cache_hit_stats();
+            assert_eq!(hits, 3, "all 3 blocks must restore from candidate298 cache");
+            assert_eq!(misses, 0, "zero re-lifts expected on cache reload");
+            assert_eq!(image_hits, 2, "2 native blocks must hit candidate298 native.bin");
+        }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
         Ok(())

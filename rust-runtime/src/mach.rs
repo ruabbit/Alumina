@@ -72,7 +72,8 @@ pub struct Ports {
     pub devices: crate::io_service::Devices,
     pub(crate) port_objects: BTreeMap<u32, PortObject>,
     catalog: Rc<RefCell<BTreeMap<u32, &'static str>>>,
-    pub(crate) owns: std::collections::BTreeSet<u32>,
+    owns: std::collections::BTreeSet<u32>,
+    owns_bloom: [u64; 4],
     // The most recent receive port allocated in this task (Ports is per
     // task; the pid is recorded so a reader can prove the port belongs to
     // the caller) and still owned, with the thread that allocated it so a
@@ -141,7 +142,89 @@ pub(crate) struct PointerHint {
     since: std::time::Instant,
     grace_until: Option<std::time::Instant>,
 }
+#[derive(Clone, Copy)]
+pub(crate) struct ActiveBoostTargets {
+    hint_pid: u32,
+    ports: [u32; 6],
+    len: usize,
+}
 impl Ports {
+    #[inline(always)]
+    fn owns_bloom_bits(port: u32) -> (usize, u64, usize, u64) {
+        let h1 = (port.wrapping_mul(0x9e37_79b1) >> 24) as usize;
+        let h2 = (port.wrapping_mul(0x85eb_ca77) >> 24) as usize;
+        (h1 >> 6, 1u64 << (h1 & 63), h2 >> 6, 1u64 << (h2 & 63))
+    }
+    #[inline]
+    fn insert_owned(&mut self, port: u32) -> bool {
+        let inserted = self.owns.insert(port);
+        if inserted {
+            let (w1, m1, w2, m2) = Self::owns_bloom_bits(port);
+            self.owns_bloom[w1] |= m1;
+            self.owns_bloom[w2] |= m2;
+        }
+        inserted
+    }
+    fn remove_owned(&mut self, port: u32) -> bool {
+        if !self.owns.remove(&port) {
+            return false;
+        }
+        let mut bloom = [0u64; 4];
+        for &p in &self.owns {
+            let (w1, m1, w2, m2) = Self::owns_bloom_bits(p);
+            bloom[w1] |= m1;
+            bloom[w2] |= m2;
+        }
+        self.owns_bloom = bloom;
+        true
+    }
+    #[inline(always)]
+    pub(crate) fn owns_port(&self, port: u32) -> bool {
+        let (w1, m1, w2, m2) = Self::owns_bloom_bits(port);
+        if (self.owns_bloom[w1] & m1) == 0 || (self.owns_bloom[w2] & m2) == 0 {
+            return false;
+        }
+        self.owns.contains(&port)
+    }
+    #[inline]
+    pub(crate) fn active_boost_targets(
+        &self,
+        hint: &PointerHint,
+        now: std::time::Instant,
+    ) -> ActiveBoostTargets {
+        let mut ports = [0u32; 6];
+        ports[0] = hint.dest;
+        let mut len = 1usize;
+        if let Some(fwd) = hint.forwarded
+            && fwd != hint.dest
+        {
+            ports[len] = fwd;
+            len += 1;
+        }
+        for (port, until) in self.rpc_boost.get() {
+            if until.is_some_and(|u| now < u) && !ports[..len].contains(&port) {
+                ports[len] = port;
+                len += 1;
+            }
+        }
+        ActiveBoostTargets {
+            hint_pid: hint.pid,
+            ports,
+            len,
+        }
+    }
+    #[inline]
+    pub(crate) fn owns_boost_targets(&self, targets: &ActiveBoostTargets, pid: u32) -> bool {
+        if pid != 0 && pid == targets.hint_pid {
+            return true;
+        }
+        for &port in &targets.ports[..targets.len] {
+            if self.owns_port(port) {
+                return true;
+            }
+        }
+        false
+    }
     #[inline]
     pub(crate) fn peek_pointer_hint(&self) -> Option<PointerHint> {
         self.pointer_hint.get()
@@ -191,16 +274,8 @@ impl Ports {
         Some(hint)
     }
     pub(crate) fn owns_pointer_target(&self, hint: &PointerHint, pid: u32, now: std::time::Instant) -> bool {
-        if self.owns.contains(&hint.dest)
-            || hint.forwarded.is_some_and(|fwd| self.owns.contains(&fwd))
-            || (pid != 0 && pid == hint.pid)
-        {
-            return true;
-        }
-        self.rpc_boost
-            .get()
-            .into_iter()
-            .any(|(port, until)| until.is_some_and(|u| now < u) && self.owns.contains(&port))
+        let targets = self.active_boost_targets(hint, now);
+        self.owns_boost_targets(&targets, pid)
     }
     pub(crate) fn is_pointer_boosted(&self, pid: u32) -> bool {
         let Some(hint) = self.active_pointer_hint() else {
@@ -285,7 +360,7 @@ impl Ports {
         }
     }
     fn relinquish_receive(&mut self, name: u32) {
-        if !self.owns.remove(&name) {return;}
+        if !self.remove_owned(name) {return;}
         self.members.retain(|&(_, member), _| member != name);
         self.dispose_receive_rights(vec![name]);
     }
@@ -650,7 +725,7 @@ impl Ports {
         // transient IOSurface names need no permanent entry in the shared catalog.
         if !matches!(kind, "fileport" | "surfacePort") {self.catalog.borrow_mut().insert(name, kind);}
         if kind == "receive" {
-            self.owns.insert(name);
+            self.insert_owned(name);
             self.receive_alloc_seq += 1;
             self.last_receive_port.insert((self.owner_pid.get(), self.owner_tid.get()), (self.receive_alloc_seq, name));
             self.send_rights.borrow_mut().ports.insert(name,SendState::default());
@@ -1265,7 +1340,7 @@ impl Machine {
                 self.rights.names.insert(name, kind);
                 match disposition {
                     16 => {
-                        self.rights.owns.insert(name);
+                        self.rights.insert_owned(name);
                         if let Some(state) = self.rights.send_rights.borrow_mut().ports.get_mut(&name) {
                             state.status_flags &= !(1 | 0x20); // new receiver takes ownership
                             state.importance_owner = None;
@@ -1547,7 +1622,7 @@ impl Machine {
                         self.vm.cpu.mem.unmap_memory_len(base,len);self.purgeable.remove(base,len);
                     }
                     for &name in &moved_receivers {
-                        self.rights.owns.remove(&name);
+                        self.rights.remove_owned(name);
                         if let Some(state) = self.rights.send_rights.borrow_mut().ports.get_mut(&name) {state.make_count=0;}
                         self.rights.seq.remove(&name);
                         self.rights.members.retain(|&(_, member), _| member != name);
@@ -2904,7 +2979,7 @@ mod tests {
         // 2. Single non-empty queue (min_q == max_q fast path) + wake epoch.
         let seen_before = crate::threads::mach_wake_epoch();
         machine.rights.enqueue_kernel(unrelated[0], vec![0, 24, 0, unrelated[0], 0, 10]);
-        assert!(crate::threads::mach_woke_any(seen_before, &machine.rights.owns));
+        assert!(crate::threads::mach_woke_any(seen_before, |p| machine.rights.owns_port(p)));
         assert_eq_oracle(&machine.rights, &all_sets, "single unrelated queue");
         assert_eq!(machine.rights.readable(empty_set), None);
         assert_eq!(machine.rights.readable(small_set), None);
@@ -2977,7 +3052,7 @@ mod tests {
         let wake_before = crate::threads::mach_wake_epoch();
         assert_eq!(machine.receive_msg(0x2000, 128, full_port, 0)?, Some(0));
         assert!(!machine.rights.queues.borrow().contains_key(&full_port));
-        assert!(crate::threads::mach_woke_any(wake_before, &machine.rights.owns));
+        assert!(crate::threads::mach_woke_any(wake_before, |p| machine.rights.owns_port(p)));
         assert_eq!(machine.rights.readable(watcher_notify), Some(watcher_notify));
         assert_eq!(machine.receive_msg(0x2000, 128, watcher_notify, 0)?, Some(0));
         assert_eq!(machine.u32(0x2014)?, 66);
@@ -3081,7 +3156,7 @@ mod tests {
         let _other = rights.alloc("receive");
         assert_eq!(rights.ionotification_port(121, 1006), Some(p), "another thread does not disturb the mark");
         assert_eq!(rights.ionotification_port(121, 1007), None, "an unmarked thread has no IONotificationPortCreate port");
-        rights.owns.remove(&p);
+        rights.remove_owned(p);
         assert_eq!(rights.ionotification_port(121, 1006), None, "a released port is no longer a candidate");
         Ok(())
     }
@@ -3540,6 +3615,79 @@ mod touch_tests {
         delivery.sampled(&p_move, t_unsent);
         assert!(!delivery.ready(&p_move, t_unsent + Duration::from_micros(16_666), &rights, 10));
         assert!(delivery.ready(&p_move, t_unsent + interval, &rights, 10));
+    }
+
+    #[test]
+    fn owns_bloom_and_boost_targets_match_btreeset_oracle() {
+        let parent = Ports::default();
+        let mut child_a = parent.forked(101);
+        let mut child_b = parent.forked(102);
+
+        // Allocate across multiple port ID ranges and verify exact equivalence with BTreeSet.
+        let mut a_ports = Vec::new();
+        let mut b_ports = Vec::new();
+        for _ in 0..80 {
+            a_ports.push(child_a.alloc("receive"));
+            b_ports.push(child_b.alloc("receive"));
+        }
+        let check_oracle = |ports: &Ports| {
+            for p in 0u32..512 {
+                assert_eq!(
+                    ports.owns_port(p),
+                    ports.owns.contains(&p),
+                    "owns_port mismatch for port {p}"
+                );
+            }
+            for &p in &ports.owns {
+                assert!(ports.owns_port(p), "missing owned port {p} in bloom filter");
+            }
+        };
+        check_oracle(&child_a);
+        check_oracle(&child_b);
+
+        // Partial removals must rebuild bloom cleanly without false negatives or stale hits.
+        for &p in a_ports.iter().step_by(2) {
+            assert!(child_a.remove_owned(p));
+        }
+        check_oracle(&child_a);
+
+        // Verify ActiveBoostTargets matches reference hint.dest / forwarded / pid / rpc_boost semantics.
+        let now = std::time::Instant::now();
+        let dest = a_ports[1]; // owned by child_a
+        let fwd = b_ports[3];  // owned by child_b
+        let rpc_live = b_ports[5];
+        let rpc_expired = a_ports[3];
+        let hint = PointerHint {
+            dest,
+            forwarded: Some(fwd),
+            pid: 999,
+            since: now,
+            grace_until: None,
+        };
+        child_a.grant_rpc_boost(rpc_live, now);
+        // Set an already-expired RPC boost slot.
+        let mut slots = child_a.rpc_boost.get();
+        slots[1] = (rpc_expired, Some(now));
+        child_a.rpc_boost.set(slots);
+
+        let check_now = now + Duration::from_millis(1);
+        let targets = child_a.active_boost_targets(&hint, check_now);
+        assert!(child_a.owns_boost_targets(&targets, 101), "dest owner must match");
+        assert!(child_b.owns_boost_targets(&targets, 102), "forwarded + rpc_live owner must match");
+        assert!(parent.owns_boost_targets(&targets, 999), "hint.pid match must succeed");
+        assert!(!parent.owns_boost_targets(&targets, 100), "unowned non-matching pid must not match");
+
+        // After relinquishing dest, child_a must stop matching (rpc_expired is expired!).
+        child_a.relinquish_receive(dest);
+        check_oracle(&child_a);
+        assert!(
+            !child_a.owns_boost_targets(&targets, 101),
+            "after relinquishing dest, expired rpc_boost must not falsely boost child_a"
+        );
+        assert_eq!(
+            child_a.owns_pointer_target(&hint, 101, check_now),
+            child_a.owns_boost_targets(&targets, 101)
+        );
     }
 }
 

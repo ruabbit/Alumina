@@ -119,7 +119,7 @@ pub fn mach_wake_epoch() -> u64 {
 /// Returns true if any Mach port woken since `since_epoch` is owned by `owns`,
 /// or if more than `MACH_WAKE_RING` messages occurred since then.
 #[inline]
-pub fn mach_woke_any(since_epoch: u64, owns: &std::collections::BTreeSet<u32>) -> bool {
+pub fn mach_woke_any(since_epoch: u64, mut owns: impl FnMut(u32) -> bool) -> bool {
     MACH_WAKE.with(|m| {
         let log = m.borrow();
         let diff = log.epoch.wrapping_sub(since_epoch);
@@ -131,7 +131,7 @@ pub fn mach_woke_any(since_epoch: u64, owns: &std::collections::BTreeSet<u32>) -
         }
         for i in 0..diff {
             let idx = (since_epoch.wrapping_add(i) as usize) & (MACH_WAKE_RING - 1);
-            if owns.contains(&log.ring[idx]) {
+            if owns(log.ring[idx]) {
                 return true;
             }
         }

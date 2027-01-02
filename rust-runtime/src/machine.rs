@@ -1203,8 +1203,8 @@ impl Machine {
         self.is_foreground_ui_task() || self.rights.is_pointer_boosted(self.process.pid)
     }
     #[inline]
-    fn is_pointer_boosted_with_hint(&self, hint: &crate::mach::PointerHint, now: Instant) -> bool {
-        self.is_foreground_ui_task() || self.rights.owns_pointer_target(hint, self.process.pid, now)
+    fn is_pointer_boosted_with_targets(&self, targets: &crate::mach::ActiveBoostTargets) -> bool {
+        self.is_foreground_ui_task() || self.rights.owns_boost_targets(targets, self.process.pid)
     }
 
     pub fn run(
@@ -1294,8 +1294,11 @@ impl Machine {
                 None
             };
             let pointer_boost = active_hint.is_some();
-            let boosted = if let Some((ref hint, hint_now)) = active_hint {
-                self.is_pointer_boosted_with_hint(hint, hint_now)
+            let boost_targets = active_hint
+                .as_ref()
+                .map(|(hint, hint_now)| self.rights.active_boost_targets(hint, *hint_now));
+            let boosted = if let Some(ref targets) = boost_targets {
+                self.is_pointer_boosted_with_targets(targets)
             } else {
                 bg_defer_skip = 0;
                 boosted_quiet = 0;
@@ -1316,7 +1319,9 @@ impl Machine {
                 let cur_epoch = crate::threads::wake_epoch().wrapping_add(crate::input::input_epoch());
                 let guest_now = self.world.clock.elapsed().as_nanos() as u64;
                 if cur_epoch == self.threads.idle_seen_epoch
-                    && !crate::threads::mach_woke_any(self.threads.idle_seen_mach_epoch, &self.rights.owns)
+                    && !crate::threads::mach_woke_any(self.threads.idle_seen_mach_epoch, |p| {
+                        self.rights.owns_port(p)
+                    })
                     && guest_now < self.threads.idle_due_guest_ns
                     && self.threads.idle_poll_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(16))
                 {
@@ -1333,12 +1338,12 @@ impl Machine {
                     continue;
                 }
             }
-            if let Some((ref hint, hint_now)) = active_hint {
+            if let Some(ref targets) = boost_targets {
                 if !boosted && !ready.is_empty() {
                     let all_boosted_idle = boosted_quiet >= 2 && {
                         let boosted_total = ready
                             .iter()
-                            .filter(|m| m.is_pointer_boosted_with_hint(hint, hint_now))
+                            .filter(|m| m.is_pointer_boosted_with_targets(targets))
                             .count();
                         boosted_total > 0 && boosted_quiet >= boosted_total
                     };

@@ -94,6 +94,8 @@ pub struct Ports {
     owner_tid: std::cell::Cell<u32>,
     pointer_hint: Rc<std::cell::Cell<Option<PointerHint>>>,
     rpc_boost: Rc<std::cell::Cell<[(u32, Option<std::time::Instant>); 4]>>,
+    touch_target: Rc<std::cell::Cell<Option<(u32, u32)>>>,
+    touch_consumed: Rc<std::cell::Cell<Option<(u32, u32, std::time::Duration)>>>,
     notify: BTreeMap<(u32, u32), u32>,
     backups: Rc<RefCell<BTreeMap<u32, u32>>>,
     dead_credits: Rc<RefCell<BTreeMap<(u32,u32),u32>>>,
@@ -224,6 +226,28 @@ impl Ports {
             }
         }
         false
+    }
+    #[inline]
+    pub(crate) fn arm_touch_target(&self, port: u32, sender_pid: u32) {
+        self.touch_target.set(Some((port, sender_pid)));
+        self.touch_consumed.set(None);
+    }
+    #[inline]
+    pub(crate) fn is_touch_target(&self, port: u32, sender_pid: u32) -> bool {
+        self.touch_target.get() == Some((port, sender_pid))
+    }
+    #[inline]
+    pub(crate) fn record_touch_consumed(&self, port: u32, sender_pid: u32, at: std::time::Duration) {
+        if self.touch_target.get() == Some((port, sender_pid)) {
+            self.touch_consumed.set(Some((port, sender_pid, at)));
+        }
+    }
+    #[inline]
+    pub(crate) fn touch_consumed_at(&self, port: u32, sender_pid: u32) -> Option<std::time::Duration> {
+        match self.touch_consumed.get() {
+            Some((p, pid, at)) if p == port && pid == sender_pid => Some(at),
+            _ => None,
+        }
     }
     #[inline]
     pub(crate) fn peek_pointer_hint(&self) -> Option<PointerHint> {
@@ -492,6 +516,8 @@ impl Ports {
             queues: self.queues.clone(),
             pointer_hint: self.pointer_hint.clone(),
             rpc_boost: self.rpc_boost.clone(),
+            touch_target: self.touch_target.clone(),
+            touch_consumed: self.touch_consumed.clone(),
             next: self.next.clone(),
             limits: self.limits.clone(),
             send_rights: self.send_rights.clone(),
@@ -1240,15 +1266,22 @@ impl Machine {
             if opts & 4 != 0 && cap >= 8 {
                 self.put(addr + 4, &(bytes.len() as u32).to_le_bytes())?;
             } else if opts & 4 == 0 {
-                let discarded = {
+                let (discarded, consumed_sender) = {
                     let mut queues = self.rights.queues.borrow_mut();
                     let queue = queues.get_mut(&source).unwrap();
                     let msg = queue.pop_front().unwrap();
+                    let sender = msg.audit[5];
+                    let drained_sender = self.rights.is_touch_target(source, sender)
+                        && crate::input::TouchDelivery::is_graphics_event(&msg, sender)
+                        && !queue.iter().any(|m| crate::input::TouchDelivery::is_graphics_event(m, sender));
                     if queue.is_empty() {
                         queues.remove(&source);
                     }
-                    msg
+                    (msg, drained_sender.then_some(sender))
                 };
+                if let Some(sender) = consumed_sender {
+                    self.rights.record_touch_consumed(source, sender, self.world.clock.elapsed());
+                }
                 self.rights.dispose_receive_rights(discarded.receive_rights.into_vec());
                 self.rights.notify_writable(source);
             }
@@ -1359,14 +1392,29 @@ impl Machine {
             }
         }
         self.rights.seq.insert(source, sequence.wrapping_add(1));
-        {
+        let consumed_sender = {
             let mut queues = self.rights.queues.borrow_mut();
+            let mut empty = false;
+            let mut consumed = None;
             if let Some(queue) = queues.get_mut(&source) {
-                queue.pop_front();
-                if queue.is_empty() {
-                    queues.remove(&source);
+                if let Some(msg) = queue.pop_front() {
+                    let sender = msg.audit[5];
+                    if self.rights.is_touch_target(source, sender)
+                        && crate::input::TouchDelivery::is_graphics_event(&msg, sender)
+                        && !queue.iter().any(|m| crate::input::TouchDelivery::is_graphics_event(m, sender))
+                    {
+                        consumed = Some(sender);
+                    }
                 }
+                empty = queue.is_empty();
             }
+            if empty {
+                queues.remove(&source);
+            }
+            consumed
+        };
+        if let Some(sender) = consumed_sender {
+            self.rights.record_touch_consumed(source, sender, self.world.clock.elapsed());
         }
         self.rights.notify_writable(source);
         self.usage.received = self.usage.received.wrapping_add(1);
@@ -1680,7 +1728,9 @@ impl Machine {
                 }
                 let pointer_event =
                     self.threads.touch_delivery.sent_device_event(&env, self.process.pid);
-                self.threads.touch_delivery.sent(dest,&env,self.process.pid);
+                if self.threads.touch_delivery.sent(dest,&env,self.process.pid) {
+                    self.rights.arm_touch_target(dest, self.process.pid);
+                }
                 let is_gsevent_forward = !pointer_event
                     && env.bytes.get(20..24) == Some(&123u32.to_le_bytes())
                     && env.bytes.get(24..28).is_some_and(|b| {
@@ -3688,6 +3738,124 @@ mod touch_tests {
             child_a.owns_pointer_target(&hint, 101, check_now),
             child_a.owns_boost_targets(&targets, 101)
         );
+    }
+
+    #[test]
+    fn touch_delivery_uses_recorded_consumption_time_across_idle_and_forwarding() {
+        let input = Input::default();
+        enqueue(&input, 1, 50., 430.);
+        enqueue(&input, 2, 120., 430.);
+        enqueue(&input, 3, 270., 430.);
+        enqueue(&input, 1, 140., 48.);
+        let mut queue = input.lock().unwrap();
+
+        let mut inputd = Ports::default();
+        let mut backboardd = inputd.forked(107);
+        let mut springboard = inputd.forked(131);
+        let bb_port = backboardd.alloc("receive");
+        let sb_port = springboard.alloc("receive");
+        let mut delivery = TouchDelivery::default();
+        let interval = Duration::from_micros(16_667);
+
+        // 1. Touch consumed at t=3ms; forwarded backboardd->SpringBoard event at t=500ms must NOT overwrite
+        //    inputd->backboardd consumption timestamp; new touch arriving after 2s idle is ready immediately!
+        let p_down = queue.pop_front().unwrap();
+        delivery.sampled(&p_down, Duration::ZERO);
+        send_graphics_event(&mut inputd, &mut delivery, bb_port, 120);
+        inputd.arm_touch_target(bb_port, 120);
+        inputd.queues.borrow_mut().get_mut(&bb_port).unwrap().pop_front();
+        backboardd.record_touch_consumed(bb_port, 120, Duration::from_millis(3));
+        // Unrelated forwarded graphics event on SpringBoard's port must not disturb bb_port tracking.
+        springboard.record_touch_consumed(sb_port, 107, Duration::from_millis(500));
+        assert_eq!(inputd.touch_consumed_at(bb_port, 120), Some(Duration::from_millis(3)));
+
+        let p_move = queue.pop_front().unwrap();
+        // Before consumption + 16,667 us (t=19ms < 19.667ms), post-consumption spacing STILL holds!
+        assert!(!delivery.ready(&p_move, Duration::from_millis(19), &inputd, 120));
+        // At t=3ms + 16,667 us (19.667ms), both send and post-consumption intervals are satisfied.
+        assert!(delivery.ready(&p_move, Duration::from_millis(3) + interval, &inputd, 120));
+
+        // 2. Late consumption at t=80ms: post-consumption spacing still holds from 80ms -> 96.667ms!
+        let t_move = Duration::from_millis(25);
+        delivery.sampled(&p_move, t_move);
+        send_graphics_event(&mut inputd, &mut delivery, bb_port, 120);
+        inputd.arm_touch_target(bb_port, 120);
+        let p_up = queue.pop_front().unwrap();
+        assert!(!delivery.ready(&p_up, Duration::from_millis(70), &inputd, 120));
+        inputd.queues.borrow_mut().get_mut(&bb_port).unwrap().pop_front();
+        backboardd.record_touch_consumed(bb_port, 120, Duration::from_millis(80));
+        assert!(!delivery.ready(&p_up, Duration::from_millis(96), &inputd, 120));
+        assert!(delivery.ready(&p_up, Duration::from_millis(80) + interval, &inputd, 120));
+
+        // 3. After finger-up consumed at t=105ms and a 10s idle gap, new tap at t=10_105ms is ready immediately!
+        let t_up = Duration::from_millis(100);
+        delivery.sampled(&p_up, t_up);
+        send_graphics_event(&mut inputd, &mut delivery, bb_port, 120);
+        inputd.arm_touch_target(bb_port, 120);
+        inputd.queues.borrow_mut().get_mut(&bb_port).unwrap().pop_front();
+        backboardd.record_touch_consumed(bb_port, 120, Duration::from_millis(105));
+        let p_next_gesture = queue.pop_front().unwrap();
+        assert!(
+            delivery.ready(&p_next_gesture, Duration::from_millis(10_105), &inputd, 120),
+            "new gesture after idle must not suffer spurious 16.667ms stall"
+        );
+    }
+
+    #[test]
+    fn receive_msg_records_touch_consumed_only_when_last_tracked_event_drains() -> anyhow::Result<()> {
+        use crate::{macho::map, pack::Pack};
+        use std::path::Path;
+
+        let mut inputd = Machine::empty(
+            Pack::empty(),
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("resources"),
+            "/inputd",
+            false,
+        )?;
+        map(&mut inputd.vm.cpu, 0x2000, 4096, 3)?;
+        inputd.fork_process()?;
+        let mut backboardd = inputd.siblings.pop().unwrap();
+        let bb_port = backboardd.rights.alloc("receive");
+        inputd.rights.names.insert(bb_port, "receive");
+
+        // Sample pointer event on inputd, then send TWO msgh_id=123 graphics events to backboardd.
+        let p_down = [1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let t_sample = inputd.world.clock.elapsed();
+        inputd.threads.touch_delivery.sampled(&p_down, t_sample);
+        // Simple Mach message: bits=0x13 (COPY_SEND), size=24, remote=bb_port, local=0, reserved=0, id=123.
+        inputd.put(0x2000, &words(&[0x13, 24, bb_port, 0, 0, 123]))?;
+        assert_eq!(inputd.mach_msg(0x2000, 1, 24, 0, 0, 0)?, 0);
+        assert_eq!(inputd.mach_msg(0x2000, 1, 24, 0, 0, 0)?, 0);
+        assert!(inputd.rights.is_touch_target(bb_port, inputd.process.pid));
+        assert_eq!(inputd.rights.touch_consumed_at(bb_port, inputd.process.pid), None);
+
+        // First receive_msg drains only 1 of 2 events -> still NOT drained, touch_consumed stays None!
+        assert_eq!(backboardd.receive_msg(0x2000, 128, bb_port, 0)?, Some(0));
+        assert_eq!(inputd.rights.touch_consumed_at(bb_port, inputd.process.pid), None);
+
+        // Second receive_msg drains the last tracked graphics event -> touch_consumed is recorded!
+        assert_eq!(backboardd.receive_msg(0x2000, 128, bb_port, 0)?, Some(0));
+        let recorded = inputd
+            .rights
+            .touch_consumed_at(bb_port, inputd.process.pid)
+            .expect("last receive_msg must record touch_consumed timestamp");
+        assert!(recorded >= t_sample);
+
+        // After idle gap >= 16,667 us past recorded consumption, next pointer event is ready immediately!
+        let p_next = [1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(!inputd.threads.touch_delivery.ready(
+            &p_next,
+            recorded + Duration::from_micros(16_666),
+            &inputd.rights,
+            inputd.process.pid,
+        ));
+        assert!(inputd.threads.touch_delivery.ready(
+            &p_next,
+            recorded + Duration::from_secs(1),
+            &inputd.rights,
+            inputd.process.pid,
+        ));
+        Ok(())
     }
 }
 

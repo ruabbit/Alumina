@@ -104,14 +104,16 @@ impl TouchDelivery {
             matches!(u32::from_le_bytes(field.try_into().unwrap()), 0x20bb9 | 10 | 11 | 1000 | 1001 | 1010 | 1011)
         })
     }
-    pub fn sent(&mut self, dest: u32, message: &Envelope, pid: u32) {
+    pub fn sent(&mut self, dest: u32, message: &Envelope, pid: u32) -> bool {
         if self.last_sample.is_some() && Self::is_graphics_event(message, pid) {
             self.destination = Some(dest);
             self.sent_since_sample = true;
             self.consumed.set(None);
+            return true;
         }
+        false
     }
-    fn is_graphics_event(message: &Envelope, pid: u32) -> bool {
+    pub(crate) fn is_graphics_event(message: &Envelope, pid: u32) -> bool {
         message.audit[5] == pid && message.bytes.get(20..24) == Some(&123u32.to_le_bytes())
     }
     pub fn ready(&self, packet: &[u8], now: Duration, rights: &Ports, pid: u32) -> bool {
@@ -125,11 +127,18 @@ impl TouchDelivery {
             }
             if self.sent_since_sample {
                 // The receiving run loop can drain many Mach messages before dispatching
-                // even one touch to UIKit. Space samples from consumption as well as send,
-                // allowing both intervals to overlap when drain is observed early.
+                // even one touch to UIKit. Space samples from actual consumption time
+                // (recorded when receive_msg drains the tracked graphics event) as well as
+                // send time, falling back to first-observed drain time when queues are
+                // popped directly without receive_msg.
                 let consumed = self.consumed.get().unwrap_or_else(|| {
-                    self.consumed.set(Some(now));
-                    now
+                    let observed = self
+                        .destination
+                        .and_then(|port| rights.touch_consumed_at(port, pid))
+                        .filter(|&at| at >= last && at <= now)
+                        .unwrap_or(now);
+                    self.consumed.set(Some(observed));
+                    observed
                 });
                 return age >= SAMPLE_INTERVAL && now.saturating_sub(consumed) >= SAMPLE_INTERVAL;
             }

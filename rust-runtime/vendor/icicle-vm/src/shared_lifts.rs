@@ -435,6 +435,12 @@ impl CachedGroup {
             };
             if let Some((f, from_fallback)) = entry {
                 self.native.set(Some(f));
+                // Precompiled NAT2 entries (primary & fallback) are already compiled with the
+                // optimizing backend (`speed` + `backtracking`) and reside in contiguous mmap
+                // storage; mark them Tier-1 so `shared_native()` installs them directly without
+                // triggering redundant runtime bincode materialization + Tier-1 recompilation.
+                self.tier1.set(true);
+                self.tier1_queued.set(true);
                 self.code.image_hits.set(self.code.image_hits.get() + 1);
                 if from_fallback {
                     self.code

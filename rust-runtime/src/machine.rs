@@ -4762,6 +4762,137 @@ mod tests {
     }
 
     #[test]
+    fn nat2_primary_and_fallback_entries_skip_redundant_tier1_recompilation() -> Result<()> {
+        // ARM loop at 0x1000:
+        //   0x1000: add r0, r0, #1    (0xe2800001)
+        //   0x1004: bx lr             (0xe12fff1e)
+        let code: [u32; 2] = [0xe280_0001, 0xe12f_ff1e];
+        let tmp_dir = std::env::temp_dir().join(format!("alumina-nat2-tier1-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir)?;
+        let ir_path = tmp_dir.join("opt.ir");
+        let nat_path = tmp_dir.join("opt.bin");
+
+        let mut builder = fixture()?;
+        builder.vm.use_optimizing_jit();
+        builder.vm.enable_jit = true;
+        builder.vm.jit_warmup = 0;
+        for (i, w) in code.iter().enumerate() {
+            builder.put(0x1000 + (i as u32) * 4, &w.to_le_bytes())?;
+        }
+        let identity = icicle_vm::NativeImage::identity(env!("ARMV7_COMPILER_BUILD"), &builder.vm.cpu);
+        builder.vm.share_text(0x1000..0x2000, &builder.world.lifts);
+        let prepared = builder
+            .world
+            .lifts
+            .prepare_owned(&mut builder.vm, 0x1000, 0, true)
+            .expect("prepare_owned");
+        let entry = prepared.into_compiled_entry().expect("compiled entry");
+        icicle_vm::SharedLifts::export_precompiled(None, None, vec![entry], &ir_path, &nat_path, identity)?;
+        let raw_ir = std::fs::read(&ir_path)?;
+        let raw_nat = std::fs::read(&nat_path)?;
+
+        let key = icicle_vm::cpu::lifter::BlockKey { vaddr: 0x1000, isa_mode: 0 };
+        for use_fallback in [false, true] {
+            let mut m = fixture()?;
+            m.vm.enable_jit = true;
+            m.vm.jit_warmup = 0;
+            for (i, w) in code.iter().enumerate() {
+                m.put(0x1000 + (i as u32) * 4, &w.to_le_bytes())?;
+            }
+            let archive = icicle_vm::LiftArchive::from_owned(raw_ir.clone()).expect("archive");
+            let image = icicle_vm::NativeImage::from_bytes(std::sync::Arc::from(raw_nat.clone()), identity)?
+                .expect("image");
+            if use_fallback {
+                m.world.lifts.add_fallback_cache(archive, Some(image));
+            } else {
+                m.world.lifts.use_archive(archive);
+                m.world.lifts.use_native_image(image);
+            }
+            m.world
+                .lifts
+                .start_async_compiler(m.template.clone(), Machine::cpu_config(true));
+            m.vm.share_text(0x1000..0x2000, &m.world.lifts);
+
+            m.vm.cpu.set_isa_mode(0);
+            m.vm.cpu.write_pc(0x1000);
+            set(&mut m.vm.cpu, 0, 0);
+            set(&mut m.vm.cpu, 14, 0x1000);
+            // Execute 60 iterations (well beyond TIER1_PROMOTE_HITS=12).
+            assert_eq!(m.vm.step(120), VmExit::InstructionLimit);
+            assert_eq!(reg(&m.vm.cpu, 0), 60, "fallback={use_fallback}: guest result");
+            assert_eq!(
+                m.vm.jit.entry_tier(key),
+                2,
+                "fallback={use_fallback}: NAT2 entry must install directly at final tier"
+            );
+            let (_, img_hits, _, sync_compiles) = m.world.lifts.stats();
+            assert!(img_hits >= 1, "fallback={use_fallback}: expected NAT2 image_hits >= 1");
+            assert_eq!(sync_compiles, 0, "fallback={use_fallback}: expected 0 sync compiles");
+            if use_fallback {
+                assert!(m.world.lifts.fallback_stats().3 >= 1, "expected fallback_native_hits >= 1");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            m.world.lifts.collect_async_compiled();
+            assert_eq!(
+                m.world.lifts.tier_stats().0,
+                0,
+                "fallback={use_fallback}: NAT2 entry must not trigger redundant Tier-1 recompilation"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn non_nat2_sync_compiled_block_still_promotes_to_tier1() -> Result<()> {
+        // Fresh shared-text ARM loop with no NAT2 image: sync-compiled at Tier-0 must still
+        // promote asynchronously to Tier-1 after TIER1_PROMOTE_HITS executions.
+        let code: [u32; 2] = [0xe280_0001, 0xe12f_ff1e];
+        let mut m = fixture()?;
+        m.vm.enable_jit = true;
+        m.vm.jit_warmup = 0;
+        for (i, w) in code.iter().enumerate() {
+            m.put(0x1000 + (i as u32) * 4, &w.to_le_bytes())?;
+        }
+        m.world
+            .lifts
+            .start_async_compiler(m.template.clone(), Machine::cpu_config(true));
+        m.vm.share_text(0x1000..0x2000, &m.world.lifts);
+
+        let key = icicle_vm::cpu::lifter::BlockKey { vaddr: 0x1000, isa_mode: 0 };
+        m.vm.cpu.set_isa_mode(0);
+        m.vm.cpu.write_pc(0x1000);
+        set(&mut m.vm.cpu, 0, 0);
+        set(&mut m.vm.cpu, 14, 0x1000);
+
+        // First 2 iterations: sync-compiled at Tier-0.
+        assert_eq!(m.vm.step(4), VmExit::InstructionLimit);
+        assert_eq!(reg(&m.vm.cpu, 0), 2);
+        assert_eq!(m.world.lifts.stats().3, 1, "expected 1 Tier-0 sync compile");
+        assert_eq!(m.vm.jit.entry_tier(key), 0, "non-NAT2 sync-compiled entry must start at tier 0");
+
+        // Run past TIER1_PROMOTE_HITS (12) to enqueue async Tier-1 compilation.
+        assert_eq!(m.vm.step(60), VmExit::InstructionLimit);
+        assert_eq!(reg(&m.vm.cpu, 0), 32);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while m.world.lifts.tier_stats().0 == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            m.world.lifts.collect_async_compiled();
+        }
+        assert!(
+            m.world.lifts.tier_stats().0 >= 1,
+            "non-NAT2 sync-compiled block must still promote to Tier-1"
+        );
+        // Next step applies the Tier-1 update and continues producing exact results.
+        assert_eq!(m.vm.step(10), VmExit::InstructionLimit);
+        assert_eq!(reg(&m.vm.cpu, 0), 37);
+        assert_eq!(m.vm.jit.entry_tier(key), 2, "upgraded block must reach final tier");
+        Ok(())
+    }
+
+    #[test]
     fn thumb_neon_scalar_vqrdmulh_uses_thumb_dm_register() -> Result<()> {
         // Exact Thumb-2 encodings from iOS 4.1 (8B118) ImageIO JPEG IDCT & ycc_rgb_convert:
         //   0xff94 0x4d41 -> vqrdmulh.s16 q2, q2, d1[0]  (Vn[2:0]=4, real Dm=d1)

@@ -31,6 +31,16 @@ pub struct AsyncLinkStats {
     pub max_batch_ns: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PcodeMemoryStats {
+    pub deferred_restores: u64,
+    pub deferred_non_nat2_restores: u64,
+    pub deferred_non_nat2_bytes: u64,
+    pub released_groups: u64,
+    pub released_cap_bytes: u64,
+    pub rematerializations: u64,
+}
+
 /// Lifted block groups (and native code compiled from them) for text that several VMs map at
 /// the same address.
 ///
@@ -257,6 +267,12 @@ struct SharedCode {
     async_batch_failed: Cell<usize>,
     async_batch_link_ns: Cell<u64>,
     async_batch_max_ns: Cell<u64>,
+    pcode_deferred_restores: Cell<u64>,
+    pcode_deferred_non_nat2_restores: Cell<u64>,
+    pcode_deferred_non_nat2_bytes: Cell<u64>,
+    pcode_released_groups: Cell<u64>,
+    pcode_released_cap_bytes: Cell<u64>,
+    pcode_rematerializations: Cell<u64>,
 }
 
 impl SharedCode {
@@ -537,35 +553,73 @@ fn same_exit(vm: &BlockExit, shared: &BlockExit, first: usize) -> bool {
 }
 
 impl CachedGroup {
+    /// Whether this cached group has a complete, recoverable shared P-code source
+    /// (`lazy_record` archive bytes or non-empty `self.blocks`).
+    pub(super) fn has_recoverable_pcode(&self) -> bool {
+        self.lazy_record.is_some()
+            || (!self.blocks.is_empty()
+                && self.blocks.iter().all(|b| !b.pcode.instructions.is_empty()))
+    }
+
+    /// Whether this cached group already has an executable native entry (either from a
+    /// precompiled NAT2 slot or an already-linked shared JIT function) AND a complete,
+    /// recoverable shared P-code source.
+    pub(super) fn can_defer_pcode(&self) -> bool {
+        (self.native_slot.is_some() || self.native.get().is_some()) && self.has_recoverable_pcode()
+    }
+
+    pub(super) fn record_local_pcode_release(&self, cap_bytes: u64) {
+        self.code
+            .pcode_released_groups
+            .set(self.code.pcode_released_groups.get() + 1);
+        self.code
+            .pcode_released_cap_bytes
+            .set(self.code.pcode_released_cap_bytes.get().saturating_add(cap_bytes));
+    }
+
     /// Materialize full P-code instructions into `table.blocks[first..first + len]` if
     /// this group was restored lazily without P-code instructions.
-    pub(super) fn materialize_into(&self, table: &mut BlockTable, first: usize) {
+    ///
+    /// Returns `true` iff materialization succeeded (note: legitimately empty blocks such as
+    /// pure-jump `B.W` or empty internal join blocks may still have empty `pcode.instructions`
+    /// even when the full source is valid).
+    pub(super) fn materialize_into(&self, table: &mut BlockTable, first: usize) -> bool {
         let len = self.blocks.len();
         let Some(dst_blocks) = table.blocks.get_mut(first..first + len) else {
-            return;
+            return false;
         };
-        if dst_blocks.iter().all(|b| !b.pcode.instructions.is_empty()) {
-            return;
-        }
+        let mut materialized_any = false;
         if let Some((ref raw, start, end)) = self.lazy_record {
             let mut cache = self.materialized.borrow_mut();
             let full = cache.get_or_insert_with(|| {
                 archive::decode_full_blocks(&raw[start..end]).unwrap_or_default()
             });
-            if full.len() == len {
-                for (dst, src) in dst_blocks.iter_mut().zip(full.iter()) {
-                    if dst.pcode.instructions.is_empty() {
-                        dst.pcode = src.pcode.clone();
-                    }
+            if full.len() != len {
+                return false;
+            }
+            for (dst, src) in dst_blocks.iter_mut().zip(full.iter()) {
+                if dst.pcode.instructions.is_empty() && !src.pcode.instructions.is_empty() {
+                    dst.pcode = src.pcode.clone();
+                    materialized_any = true;
                 }
             }
         } else {
+            if !self.has_recoverable_pcode() {
+                return false;
+            }
             for (dst, src) in dst_blocks.iter_mut().zip(self.blocks.iter()) {
-                if dst.pcode.instructions.is_empty() {
+                if dst.pcode.instructions.is_empty() && !src.pcode.instructions.is_empty() {
                     dst.pcode = src.pcode.clone();
+                    materialized_any = true;
                 }
             }
         }
+        if materialized_any {
+            self.code
+                .pcode_rematerializations
+                .set(self.code.pcode_rematerializations.get() + 1);
+        }
+        true
     }
 
     pub(super) fn materialize_full_blocks(&self) -> Vec<Block> {
@@ -592,24 +646,56 @@ impl CachedGroup {
     /// Whether `blocks`, a group in a VM whose first block has id `first`, would be translated to
     /// the same code as this group. This covers everything the JIT reads from a block, so native
     /// code is never reused for a group that was patched after it was lifted.
-    fn matches(&self, blocks: &[Block], first: usize) -> bool {
-        blocks.len() == self.blocks.len()
-            && blocks.iter().zip(&self.blocks).all(|(vm, shared)| {
-                vm.breakpoints == 0
-                    && vm.entry == shared.entry
-                    && vm.start == shared.start
-                    && vm.end == shared.end
-                    && vm.num_instructions == shared.num_instructions
-                    && (vm.pcode.instructions == shared.pcode.instructions
-                        || (self.lazy_record.is_some() && shared.pcode.instructions.is_empty()))
-                    && same_exit(&vm.exit, &shared.exit, first)
-            })
+    ///
+    /// For `lazy_record` groups whose metadata `self.blocks` have empty `pcode.instructions`, this
+    /// decodes and compares against the full archived P-code instruction-by-instruction rather
+    /// than skipping comparison.
+    pub(super) fn matches(&self, blocks: &[Block], first: usize) -> bool {
+        if blocks.len() != self.blocks.len() {
+            return false;
+        }
+        let need_lazy = self.lazy_record.is_some()
+            && self.blocks.iter().any(|b| b.pcode.instructions.is_empty());
+        let mat_guard = if need_lazy {
+            let (raw, start, end) = self.lazy_record.as_ref().unwrap();
+            let mut cache = self.materialized.borrow_mut();
+            cache.get_or_insert_with(|| {
+                archive::decode_full_blocks(&raw[*start..*end]).unwrap_or_default()
+            });
+            drop(cache);
+            Some(self.materialized.borrow())
+        } else {
+            None
+        };
+        let shared_blocks: &[Block] = if let Some(ref guard) = mat_guard {
+            let Some(full) = guard.as_deref().filter(|b| b.len() == self.blocks.len()) else {
+                return false;
+            };
+            full
+        } else {
+            &self.blocks
+        };
+        blocks.iter().zip(shared_blocks).all(|(vm, shared)| {
+            vm.breakpoints == 0
+                && vm.entry == shared.entry
+                && vm.start == shared.start
+                && vm.end == shared.end
+                && vm.num_instructions == shared.num_instructions
+                && vm.pcode.instructions == shared.pcode.instructions
+                && same_exit(&vm.exit, &shared.exit, first)
+        })
     }
 
-    /// Returns native code for `blocks` if they still match this group. The code must be called
-    /// with a block-id base of `first`. Unless `compile` is set, only code that has already been
-    /// compiled (by any VM) is returned.
-    fn matches_fast(&self, blocks: &[Block], first: usize) -> bool {
+    /// Fast structural check for deferred groups (`pcode_deferred == true`).
+    ///
+    /// Empty local `vm.pcode.instructions` is accepted ONLY when `pcode_deferred` is explicitly
+    /// tracked by the VM (set solely on unmodified deferred restore or post-equivalence release)
+    /// AND `self.can_defer_pcode()` holds. When `pcode_deferred == false`, stripped `lazy_record`
+    /// metadata or empty local IR is strictly rejected (no `0 == 0` bypass).
+    fn matches_fast(&self, blocks: &[Block], first: usize, pcode_deferred: bool) -> bool {
+        if !pcode_deferred && self.lazy_record.is_some() {
+            return false;
+        }
         blocks.len() == self.blocks.len()
             && blocks.iter().zip(&self.blocks).all(|(vm, shared)| {
                 vm.breakpoints == 0
@@ -617,8 +703,13 @@ impl CachedGroup {
                     && vm.start == shared.start
                     && vm.end == shared.end
                     && vm.num_instructions == shared.num_instructions
-                    && (vm.pcode.instructions.len() == shared.pcode.instructions.len()
-                        || (vm.pcode.instructions.is_empty() && self.native_slot.is_some()))
+                    && if pcode_deferred {
+                        vm.pcode.instructions.is_empty() && self.can_defer_pcode()
+                    } else {
+                        !vm.pcode.instructions.is_empty()
+                            && !shared.pcode.instructions.is_empty()
+                            && vm.pcode.instructions.len() == shared.pcode.instructions.len()
+                    }
                     && same_exit(&vm.exit, &shared.exit, first)
             })
     }
@@ -636,6 +727,7 @@ impl CachedGroup {
         first: usize,
         compile: bool,
         fast_match: bool,
+        pcode_deferred: bool,
     ) -> Option<icicle_jit::JitFunction> {
         let ready = self.native.get();
         if ready.is_none()
@@ -647,8 +739,12 @@ impl CachedGroup {
         {
             return None;
         }
-        let matched = if fast_match {
-            self.matches_fast(blocks, first)
+        // Use O(1) `matches_fast` only when the VM explicitly tracks unmodified deferred P-code.
+        // Whenever local P-code is present (`!pcode_deferred`), verify full instruction-by-instruction
+        // equivalence via `matches()` before installing shared native so same-length local edits can
+        // never be masked by stale native or overwritten by post-install release.
+        let matched = if fast_match && pcode_deferred {
+            self.matches_fast(blocks, first, true)
         } else {
             self.matches(blocks, first)
         };
@@ -903,6 +999,16 @@ impl SharedLifts {
             pending: self.0.code.pending_async.borrow().len(),
             total_ns: self.0.code.async_batch_link_ns.get(),
             max_batch_ns: self.0.code.async_batch_max_ns.get(),
+        }
+    }
+    pub fn pcode_memory_stats(&self) -> PcodeMemoryStats {
+        PcodeMemoryStats {
+            deferred_restores: self.0.code.pcode_deferred_restores.get(),
+            deferred_non_nat2_restores: self.0.code.pcode_deferred_non_nat2_restores.get(),
+            deferred_non_nat2_bytes: self.0.code.pcode_deferred_non_nat2_bytes.get(),
+            released_groups: self.0.code.pcode_released_groups.get(),
+            released_cap_bytes: self.0.code.pcode_released_cap_bytes.get(),
+            rematerializations: self.0.code.pcode_rematerializations.get(),
         }
     }
     pub fn stats(&self) -> (usize, usize, usize, usize) {
@@ -1192,7 +1298,7 @@ impl SharedLifts {
         addr: u64,
         context: u64,
         lazy_pcode: bool,
-    ) -> Option<(BlockGroup, Rc<CachedGroup>)> {
+    ) -> Option<(BlockGroup, Rc<CachedGroup>, bool)> {
         let key = (addr, context);
         let mut groups = self.0.groups.borrow_mut();
         let mut cached = if let Some(versions) = groups.get(&key) {
@@ -1289,8 +1395,30 @@ impl SharedLifts {
         let len = cached.source.len();
         let start = table.blocks.len();
         table.blocks.reserve(cached.blocks.len());
-        let defer_pcode = lazy_pcode && cached.native_slot.is_some();
+        let defer_pcode = lazy_pcode && cached.can_defer_pcode();
         if defer_pcode {
+            self.0
+                .code
+                .pcode_deferred_restores
+                .set(self.0.code.pcode_deferred_restores.get() + 1);
+            if cached.native_slot.is_none() {
+                let avoided_bytes: u64 = cached
+                    .blocks
+                    .iter()
+                    .map(|b| (b.pcode.instructions.len() * std::mem::size_of::<pcode::Instruction>()) as u64)
+                    .sum();
+                self.0
+                    .code
+                    .pcode_deferred_non_nat2_restores
+                    .set(self.0.code.pcode_deferred_non_nat2_restores.get() + 1);
+                self.0.code.pcode_deferred_non_nat2_bytes.set(
+                    self.0
+                        .code
+                        .pcode_deferred_non_nat2_bytes
+                        .get()
+                        .saturating_add(avoided_bytes),
+                );
+            }
             for src in &cached.blocks {
                 let mut exit = src.exit;
                 map_internal_targets(&mut exit, |id| start + id);
@@ -1313,8 +1441,9 @@ impl SharedLifts {
                 map_internal_targets(&mut block.exit, |id| start + id);
                 table.blocks.push(block);
             }
-            if cached.lazy_record.is_some() {
-                cached.materialize_into(table, start);
+            if cached.lazy_record.is_some() && !cached.materialize_into(table, start) {
+                table.blocks.truncate(start);
+                return None;
             }
         }
         if !cached.disassembly.is_empty() {
@@ -1325,7 +1454,7 @@ impl SharedLifts {
             start: addr,
             end: addr + len as u64,
         };
-        Some((group, cached))
+        Some((group, cached, defer_pcode))
     }
     pub(super) fn save(
         &self,
@@ -1751,5 +1880,295 @@ mod tests {
             assert!(!s.async_link_queued.get(), "stale entry must have async_link_queued cleared");
         }
         assert!(batches >= 5);
+    }
+
+    #[test]
+    fn opt14_can_defer_pcode_requires_native_and_recoverable_ir_and_matches_fast_never_masks() {
+        let code = Rc::new(SharedCode::default());
+        let mut blk = Block {
+            entry: Some(BlockKey { vaddr: 0x1000, isa_mode: 0 }),
+            start: 0x1000,
+            end: 0x1004,
+            context: 0,
+            num_instructions: 1,
+            breakpoints: 0,
+            exit: BlockExit::Return { target: pcode::Value::Const(0, 4) },
+            pcode: pcode::Block::new(),
+        };
+        blk.pcode.push((pcode::Op::InstructionMarker, (0x1000u64, 4u64)));
+        blk.pcode.push((pcode::VarNode::NONE, pcode::Op::Copy, pcode::Value::Const(1, 4)));
+
+        // Group with complete IR but NO native entry yet -> cannot defer.
+        let g = Rc::new(CachedGroup {
+            native_slot: None,
+            source: vec![0x01, 0x00, 0x80, 0xe2],
+            blocks: vec![blk.clone()],
+            lazy_record: None,
+            materialized: RefCell::new(None),
+            disassembly: Vec::new(),
+            code: code.clone(),
+            native: Cell::new(None),
+            prepared: RefCell::new(None),
+            saved_native: RefCell::new(None),
+            async_queued: Cell::new(true),
+            async_link_queued: Cell::new(true),
+            async_linked_unconsumed: Cell::new(false),
+            native_persisted: Cell::new(false),
+            compile_failed: Cell::new(false),
+            tier1: Cell::new(false),
+            tier1_queued: Cell::new(true),
+        });
+        assert!(g.has_recoverable_pcode());
+        assert!(!g.can_defer_pcode(), "queued/unlinked group must NOT defer pcode");
+
+        // Native link failure (`None`) leaves native=None -> still cannot defer.
+        code.apply_async_batch_results(vec![(g.clone(), None)], vec![None], false);
+        assert!(!g.can_defer_pcode(), "link-failed group must NOT defer pcode");
+
+        // Once native entry is actually installed -> can_defer_pcode becomes true.
+        g.native.set(Some(dummy_fn_a));
+        assert!(g.can_defer_pcode());
+
+        // Emptied local block MUST be rejected if pcode_deferred == false (anti-masking!).
+        let mut emptied_local = blk.clone();
+        emptied_local.pcode.instructions.clear();
+        assert!(
+            !g.matches_fast(&[emptied_local.clone()], 0, false),
+            "matches_fast must reject emptied local IR when pcode_deferred is false"
+        );
+        // Accepted ONLY when pcode_deferred == true AND breakpoints == 0.
+        assert!(g.matches_fast(&[emptied_local.clone()], 0, true));
+
+        // Breakpoint set on local block must ALWAYS reject even if pcode_deferred == true.
+        let mut bp_local = emptied_local;
+        bp_local.breakpoints = 1;
+        assert!(!g.matches_fast(&[bp_local], 0, true));
+
+        // Group with empty shared blocks and no lazy_record -> NOT recoverable -> cannot defer!
+        let mut empty_shared = blk;
+        empty_shared.pcode.instructions.clear();
+        let unrecoverable = Rc::new(CachedGroup {
+            native_slot: None,
+            source: vec![0x01, 0x00, 0x80, 0xe2],
+            blocks: vec![empty_shared],
+            lazy_record: None,
+            materialized: RefCell::new(None),
+            disassembly: Vec::new(),
+            code,
+            native: Cell::new(Some(dummy_fn_a)),
+            prepared: RefCell::new(None),
+            saved_native: RefCell::new(None),
+            async_queued: Cell::new(false),
+            async_link_queued: Cell::new(false),
+            async_linked_unconsumed: Cell::new(false),
+            native_persisted: Cell::new(false),
+            compile_failed: Cell::new(false),
+            tier1: Cell::new(true),
+            tier1_queued: Cell::new(true),
+        });
+        assert!(!unrecoverable.has_recoverable_pcode());
+        assert!(!unrecoverable.can_defer_pcode());
+    }
+
+    #[test]
+    fn opt14_counterexample_lazy_zero_len_loophole_and_same_len_matches() {
+        let code = Rc::new(SharedCode::default());
+        let mut full_blk = Block {
+            entry: Some(BlockKey { vaddr: 0x1000, isa_mode: 0 }),
+            start: 0x1000,
+            end: 0x1004,
+            context: 0,
+            num_instructions: 1,
+            breakpoints: 0,
+            exit: BlockExit::Return { target: pcode::Value::Const(0, 4) },
+            pcode: pcode::Block::new(),
+        };
+        full_blk.pcode.push((pcode::Op::InstructionMarker, (0x1000u64, 4u64)));
+        full_blk.pcode.push((pcode::VarNode::NONE, pcode::Op::Copy, pcode::Value::Const(1, 4)));
+
+        // Metadata-only block representing a lazy_record (NAT2) group whose `self.blocks` has empty pcode.
+        let mut meta_blk = full_blk.clone();
+        meta_blk.pcode.instructions.clear();
+
+        let dummy_raw: Arc<[u8]> = Arc::from(vec![0u8; 8]);
+        let lazy_group = Rc::new(CachedGroup {
+            native_slot: Some(NativeSlot::Primary(0)),
+            source: vec![0x01, 0x00, 0x80, 0xe2],
+            blocks: vec![meta_blk.clone()],
+            lazy_record: Some((dummy_raw, 0, 8)),
+            materialized: RefCell::new(Some(vec![full_blk.clone()])),
+            disassembly: Vec::new(),
+            code: code.clone(),
+            native: Cell::new(Some(dummy_fn_a)),
+            prepared: RefCell::new(None),
+            saved_native: RefCell::new(None),
+            async_queued: Cell::new(false),
+            async_link_queued: Cell::new(false),
+            async_linked_unconsumed: Cell::new(false),
+            native_persisted: Cell::new(true),
+            compile_failed: Cell::new(false),
+            tier1: Cell::new(true),
+            tier1_queued: Cell::new(true),
+        });
+
+        // (A) Empty local block MUST be rejected when `pcode_deferred == false` even though
+        //     `lazy_group.blocks[0].pcode.instructions` is also empty (0 == 0 loophole).
+        assert!(
+            !lazy_group.matches_fast(&[meta_blk.clone()], 0, false),
+            "matches_fast must NOT bypass pcode_deferred via 0==0 when lazy_record metadata pcode is empty"
+        );
+        assert!(lazy_group.matches_fast(&[meta_blk.clone()], 0, true));
+
+        // (B) Same-length instruction replacement in a materialized local block MUST be rejected
+        //     by `matches()` even when `lazy_record.is_some()` and `self.blocks` has empty pcode.
+        let mut modified_same_len = full_blk.clone();
+        modified_same_len.pcode.instructions[1] =
+            (pcode::VarNode::NONE, pcode::Op::Copy, pcode::Value::Const(99, 4)).into();
+        assert_eq!(
+            modified_same_len.pcode.instructions.len(),
+            full_blk.pcode.instructions.len()
+        );
+        assert!(
+            lazy_group.matches(&[full_blk.clone()], 0),
+            "unmodified materialized block must still match lazy_record"
+        );
+        assert!(
+            !lazy_group.matches(&[modified_same_len], 0),
+            "matches() must NOT skip instruction comparison on lazy_record and mask same-length edits"
+        );
+
+        // (C) Corrupt lazy_record decode failure must return false and leave local table empty.
+        let corrupt_raw: Arc<[u8]> = Arc::from(vec![0xffu8, 0x00, 0xde, 0xad]);
+        let corrupt_lazy = Rc::new(CachedGroup {
+            native_slot: Some(NativeSlot::Primary(0)),
+            source: vec![0x01, 0x00, 0x80, 0xe2],
+            blocks: vec![meta_blk.clone()],
+            lazy_record: Some((corrupt_raw, 0, 4)),
+            materialized: RefCell::new(None),
+            disassembly: Vec::new(),
+            code,
+            native: Cell::new(Some(dummy_fn_a)),
+            prepared: RefCell::new(None),
+            saved_native: RefCell::new(None),
+            async_queued: Cell::new(false),
+            async_link_queued: Cell::new(false),
+            async_linked_unconsumed: Cell::new(false),
+            native_persisted: Cell::new(true),
+            compile_failed: Cell::new(false),
+            tier1: Cell::new(true),
+            tier1_queued: Cell::new(true),
+        });
+        let mut table = BlockTable::default();
+        table.blocks.push(meta_blk);
+        assert!(!corrupt_lazy.materialize_into(&mut table, 0));
+        assert!(table.blocks[0].pcode.instructions.is_empty());
+    }
+
+    #[test]
+    fn opt14_counterexample_ensure_block_pcode_materialize_fail_preserves_deferred_and_aborts() {
+        let mut config = icicle_cpu::Config {
+            triple: "armv7-none".parse().unwrap(),
+            enable_jit: false,
+            shadow_stack: icicle_cpu::ShadowStackState::Disabled,
+            ..icicle_cpu::Config::default()
+        };
+        let res_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("resources");
+        config.enable_jit = false;
+        let mut vm = crate::build_with_path(&config, &res_dir).expect("build armv7 vm");
+        vm.cpu.mem.map_memory_len(
+            0x1000,
+            0x1000,
+            icicle_cpu::mem::Mapping {
+                perm: icicle_cpu::mem::perm::READ | icicle_cpu::mem::perm::EXEC,
+                value: 0,
+            },
+        );
+        let key = BlockKey { vaddr: 0x1000, isa_mode: 0 };
+        let empty_blk = Block {
+            entry: Some(key),
+            start: 0x1000,
+            end: 0x1004,
+            context: 0,
+            num_instructions: 1,
+            breakpoints: 0,
+            exit: BlockExit::Return { target: pcode::Value::Const(0x1004, 4) },
+            pcode: pcode::Block::new(),
+        };
+        let corrupt_raw: Arc<[u8]> = Arc::from(vec![0xffu8, 0x00, 0xde, 0xad]);
+        let corrupt_lazy = Rc::new(CachedGroup {
+            native_slot: Some(NativeSlot::Primary(0)),
+            source: vec![0x01, 0x00, 0x80, 0xe2],
+            blocks: vec![empty_blk.clone()],
+            lazy_record: Some((corrupt_raw, 0, 4)),
+            materialized: RefCell::new(None),
+            disassembly: Vec::new(),
+            code: Rc::new(SharedCode::default()),
+            native: Cell::new(Some(dummy_fn_a)),
+            prepared: RefCell::new(None),
+            saved_native: RefCell::new(None),
+            async_queued: Cell::new(false),
+            async_link_queued: Cell::new(false),
+            async_linked_unconsumed: Cell::new(false),
+            native_persisted: Cell::new(true),
+            compile_failed: Cell::new(false),
+            tier1: Cell::new(true),
+            tier1_queued: Cell::new(true),
+        });
+        vm.code.blocks.push(empty_blk);
+        vm.code.map.insert(key, BlockGroup { blocks: (0, 1), start: 0x1000, end: 0x1004 });
+        vm.shared_groups.insert(
+            0,
+            crate::SharedGroupEntry { cached: corrupt_lazy, pcode_deferred: true },
+        );
+
+        // Calling ensure_block_pcode on a corrupt lazy_record MUST return false and NOT clear `pcode_deferred`.
+        assert!(
+            !vm.ensure_block_pcode(0),
+            "ensure_block_pcode must return false when materialize_into fails"
+        );
+        assert!(
+            vm.shared_groups[&0].pcode_deferred,
+            "ensure_block_pcode must NOT clear pcode_deferred when materialize_into fails"
+        );
+        assert!(vm.code.blocks[0].pcode.instructions.is_empty());
+
+        // Attempting interpreter execution MUST abort with CorruptedBlockMap instead of silently
+        // executing empty IR.
+        vm.cpu.set_isa_mode(0);
+        vm.cpu.write_pc(0x1000);
+        vm.cpu.block_id = 0;
+        vm.cpu.block_offset = 0;
+        let exit = vm.step(1);
+        assert_eq!(
+            exit,
+            icicle_cpu::VmExit::UnhandledException((
+                icicle_cpu::ExceptionCode::InternalError,
+                icicle_cpu::InternalError::CorruptedBlockMap as u64,
+            )),
+            "interpreter must NOT silently execute empty IR when materialize_into fails (got {exit:?})"
+        );
+
+        // Contrast: a legitimately empty non-deferred block (e.g., pure-jump Thumb-2 `B.W` or empty
+        // internal join block) MUST return `true` from `ensure_block_pcode` and NOT raise
+        // `CorruptedBlockMap`.
+        let key2 = BlockKey { vaddr: 0x1004, isa_mode: 0 };
+        let legit_empty = Block {
+            entry: Some(key2),
+            start: 0x1004,
+            end: 0x1008,
+            context: 0,
+            num_instructions: 1,
+            breakpoints: 0,
+            exit: BlockExit::Jump { target: Target::External(pcode::Value::Const(0x1008, 4)) },
+            pcode: pcode::Block::new(),
+        };
+        vm.code.blocks.push(legit_empty);
+        vm.code.map.insert(key2, BlockGroup { blocks: (1, 2), start: 0x1004, end: 0x1008 });
+        assert!(
+            vm.ensure_block_pcode(1),
+            "legitimately empty non-deferred block (e.g. pure B.W jump) must succeed ensure_block_pcode"
+        );
     }
 }

@@ -317,7 +317,7 @@ pub mod diag_hotspots {
     }
 }
 
-pub use shared_lifts::{AsyncLinkStats,CompiledCacheEntry,LiftArchive,PreparedLift,SharedLifts};
+pub use shared_lifts::{AsyncLinkStats,CompiledCacheEntry,LiftArchive,PcodeMemoryStats,PreparedLift,SharedLifts};
 pub mod debug;
 pub mod elf_dump;
 pub mod env;
@@ -369,6 +369,11 @@ pub fn superblock_enabled() -> bool {
     })
 }
 
+struct SharedGroupEntry {
+    cached: Rc<shared_lifts::CachedGroup>,
+    pcode_deferred: bool,
+}
+
 pub struct Vm {
     vm_id: u64,
     code_generation: u64,
@@ -397,7 +402,7 @@ pub struct Vm {
     shared_lifts_disabled: bool,
     /// The cached group behind each block group (keyed by first block id) that was restored
     /// from, or saved to, the shared cache. Lets the JIT reuse native code across VMs.
-    shared_groups: std::collections::BTreeMap<usize, Rc<shared_lifts::CachedGroup>>,
+    shared_groups: std::collections::BTreeMap<usize, SharedGroupEntry>,
     /// Number of block groups taken from the shared cache instead of being lifted.
     pub shared_lift_reuses: u64,
     /// Number of block groups that reused native code compiled by another VM.
@@ -834,8 +839,11 @@ impl Vm {
             print_interpreter_enter(self, block_id, offset);
         }
         self.cpu.block_offset = 0;
-        if self.code.blocks.get(block_id as usize).is_some_and(|b| b.pcode.instructions.is_empty()) {
-            self.ensure_block_pcode(block_id as usize);
+        if self.code.blocks.get(block_id as usize).is_some_and(|b| b.pcode.instructions.is_empty())
+            && !self.ensure_block_pcode(block_id as usize)
+        {
+            self.corrupted_block_map(block_id);
+            return;
         }
         let Some(mut block) = self.code.blocks.get(block_id as usize)
         else {
@@ -946,8 +954,10 @@ impl Vm {
                 }
             }
 
-            if self.code.blocks.get(block_id as usize).is_some_and(|b| b.pcode.instructions.is_empty()) {
-                self.ensure_block_pcode(block_id as usize);
+            if self.code.blocks.get(block_id as usize).is_some_and(|b| b.pcode.instructions.is_empty())
+                && !self.ensure_block_pcode(block_id as usize)
+            {
+                return self.corrupted_block_map(block_id);
             }
             block = match self.code.blocks.get(block_id as usize) {
                 Some(block) => block,
@@ -1040,8 +1050,8 @@ impl Vm {
         let next_tier = if superblock_enabled() { 1 } else { 2 };
         lifts.drain_tier1_updates(&mut self.tier1_cursor, |key, cached, func| {
             if let Some(group) = self.code.map.get(&key)
-                && let Some(local_cached) = self.shared_groups.get(&group.blocks.0)
-                && Rc::ptr_eq(local_cached, cached)
+                && let Some(local_entry) = self.shared_groups.get(&group.blocks.0)
+                && Rc::ptr_eq(&local_entry.cached, cached)
                 && let Ok(base) = u32::try_from(group.blocks.0)
             {
                 self.jit.upgrade_shared_entry(key, func, base, next_tier);
@@ -1080,21 +1090,28 @@ impl Vm {
             let Some(group) = self.code.map.get(&key) else {
                 return;
             };
-            let Some(cached) = self.shared_groups.get(&group.blocks.0) else {
+            let Some(entry) = self.shared_groups.get(&group.blocks.0) else {
                 return;
             };
             let Some(&ctx) = self.cpu.arch.isa_mode_context.get(key.isa_mode as usize) else {
                 return;
             };
-            if cached.is_tier1() {
-                if let Some(func) = cached.native(&self.cpu, &self.code.blocks[group.range()], group.blocks.0, false, true)
+            if entry.cached.is_tier1() {
+                if let Some(func) = entry.cached.native(
+                    &self.cpu,
+                    &self.code.blocks[group.range()],
+                    group.blocks.0,
+                    false,
+                    true,
+                    entry.pcode_deferred,
+                )
                     && let Ok(base) = u32::try_from(group.blocks.0)
                 {
                     let next_tier = if superblock_enabled() { 1 } else { 2 };
                     self.jit.upgrade_shared_entry(key, func, base, next_tier);
                 }
             } else {
-                lifts.enqueue_tier1(key, ctx, cached);
+                lifts.enqueue_tier1(key, ctx, &entry.cached);
             }
         } else if target_tier == 2 && superblock_enabled() {
             self.enqueue_superblock_for(key);
@@ -1195,7 +1212,9 @@ impl Vm {
         for (entry_key, group) in &ordered_groups {
             entries.push(*entry_key);
             for id in group.range() {
-                self.ensure_block_pcode(id);
+                if !self.ensure_block_pcode(id) {
+                    return;
+                }
                 block_ids.push(id);
                 blocks.push((id, self.code.blocks[id].clone()));
             }
@@ -1216,19 +1235,33 @@ impl Vm {
     }
 
     #[cold]
-    pub fn ensure_block_pcode(&mut self, block_id: usize) {
-        if self
+    pub fn ensure_block_pcode(&mut self, block_id: usize) -> bool {
+        if self.code.blocks.get(block_id).is_none() {
+            return false;
+        }
+        if let Some((&first, entry)) = self.shared_groups.range_mut(..=block_id).next_back() {
+            if block_id < first + entry.cached.block_count() && entry.pcode_deferred {
+                if !entry.cached.materialize_into(&mut self.code, first) {
+                    return false;
+                }
+                entry.pcode_deferred = false;
+            }
+        }
+        true
+    }
+
+    #[cold]
+    fn ensure_pcode_overlapping_addr(&mut self, addr: u64) {
+        let ids: Vec<usize> = self
             .code
             .blocks
-            .get(block_id)
-            .is_none_or(|b| !b.pcode.instructions.is_empty())
-        {
-            return;
-        }
-        if let Some((&first, cached)) = self.shared_groups.range(..=block_id).next_back() {
-            if block_id < first + cached.block_count() {
-                cached.materialize_into(&mut self.code, first);
-            }
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.start <= addr && addr < b.end && b.pcode.instructions.is_empty())
+            .map(|(id, _)| id)
+            .collect();
+        for id in ids {
+            self.ensure_block_pcode(id);
         }
     }
 
@@ -1236,10 +1269,12 @@ impl Vm {
     fn jit_exit_before_end_of_block(&mut self) {
         // Since we exited before we reached the end of a block, we need to check how many
         // instructions we executed in the block to adjust the consumed fuel.
-        self.ensure_block_pcode(self.cpu.block_id as usize);
+        if !self.ensure_block_pcode(self.cpu.block_id as usize) {
+            return self.corrupted_block_map(self.cpu.block_id);
+        }
         let block = match self.code.blocks.get(self.cpu.block_id as usize) {
-            Some(block) => block,
-            None => return self.corrupted_block_map(self.cpu.block_id),
+            Some(block) if (self.cpu.block_offset as usize) <= block.pcode.instructions.len() => block,
+            _ => return self.corrupted_block_map(self.cpu.block_id),
         };
         let executed_instructions =
             count_instructions(&block.pcode.instructions[..self.cpu.block_offset as usize]);
@@ -1331,16 +1366,18 @@ impl Vm {
         }
         let from_shared_cache = restored.is_some();
         let (group, shared_group) = match restored {
-            Some((group, cached)) => {
+            Some((group, cached, pcode_deferred)) => {
                 self.shared_lift_reuses += 1;
-                (group, Some(cached))
+                (group, Some((cached, pcode_deferred)))
             }
             None => {
                 let t_lift = Some(std::time::Instant::now());
                 let mut ctx = lifter::Context::new(&mut *self.cpu, &mut self.code, key);
                 let group = self.lifter.lift_block(&mut ctx)?;
                 let saved = shared.and_then(|((region_end, cache), context)| {
-                    cache.save(&mut self.cpu, &self.code, key, context, group, region_end)
+                    cache
+                        .save(&mut self.cpu, &self.code, key, context, group, region_end)
+                        .map(|c| (c, false))
                 });
                 if let Some(t) = t_lift {
                     let ns = t.elapsed().as_nanos() as u64;
@@ -1351,8 +1388,14 @@ impl Vm {
             }
         };
         // Injectors may rewrite the group below, after which it no longer is the cached one.
-        if let Some(cached) = shared_group.filter(|_| self.injectors.is_empty()) {
-            self.shared_groups.insert(group.blocks.0, cached);
+        if let Some((cached, pcode_deferred)) = shared_group.filter(|_| self.injectors.is_empty()) {
+            self.shared_groups.insert(
+                group.blocks.0,
+                SharedGroupEntry {
+                    cached,
+                    pcode_deferred,
+                },
+            );
         }
 
         // Add breakpoints to the lifted code.
@@ -1559,7 +1602,9 @@ impl Vm {
             return found;
         }
 
-        self.ensure_block_pcode(group.blocks.0);
+        if !group.range().all(|id| self.ensure_block_pcode(id)) {
+            return stub(icicle_jit::runtime::jit_compilation_error);
+        }
         let blocks = group.range().collect::<Vec<_>>();
         let target = icicle_jit::CompilationTarget::new(&self.code.blocks, &blocks);
         if let Err(e) = self.jit.compile(&target) {
@@ -1592,9 +1637,19 @@ impl Vm {
     ) -> Option<(icicle_jit::JitFunction, u64)> {
         let first = group.blocks.0;
         let base = u32::try_from(first).ok()?;
-        let cached = self.shared_groups.get(&first)?;
+        let (cached, pcode_deferred) = {
+            let entry = self.shared_groups.get(&first)?;
+            (entry.cached.clone(), entry.pcode_deferred)
+        };
         let blocks = self.code.blocks.get(group.range())?;
-        let func = cached.native(&self.cpu, blocks, first, compile, self.injectors.is_empty())?;
+        let func = cached.native(
+            &self.cpu,
+            blocks,
+            first,
+            compile,
+            self.injectors.is_empty(),
+            pcode_deferred,
+        )?;
         if !compile {
             self.shared_jit_reuses += 1;
         }
@@ -1609,6 +1664,29 @@ impl Vm {
         };
         // `shared_groups` retains the code owner until the local JIT entries are cleared.
         unsafe { self.jit.install_shared_tiered(key, func, base, group.range(), tier) };
+        // Only release local `pcode.instructions` once an executable native entry is installed,
+        // the shared group holds complete recoverable P-code, no injectors/breakpoints exist, and
+        // `cached.native(..., pcode_deferred=false)` already verified exact instruction-by-instruction
+        // equivalence via `cached.matches()`.
+        if !pcode_deferred
+            && self.enable_jit
+            && self.injectors.is_empty()
+            && self.code.breakpoints.is_empty()
+            && cached.can_defer_pcode()
+        {
+            let mut cap_bytes = 0u64;
+            for b in &mut self.code.blocks[group.range()] {
+                cap_bytes = cap_bytes.saturating_add(
+                    (b.pcode.instructions.capacity() * std::mem::size_of::<pcode::Instruction>())
+                        as u64,
+                );
+                b.pcode.instructions = Vec::new();
+            }
+            if let Some(entry) = self.shared_groups.get_mut(&first) {
+                entry.pcode_deferred = true;
+            }
+            cached.record_local_pcode_release(cap_bytes);
+        }
         Some((func, u64::from(base)))
     }
 
@@ -1616,13 +1694,13 @@ impl Vm {
         let Some((_, lifts)) = &self.shared_text else {
             return;
         };
-        let Some(cached) = self.shared_groups.get(&group.blocks.0) else {
+        let Some(entry) = self.shared_groups.get(&group.blocks.0) else {
             return;
         };
         let Some(&ctx) = self.cpu.arch.isa_mode_context.get(key.isa_mode as usize) else {
             return;
         };
-        lifts.enqueue_async(key, ctx, cached);
+        lifts.enqueue_async(key, ctx, &entry.cached);
     }
 
     pub fn should_recompile(&self) -> bool {
@@ -1649,33 +1727,34 @@ impl Vm {
         //
         // @fixme: currently the group is done based on the order the blocks were first hit, this is
         // not optimal.
-        let mut stack = vec![];
+        let mut stack: Vec<usize> = vec![];
         let mut compilation_group = vec![];
 
         let block_size = icicle_cpu::mem::physical::PAGE_SIZE as u64;
 
-        for (i, block) in self.code.blocks.iter().enumerate().skip(self.recompile_offset) {
-            let entry = match block.entry {
+        for i in self.recompile_offset..self.code.blocks.len() {
+            let entry = match self.code.blocks[i].entry {
                 Some(entry) => entry,
                 // Internal blocks are only accessible from another block that has a valid entry
                 // address. We can skip them here, since they will be compiled with the entry block.
                 None => continue,
             };
 
-            stack.push((i, block));
-            while let Some((id, block)) = stack.pop() {
+            stack.push(i);
+            while let Some(id) = stack.pop() {
                 // Avoid compiling blocks that are compiled as part of other block groups.
                 if !visited.insert(id) || id < self.recompile_offset {
                     continue;
                 }
                 // Don't chain breakpointed blocks into superblocks.
-                if block.breakpoints > 0 {
+                if self.code.blocks[id].breakpoints > 0 {
                     continue;
                 }
                 compilation_group.push(id);
+                let exit = self.code.blocks[id].exit;
 
                 let mut add_target = |target: &lifter::Target| match target {
-                    Target::Internal(id) => stack.push((*id, &self.code.blocks[*id])),
+                    Target::Internal(id) => stack.push(*id),
                     &Target::External(pcode::Value::Const(vaddr, _)) => {
                         if !entry.is_same_mem_block(vaddr, block_size) {
                             // Currently we only allow direct chaining within a single block since
@@ -1686,14 +1765,13 @@ impl Vm {
                         }
                         let key = BlockKey { vaddr, ..entry };
                         if let Some(group) = self.code.map.get(&key) {
-                            let entry_block = group.blocks.0;
-                            stack.push((entry_block, &self.code.blocks[entry_block]));
+                            stack.push(group.blocks.0);
                         }
                     }
                     _ => {}
                 };
 
-                match block.exit {
+                match exit {
                     lifter::BlockExit::Jump { target } => add_target(&target),
                     lifter::BlockExit::Branch { target, fallthrough, .. } => {
                         add_target(&target);
@@ -1705,6 +1783,11 @@ impl Vm {
 
             if !compilation_group.is_empty() {
                 tracing::trace!("[{entry}] compiled: {compilation_group:?}");
+                if !compilation_group.iter().all(|&id| self.ensure_block_pcode(id)) {
+                    tracing::error!("JIT recompilation skipped: failed to materialize deferred pcode");
+                    compilation_group.clear();
+                    continue;
+                }
                 let target =
                     icicle_jit::CompilationTarget::new(&self.code.blocks, &compilation_group);
                 if let Err(e) = self.jit.compile(&target) {
@@ -1905,6 +1988,7 @@ impl Vm {
             return false;
         }
 
+        self.ensure_pcode_overlapping_addr(addr);
         for (id, block) in self.code.blocks_with_instruction(addr) {
             block.breakpoints += 1;
             // Invalidate the entire compilation group so that superblocks containing this block are
@@ -1924,6 +2008,7 @@ impl Vm {
             return false;
         }
 
+        self.ensure_pcode_overlapping_addr(addr);
         for (_, block) in self.code.blocks_with_instruction(addr) {
             block.breakpoints -= 1;
         }

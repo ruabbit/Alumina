@@ -661,9 +661,12 @@ impl BootProfile {
         let (fb_sources, fb_hits, fb_lookups, fb_native) = lifts.fallback_stats();
         let (tier1_compiled, superblocks_compiled) = lifts.tier_stats();
         let async_link = lifts.async_link_stats();
+        let pcode_mem = lifts.pcode_memory_stats();
         let async_unused = async_link.linked.saturating_sub(async_link.consumed);
         let async_link_ms = async_link.total_ns as f64 / 1e6;
         let async_link_max_us = async_link.max_batch_ns / 1000;
+        let pcode_def_mb = pcode_mem.deferred_non_nat2_bytes as f64 / (1024.0 * 1024.0);
+        let pcode_rel_mb = pcode_mem.released_cap_bytes as f64 / (1024.0 * 1024.0);
         let lift_total = lift_hits + lift_misses;
         let lift_hit_pct = if lift_total > 0 { lift_hits as f64 * 100.0 / lift_total as f64 } else { 0.0 };
         let jit_cached = image_hits + async_hits;
@@ -671,13 +674,17 @@ impl BootProfile {
         let jit_hit_pct = if jit_total > 0 { jit_cached as f64 * 100.0 / jit_total as f64 } else { 0.0 };
         let fb_hit_pct = if fb_lookups > 0 { fb_hits as f64 * 100.0 / fb_lookups as f64 } else { 0.0 };
         eprintln!(
-            "boot-profile phase={phase} wall_ms={wall_ms:.1} mips={mips:.1} icount={d_icount} calls={d_calls} procs={procs} lift_ms={d_lift:.1} restore_ms={d_restore:.1} jit_compile_ms={d_jit_compile:.1} jit_link_ms={d_jit_link:.1} guest_exec_ms={d_guest_exec:.1} mach_ms={d_mach:.1} exec_fork_ms={d_exec:.1} bsd_ms={d_bsd:.1} idle_ms={d_idle:.1} other_ms={d_other:.1} resident={resident} image_hits={image_hits} async_hits={async_hits} sync_compiles={sync_compiles} lift_hits={lift_hits} lift_misses={lift_misses} lift_hit_pct={lift_hit_pct:.1} jit_hit_pct={jit_hit_pct:.1} fb_sources={fb_sources} fb_hits={fb_hits} fb_lookups={fb_lookups} fb_hit_pct={fb_hit_pct:.1} fb_native={fb_native} tier1={tier1_compiled} superblocks={superblocks_compiled} async_batches={} async_linked={} async_consumed={} async_unused={} async_failed={} async_pending={} async_link_ms={async_link_ms:.2} async_link_max_us={async_link_max_us}",
+            "boot-profile phase={phase} wall_ms={wall_ms:.1} mips={mips:.1} icount={d_icount} calls={d_calls} procs={procs} lift_ms={d_lift:.1} restore_ms={d_restore:.1} jit_compile_ms={d_jit_compile:.1} jit_link_ms={d_jit_link:.1} guest_exec_ms={d_guest_exec:.1} mach_ms={d_mach:.1} exec_fork_ms={d_exec:.1} bsd_ms={d_bsd:.1} idle_ms={d_idle:.1} other_ms={d_other:.1} resident={resident} image_hits={image_hits} async_hits={async_hits} sync_compiles={sync_compiles} lift_hits={lift_hits} lift_misses={lift_misses} lift_hit_pct={lift_hit_pct:.1} jit_hit_pct={jit_hit_pct:.1} fb_sources={fb_sources} fb_hits={fb_hits} fb_lookups={fb_lookups} fb_hit_pct={fb_hit_pct:.1} fb_native={fb_native} tier1={tier1_compiled} superblocks={superblocks_compiled} async_batches={} async_linked={} async_consumed={} async_unused={} async_failed={} async_pending={} async_link_ms={async_link_ms:.2} async_link_max_us={async_link_max_us} pcode_def={} pcode_def_nn={} pcode_def_mb={pcode_def_mb:.1} pcode_rel={} pcode_rel_mb={pcode_rel_mb:.1} pcode_remat={}",
             async_link.batches,
             async_link.linked,
             async_link.consumed,
             async_unused,
             async_link.failed,
             async_link.pending,
+            pcode_mem.deferred_restores,
+            pcode_mem.deferred_non_nat2_restores,
+            pcode_mem.released_groups,
+            pcode_mem.rematerializations,
         );
         self.last_phase_wall = Some(now);
         self.last_phase_icount = total;
@@ -6007,6 +6014,516 @@ mod tests {
             assert_eq!(misses, 0, "zero re-lifts expected on cache reload");
             assert_eq!(image_hits, 2, "2 native blocks must hit candidate298 native.bin");
         }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn opt14_defer_and_release_pcode_producer_consumer_fault_bp_injector_smc_export() -> Result<()> {
+        use icicle_vm::cpu::lifter::{BlockGroup, BlockTable};
+        use icicle_vm::injector::CodeInjector;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        // Shared ARM + Thumb test programs:
+        // 0x1000 (ARM): r1 = r0 + 7; str r1, [r4]; add r0, r0, #1; bx lr  (4 insns)
+        let arm_words: [u32; 4] = [
+            0xe280_1007, // add r1, r0, #7
+            0xe584_1000, // str r1, [r4]
+            0xe280_0001, // add r0, r0, #1
+            0xe12f_ff1e, // bx lr
+        ];
+        let mut arm_bytes = Vec::new();
+        for w in arm_words {
+            arm_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+
+        // 0x1100 (Thumb): ITTE eq + mid-block MemRead fault at insn #4 (exact icount == 4)
+        //   0x1100: cmp r0, #3      (0x2803)
+        //   0x1102: itte eq         (0xbf04)
+        //   0x1104: addeq r1, #4    (0x3104)
+        //   0x1106: ldreq r3, [r2]  (0x6813) -> faults when r2 = 0x4000_0000
+        //   0x1108: addne r1, #9    (0x3109)
+        //   0x110a: bx lr           (0x4770)
+        let thumb_halfs: [u16; 6] = [0x2803, 0xbf04, 0x3104, 0x6813, 0x3109, 0x4770];
+        let mut thumb_bytes = Vec::new();
+        for h in thumb_halfs {
+            thumb_bytes.extend_from_slice(&h.to_le_bytes());
+        }
+
+        // 0x1200 (ARM, for SMC): mov r0, #10; bx lr
+        let smc_v1: [u8; 8] = [
+            0x0a, 0x00, 0xa0, 0xe3, // mov r0, #10
+            0x1e, 0xff, 0x2f, 0xe1, // bx lr
+        ];
+        let smc_v2: [u8; 8] = [
+            0x14, 0x00, 0xa0, 0xe3, // mov r0, #20
+            0x1e, 0xff, 0x2f, 0xe1, // bx lr
+        ];
+
+        // 0x1010 (ARM): svc #0 (clean stop without exhausting fuel on 0x1000)
+        let svc_bytes: [u8; 4] = 0xef00_0000u32.to_le_bytes();
+
+        let lifts = icicle_vm::SharedLifts::default();
+        lifts.enable_persistence(true);
+
+        // --- 1. First producing VM (VM1): lifts & sync-compiles -> local pcode released after exact equivalence ---
+        let mut vm1 = fixture()?;
+        vm1.vm.enable_jit = true;
+        vm1.vm.jit_warmup = 0;
+        vm1.put(0x1000, &arm_bytes)?;
+        vm1.put(0x1010, &svc_bytes)?;
+        vm1.put(0x1100, &thumb_bytes)?;
+        vm1.put(0x1200, &smc_v1)?;
+        vm1.put(0x2000, &[0u8; 16])?;
+        vm1.vm.share_text(0x1000..0x2000, &lifts);
+
+        vm1.vm.cpu.set_isa_mode(0);
+        set(&mut vm1.vm.cpu, 0, 5);
+        set(&mut vm1.vm.cpu, 1, 0);
+        set(&mut vm1.vm.cpu, 4, 0x2000);
+        set(&mut vm1.vm.cpu, 14, 0x1010);
+        vm1.vm.cpu.write_pc(0x1000);
+        assert_eq!(vm1.vm.step(20), VmExit::UnhandledException((ExceptionCode::Syscall, 0)));
+        assert_eq!(reg(&vm1.vm.cpu, 0), 6);
+        assert_eq!(reg(&vm1.vm.cpu, 1), 12);
+
+        let st_after_vm1 = lifts.pcode_memory_stats();
+        assert!(st_after_vm1.released_groups >= 1, "VM1 must release local pcode after native install");
+        assert!(st_after_vm1.released_cap_bytes > 0, "VM1 must report released pcode capacity bytes");
+        assert!(
+            vm1.vm.code.blocks[0].pcode.instructions.is_empty(),
+            "VM1 local block 0x1000 for native-installed group must be empty"
+        );
+
+        // --- 2. Subsequent VM (VM2): restores DEFERRED from non-NAT2 native CachedGroup (zero pcode clone!) ---
+        let mut vm2 = fixture()?;
+        vm2.vm.enable_jit = true;
+        vm2.vm.jit_warmup = 0;
+        vm2.put(0x1000, &arm_bytes)?;
+        vm2.put(0x1010, &svc_bytes)?;
+        vm2.put(0x1100, &thumb_bytes)?;
+        vm2.put(0x1200, &smc_v1)?;
+        vm2.put(0x2000, &[0u8; 16])?;
+        vm2.vm.share_text(0x1000..0x2000, &lifts);
+
+        vm2.vm.cpu.set_isa_mode(0);
+        set(&mut vm2.vm.cpu, 0, 5);
+        set(&mut vm2.vm.cpu, 1, 0);
+        set(&mut vm2.vm.cpu, 4, 0x2000);
+        set(&mut vm2.vm.cpu, 14, 0x1010);
+        vm2.vm.cpu.write_pc(0x1000);
+        assert_eq!(vm2.vm.step(20), VmExit::UnhandledException((ExceptionCode::Syscall, 0)));
+        assert_eq!(reg(&vm2.vm.cpu, 0), 6);
+        assert_eq!(reg(&vm2.vm.cpu, 1), 12);
+        let mut w = [0u8; 4];
+        vm2.vm.cpu.mem.read_bytes(0x2000, &mut w, icicle_vm::cpu::mem::perm::NONE)?;
+        assert_eq!(u32::from_le_bytes(w), 12);
+
+        let st_after_vm2 = lifts.pcode_memory_stats();
+        assert!(
+            st_after_vm2.deferred_non_nat2_restores >= 1 && st_after_vm2.deferred_non_nat2_bytes > 0,
+            "VM2 must defer non-NAT2 pcode on restore: {st_after_vm2:?}"
+        );
+        assert!(
+            vm2.vm.code.blocks[0].pcode.instructions.is_empty(),
+            "VM2 restored deferred block 0x1000 must remain empty"
+        );
+
+        // --- 2b. Low-fuel interpreter fallback on deferred block (exact icount=2 via ensure_block_pcode) ---
+        let mut vm_interp = fixture()?;
+        vm_interp.vm.enable_jit = true;
+        vm_interp.vm.jit_warmup = 0;
+        vm_interp.put(0x1000, &arm_bytes)?;
+        vm_interp.put(0x2000, &[0u8; 16])?;
+        vm_interp.vm.share_text(0x1000..0x2000, &lifts);
+        vm_interp.vm.cpu.set_isa_mode(0);
+        set(&mut vm_interp.vm.cpu, 0, 5);
+        set(&mut vm_interp.vm.cpu, 1, 0);
+        set(&mut vm_interp.vm.cpu, 4, 0x2000);
+        set(&mut vm_interp.vm.cpu, 14, 0x1000);
+        vm_interp.vm.cpu.write_pc(0x1000);
+        let remat_if0 = lifts.pcode_memory_stats().rematerializations;
+        let ic_if0 = vm_interp.vm.cpu.icount;
+        assert_eq!(vm_interp.vm.step(2), VmExit::InstructionLimit);
+        assert_eq!(vm_interp.vm.cpu.icount - ic_if0, 2);
+        assert_eq!(vm_interp.vm.cpu.read_pc(), 0x1008);
+        assert_eq!(reg(&vm_interp.vm.cpu, 1), 12);
+        assert!(lifts.pcode_memory_stats().rematerializations > remat_if0);
+
+        // --- 3. Mid-block fault & exact icount on BOTH VM1 (released) & VM2 (deferred) vs non-shared ref ---
+        let mut vm_ref = fixture()?;
+        vm_ref.vm.enable_jit = false;
+        vm_ref.put(0x1100, &thumb_bytes)?;
+        vm_ref.vm.cpu.set_isa_mode(1);
+        set(&mut vm_ref.vm.cpu, 0, 3);
+        set(&mut vm_ref.vm.cpu, 1, 10);
+        set(&mut vm_ref.vm.cpu, 2, 0x4000_0000);
+        set(&mut vm_ref.vm.cpu, 14, 0x1101);
+        vm_ref.vm.cpu.write_pc(0x1100);
+        let ref_ic0 = vm_ref.vm.cpu.icount;
+        let ref_exit = vm_ref.vm.step(10);
+        let ref_ic = vm_ref.vm.cpu.icount - ref_ic0;
+        let ref_r1 = reg(&vm_ref.vm.cpu, 1);
+        let ref_exc = (vm_ref.vm.cpu.exception.code, vm_ref.vm.cpu.exception.value);
+        assert_eq!(ref_ic, 4);
+
+        // Run Thumb block on VM1 first (non-faulting r2=0x2000, lr=0x1010 svc #0 so 0x1100 finishes in JIT & releases pcode!)
+        vm1.vm.cpu.set_isa_mode(1);
+        set(&mut vm1.vm.cpu, 0, 3);
+        set(&mut vm1.vm.cpu, 1, 10);
+        set(&mut vm1.vm.cpu, 2, 0x2000);
+        set(&mut vm1.vm.cpu, 14, 0x1010);
+        vm1.vm.cpu.write_pc(0x1100);
+        assert_eq!(vm1.vm.step(20), VmExit::UnhandledException((ExceptionCode::Syscall, 0)));
+        let thumb_blk_id = vm1.vm.code.map[&icicle_vm::cpu::lifter::BlockKey { vaddr: 0x1100, isa_mode: 1 }].blocks.0;
+        assert!(vm1.vm.code.blocks[thumb_blk_id].pcode.instructions.is_empty());
+
+        // Now trigger mid-block fault on VM1 (released) AND VM2 (deferred restore) -> both must rematerialize!
+        let remat_before = lifts.pcode_memory_stats().rematerializations;
+        for (label, m) in [("vm1_released", &mut vm1), ("vm2_deferred", &mut vm2)] {
+            m.vm.cpu.set_isa_mode(1);
+            set(&mut m.vm.cpu, 0, 3);
+            set(&mut m.vm.cpu, 1, 10);
+            set(&mut m.vm.cpu, 2, 0x4000_0000);
+            set(&mut m.vm.cpu, 14, 0x1101);
+            m.vm.cpu.write_pc(0x1100);
+            let ic0 = m.vm.cpu.icount;
+            let exit = m.vm.step(10);
+            assert_eq!(exit, ref_exit, "{label}: VmExit mismatch");
+            assert_eq!(m.vm.cpu.icount - ic0, ref_ic, "{label}: exact mid-block icount mismatch");
+            assert_eq!(reg(&m.vm.cpu, 1), ref_r1, "{label}: r1 mismatch");
+            assert_eq!((m.vm.cpu.exception.code, m.vm.cpu.exception.value), ref_exc, "{label}: exception mismatch");
+        }
+        assert!(
+            lifts.pcode_memory_stats().rematerializations >= remat_before + 2,
+            "both VM1 and VM2 must have rematerialized deferred pcode on mid-block fault"
+        );
+
+        // --- 4. Dynamic breakpoint added to an ALREADY-deferred block on VM2 (at mid-block 0x1008!) ---
+        assert!(
+            vm2.vm.code.blocks[0].pcode.instructions.is_empty(),
+            "0x1000 block in VM2 should still be deferred before add_breakpoint"
+        );
+        let remat_bp_before = lifts.pcode_memory_stats().rematerializations;
+        assert!(vm2.vm.add_breakpoint(0x1008));
+        assert!(
+            lifts.pcode_memory_stats().rematerializations > remat_bp_before,
+            "add_breakpoint must materialize overlapping deferred block"
+        );
+        assert!(
+            !vm2.vm.code.blocks[0].pcode.instructions.is_empty() && vm2.vm.code.blocks[0].breakpoints == 1,
+            "add_breakpoint must mark breakpoint=1 on materialized block"
+        );
+        vm2.vm.cpu.set_isa_mode(0);
+        set(&mut vm2.vm.cpu, 0, 5);
+        set(&mut vm2.vm.cpu, 1, 0);
+        set(&mut vm2.vm.cpu, 4, 0x2000);
+        set(&mut vm2.vm.cpu, 14, 0x1000);
+        vm2.vm.cpu.write_pc(0x1000);
+        let bp_ic0 = vm2.vm.cpu.icount;
+        assert_eq!(vm2.vm.step(10), VmExit::Breakpoint);
+        assert_eq!(vm2.vm.cpu.read_pc(), 0x1008);
+        assert_eq!(vm2.vm.cpu.icount - bp_ic0, 2, "exact icount up to mid-block breakpoint");
+        assert!(vm2.vm.remove_breakpoint(0x1008));
+        assert_eq!(vm2.vm.step(2), VmExit::InstructionLimit);
+        assert_eq!(reg(&vm2.vm.cpu, 0), 6);
+
+        // --- 5. Injector-modified local IR MUST NOT be released or masked by shared native ---
+        struct TestNoopInjector(Arc<AtomicUsize>);
+        impl CodeInjector for TestNoopInjector {
+            fn inject(&mut self, _cpu: &mut icicle_vm::cpu::Cpu, group: &BlockGroup, code: &mut BlockTable) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                // Append a harmless no-op copy into local IR so it diverges from shared IR.
+                if let Some(b) = code.blocks.get_mut(group.blocks.0) {
+                    b.pcode.push((pcode::VarNode::NONE, pcode::Op::Copy, pcode::Value::Const(0, 4)));
+                }
+            }
+        }
+        let inj_hits = Arc::new(AtomicUsize::new(0));
+        let mut vm_inj = fixture()?;
+        vm_inj.vm.enable_jit = true;
+        vm_inj.vm.jit_warmup = 0;
+        vm_inj.put(0x1000, &arm_bytes)?;
+        vm_inj.put(0x2000, &[0u8; 16])?;
+        vm_inj.vm.share_text(0x1000..0x2000, &lifts);
+        vm_inj.vm.add_injector(TestNoopInjector(inj_hits.clone()));
+        let rel_before_inj = lifts.pcode_memory_stats().released_groups;
+        vm_inj.vm.cpu.set_isa_mode(0);
+        set(&mut vm_inj.vm.cpu, 0, 5);
+        set(&mut vm_inj.vm.cpu, 1, 0);
+        set(&mut vm_inj.vm.cpu, 4, 0x2000);
+        set(&mut vm_inj.vm.cpu, 14, 0x1000);
+        vm_inj.vm.cpu.write_pc(0x1000);
+        assert_eq!(vm_inj.vm.step(4), VmExit::InstructionLimit);
+        assert_eq!(reg(&vm_inj.vm.cpu, 0), 6);
+        assert!(inj_hits.load(Ordering::Relaxed) >= 1);
+        assert_eq!(
+            lifts.pcode_memory_stats().released_groups,
+            rel_before_inj,
+            "injector VM must NEVER release local pcode"
+        );
+        assert!(
+            !vm_inj.vm.code.blocks[0].pcode.instructions.is_empty(),
+            "injector-modified local IR must stay intact"
+        );
+
+        // --- 6. Real guest-instruction SMC invalidation on released/deferred block (VM1 & VM2) ---
+        // 0x1240 (ARM): str r1, [r2]; bx r2 (overwrites 0x1200 with mov r0, #20 then jumps to 0x1200)
+        let smc_writer: [u8; 8] = [
+            0x00, 0x10, 0x82, 0xe5, // str r1, [r2]
+            0x12, 0xff, 0x2f, 0xe1, // bx r2
+        ];
+        let mov_r0_20: u32 = u32::from_le_bytes([smc_v2[0], smc_v2[1], smc_v2[2], smc_v2[3]]);
+        for m in [&mut vm1, &mut vm2] {
+            m.put(0x1240, &smc_writer)?;
+            m.vm.cpu.mem.allow_code_updates = true;
+            m.vm.cpu.set_isa_mode(0);
+            set(&mut m.vm.cpu, 0, 0);
+            set(&mut m.vm.cpu, 14, 0x1010);
+            m.vm.cpu.write_pc(0x1200);
+            assert_eq!(m.vm.step(20), VmExit::UnhandledException((ExceptionCode::Syscall, 0)));
+            assert_eq!(reg(&m.vm.cpu, 0), 10);
+            // Execute guest SMC writer at 0x1240 -> triggers SelfModifyingCode -> invalidates deferred 0x1200 -> runs new code!
+            set(&mut m.vm.cpu, 0, 0);
+            set(&mut m.vm.cpu, 1, mov_r0_20);
+            set(&mut m.vm.cpu, 2, 0x1200);
+            set(&mut m.vm.cpu, 14, 0x1010);
+            m.vm.cpu.write_pc(0x1240);
+            assert_eq!(m.vm.step(20), VmExit::UnhandledException((ExceptionCode::Syscall, 0)));
+            assert_eq!(reg(&m.vm.cpu, 0), 20, "SMC invalidation must re-lift updated code");
+        }
+
+        // --- 7. Disk cache export & reload after local pcode release ---
+        let tmp_dir = std::env::temp_dir().join(format!("alumina-opt14-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir)?;
+        let spec = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+        let fingerprint = "opt14-export-test";
+        let (groups, native) = crate::startup::save_disk_cache(&lifts, &vm1.vm.cpu, &spec, &tmp_dir, fingerprint)?
+            .expect("save_disk_cache must write exported cache");
+        assert!(groups >= 3 && native >= 3, "exported cache must preserve all groups & native code");
+
+        let mut vm3 = fixture()?;
+        vm3.vm.enable_jit = true;
+        vm3.vm.jit_warmup = 0;
+        vm3.put(0x1000, &arm_bytes)?;
+        vm3.put(0x1100, &thumb_bytes)?;
+        vm3.put(0x2000, &[0u8; 16])?;
+        assert!(crate::startup::install_disk_cache(&vm3.world.lifts, &vm3.vm.cpu, &spec, &tmp_dir, fingerprint)?);
+        vm3.vm.share_text(0x1000..0x2000, &vm3.world.lifts);
+        vm3.vm.cpu.set_isa_mode(0);
+        set(&mut vm3.vm.cpu, 0, 5);
+        set(&mut vm3.vm.cpu, 1, 0);
+        set(&mut vm3.vm.cpu, 4, 0x2000);
+        set(&mut vm3.vm.cpu, 14, 0x1000);
+        vm3.vm.cpu.write_pc(0x1000);
+        assert_eq!(vm3.vm.step(4), VmExit::InstructionLimit);
+        assert_eq!(reg(&vm3.vm.cpu, 0), 6);
+        assert_eq!(reg(&vm3.vm.cpu, 1), 12);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn opt14_counterexample_non_nat2_same_len_edit_not_masked() -> Result<()> {
+        // ARM block at 0x1000:
+        //   0x1000: add r0, r0, #1
+        //   0x1004: svc #0
+        let arm_bytes: [u8; 8] = [
+            0x01, 0x00, 0x80, 0xe2, // add r0, r0, #1
+            0x00, 0x00, 0x00, 0xef, // svc #0
+        ];
+
+        // Replace the immediate `1` in `IntAdd` with `9` in-place (exact same instruction count!).
+        fn patch_add_imm_same_len(block: &mut icicle_vm::cpu::lifter::Block) -> usize {
+            let mut patched = 0usize;
+            for inst in &mut block.pcode.instructions {
+                if inst.op == pcode::Op::IntAdd {
+                    let mut arr = inst.inputs.get();
+                    for v in &mut arr {
+                        if *v == pcode::Value::Const(1, 4) {
+                            *v = pcode::Value::Const(9, 4);
+                            patched += 1;
+                        }
+                    }
+                    inst.inputs = arr.into();
+                }
+            }
+            patched
+        }
+
+        // Non-NAT2 same-length replacement + forced re-install via `jit.clear()`.
+        let lifts = icicle_vm::SharedLifts::default();
+        let mut vm1 = fixture()?;
+        vm1.vm.enable_jit = true;
+        vm1.vm.jit_warmup = 0;
+        vm1.put(0x1000, &arm_bytes)?;
+        vm1.vm.share_text(0x1000..0x2000, &lifts);
+        vm1.vm.cpu.set_isa_mode(0);
+        set(&mut vm1.vm.cpu, 0, 10);
+        vm1.vm.cpu.write_pc(0x1000);
+        assert_eq!(vm1.vm.step(20), VmExit::UnhandledException((ExceptionCode::Syscall, 0)));
+        assert_eq!(reg(&vm1.vm.cpu, 0), 11);
+        assert!(lifts.pcode_memory_stats().released_groups >= 1);
+
+        // Ensure local IR is materialized (`pcode_deferred` -> false), then apply SAME-LENGTH edit (+1 -> +9).
+        vm1.vm.ensure_block_pcode(0);
+        let orig_len = vm1.vm.code.blocks[0].pcode.instructions.len();
+        assert!(orig_len > 0);
+        assert_eq!(patch_add_imm_same_len(&mut vm1.vm.code.blocks[0]), 1);
+        assert_eq!(vm1.vm.code.blocks[0].pcode.instructions.len(), orig_len);
+
+        // Force JIT re-install (mirrors SMC on another page calling `self.jit.clear()`).
+        let rel_before = lifts.pcode_memory_stats().released_groups;
+        vm1.vm.jit.clear();
+        vm1.vm.cpu.block_id = u64::MAX;
+        vm1.vm.cpu.block_offset = 0;
+        set(&mut vm1.vm.cpu, 0, 10);
+        vm1.vm.cpu.write_pc(0x1000);
+        assert_eq!(vm1.vm.step(20), VmExit::UnhandledException((ExceptionCode::Syscall, 0)));
+        assert_eq!(
+            reg(&vm1.vm.cpu, 0),
+            19,
+            "non-NAT2 same-length local edit must NOT be masked by stale shared native"
+        );
+        assert_eq!(
+            lifts.pcode_memory_stats().released_groups,
+            rel_before,
+            "modified non-NAT2 local block must NOT be released"
+        );
+        assert!(!vm1.vm.code.blocks[0].pcode.instructions.is_empty());
+
+        // Interpreter re-entry must agree with JIT (+9).
+        vm1.vm.enable_jit = false;
+        vm1.vm.cpu.block_id = u64::MAX;
+        vm1.vm.cpu.block_offset = 0;
+        set(&mut vm1.vm.cpu, 0, 10);
+        vm1.vm.cpu.write_pc(0x1000);
+        assert_eq!(vm1.vm.step(20), VmExit::UnhandledException((ExceptionCode::Syscall, 0)));
+        assert_eq!(reg(&vm1.vm.cpu, 0), 19, "interpreter re-entry must match edited +9 result");
+        Ok(())
+    }
+
+    #[test]
+    fn opt14_counterexample_nat2_materialized_edit_not_masked_or_released() -> Result<()> {
+        use icicle_vm::cpu::lifter::{BlockGroup, BlockTable};
+        use icicle_vm::injector::CodeInjector;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let arm_bytes: [u8; 8] = [
+            0x01, 0x00, 0x80, 0xe2, // add r0, r0, #1
+            0x00, 0x00, 0x00, 0xef, // svc #0
+        ];
+
+        fn patch_add_imm_same_len(block: &mut icicle_vm::cpu::lifter::Block) -> usize {
+            let mut patched = 0usize;
+            for inst in &mut block.pcode.instructions {
+                if inst.op == pcode::Op::IntAdd {
+                    let mut arr = inst.inputs.get();
+                    for v in &mut arr {
+                        if *v == pcode::Value::Const(1, 4) {
+                            *v = pcode::Value::Const(9, 4);
+                            patched += 1;
+                        }
+                    }
+                    inst.inputs = arr.into();
+                }
+            }
+            patched
+        }
+
+        // Produce and export a real NAT2+IR disk cache (`lazy_record.is_some()`, `native_slot.is_some()`).
+        let lifts = icicle_vm::SharedLifts::default();
+        lifts.enable_persistence(true);
+        let mut prod = fixture()?;
+        prod.vm.enable_jit = true;
+        prod.vm.jit_warmup = 0;
+        prod.put(0x1000, &arm_bytes)?;
+        prod.vm.share_text(0x1000..0x2000, &lifts);
+        prod.vm.cpu.set_isa_mode(0);
+        set(&mut prod.vm.cpu, 0, 10);
+        prod.vm.cpu.write_pc(0x1000);
+        assert_eq!(prod.vm.step(20), VmExit::UnhandledException((ExceptionCode::Syscall, 0)));
+        assert_eq!(reg(&prod.vm.cpu, 0), 11);
+
+        let tmp_dir = std::env::temp_dir().join(format!("alumina-opt14-ce-nat2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir)?;
+        let spec = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+        let fingerprint = "opt14-ce-nat2";
+        let (groups, native) = crate::startup::save_disk_cache(&lifts, &prod.vm.cpu, &spec, &tmp_dir, fingerprint)?
+            .expect("save_disk_cache must write NAT2+IR cache");
+        assert!(groups >= 1 && native >= 1);
+
+        let mut vm2 = fixture()?;
+        vm2.vm.enable_jit = true;
+        vm2.vm.jit_warmup = 0;
+        vm2.put(0x1000, &arm_bytes)?;
+        assert!(crate::startup::install_disk_cache(&vm2.world.lifts, &vm2.vm.cpu, &spec, &tmp_dir, fingerprint)?);
+        vm2.vm.share_text(0x1000..0x2000, &vm2.world.lifts);
+        vm2.vm.cpu.set_isa_mode(0);
+        set(&mut vm2.vm.cpu, 0, 10);
+        vm2.vm.cpu.write_pc(0x1000);
+        assert_eq!(vm2.vm.step(20), VmExit::UnhandledException((ExceptionCode::Syscall, 0)));
+        assert_eq!(reg(&vm2.vm.cpu, 0), 11);
+        assert!(vm2.world.lifts.pcode_memory_stats().deferred_restores >= 1);
+
+        // Materialize NAT2 block and apply same-length edit (+1 -> +9).
+        vm2.vm.ensure_block_pcode(0);
+        let nat2_len = vm2.vm.code.blocks[0].pcode.instructions.len();
+        assert!(nat2_len > 0);
+        assert_eq!(patch_add_imm_same_len(&mut vm2.vm.code.blocks[0]), 1);
+        assert_eq!(vm2.vm.code.blocks[0].pcode.instructions.len(), nat2_len);
+
+        // (a) Reuse attempt with `injectors.is_empty()` (`fast_match` path).
+        let rel_before_2 = vm2.world.lifts.pcode_memory_stats().released_groups;
+        vm2.vm.jit.clear();
+        vm2.vm.cpu.block_id = u64::MAX;
+        vm2.vm.cpu.block_offset = 0;
+        set(&mut vm2.vm.cpu, 0, 10);
+        vm2.vm.cpu.write_pc(0x1000);
+        assert_eq!(vm2.vm.step(20), VmExit::UnhandledException((ExceptionCode::Syscall, 0)));
+        assert_eq!(reg(&vm2.vm.cpu, 0), 19, "NAT2 materialized+edited block must NOT reuse old NAT2 native (fast path)");
+        assert_eq!(vm2.world.lifts.pcode_memory_stats().released_groups, rel_before_2);
+        assert!(!vm2.vm.code.blocks[0].pcode.instructions.is_empty());
+
+        // (b) Reuse attempt with an injector registered (`fast_match = false` -> hits `cached.matches()` directly!).
+        struct IdleInjector(Arc<AtomicUsize>);
+        impl CodeInjector for IdleInjector {
+            fn inject(&mut self, _cpu: &mut icicle_vm::cpu::Cpu, _group: &BlockGroup, _code: &mut BlockTable) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        vm2.vm.add_injector(IdleInjector(Arc::new(AtomicUsize::new(0))));
+        vm2.vm.jit.clear();
+        vm2.vm.cpu.block_id = u64::MAX;
+        vm2.vm.cpu.block_offset = 0;
+        set(&mut vm2.vm.cpu, 0, 10);
+        vm2.vm.cpu.write_pc(0x1000);
+        assert_eq!(vm2.vm.step(20), VmExit::UnhandledException((ExceptionCode::Syscall, 0)));
+        assert_eq!(
+            reg(&vm2.vm.cpu, 0),
+            19,
+            "NAT2 materialized+edited block must NOT be masked via cached.matches() skipping lazy_record comparison"
+        );
+        assert!(!vm2.vm.code.blocks[0].pcode.instructions.is_empty());
+
+        // Interpreter re-entry must ALSO preserve +9.
+        vm2.vm.enable_jit = false;
+        vm2.vm.cpu.block_id = u64::MAX;
+        vm2.vm.cpu.block_offset = 0;
+        set(&mut vm2.vm.cpu, 0, 10);
+        vm2.vm.cpu.write_pc(0x1000);
+        assert_eq!(vm2.vm.step(20), VmExit::UnhandledException((ExceptionCode::Syscall, 0)));
+        assert_eq!(reg(&vm2.vm.cpu, 0), 19, "NAT2 interpreter re-entry must match edited +9 result");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
         Ok(())

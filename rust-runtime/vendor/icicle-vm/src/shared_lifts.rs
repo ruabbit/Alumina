@@ -4,8 +4,9 @@ pub use archive::LiftArchive;
 use cpu::lifter::{Block, BlockExit, BlockGroup};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::Path,
+    rc::Weak,
     sync::{Arc, Mutex, mpsc},
     thread,
 };
@@ -13,6 +14,22 @@ use std::{
 /// Upper bound on the number of cached groups. A cold boot touches well over 30 000 distinct
 /// groups of shared text, after which every further group used to be lifted again per process.
 const MAX_GROUPS: usize = 1_500_000;
+
+/// Per-batch limits for linking non-NAT2 async-compiled blocks on the main thread.
+/// Keeps each `finalize_definitions()` pause short while still amortizing syscall overhead.
+const MAX_ASYNC_LINK_BATCH: usize = 64;
+const MAX_ASYNC_LINK_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AsyncLinkStats {
+    pub batches: usize,
+    pub linked: usize,
+    pub consumed: usize,
+    pub failed: usize,
+    pub pending: usize,
+    pub total_ns: u64,
+    pub max_batch_ns: u64,
+}
 
 /// Lifted block groups (and native code compiled from them) for text that several VMs map at
 /// the same address.
@@ -232,6 +249,217 @@ struct SharedCode {
     fallback_native_hits: Cell<usize>,
     async_hits: Cell<usize>,
     sync_compiles: Cell<usize>,
+    pending_async: RefCell<VecDeque<(Weak<CachedGroup>, icicle_jit::PreparedCode)>>,
+    pending_async_bytes: Cell<usize>,
+    async_batch_links: Cell<usize>,
+    async_batch_linked: Cell<usize>,
+    async_batch_consumed: Cell<usize>,
+    async_batch_failed: Cell<usize>,
+    async_batch_link_ns: Cell<u64>,
+    async_batch_max_ns: Cell<u64>,
+}
+
+impl SharedCode {
+    fn queue_pending_async(&self, group: &Rc<CachedGroup>, code: icicle_jit::PreparedCode) {
+        let len = code.bytes().len();
+        group.async_link_queued.set(true);
+        self.pending_async
+            .borrow_mut()
+            .push_back((Rc::downgrade(group), code));
+        self.pending_async_bytes
+            .set(self.pending_async_bytes.get().saturating_add(len));
+    }
+
+    fn should_flush_pending_async(&self) -> bool {
+        self.pending_async.borrow().len() >= MAX_ASYNC_LINK_BATCH
+            || self.pending_async_bytes.get() >= MAX_ASYNC_LINK_BYTES
+    }
+
+    fn pending_dirty_native(&self) -> usize {
+        if !self.persist.get() {
+            return 0;
+        }
+        self.pending_async
+            .borrow()
+            .iter()
+            .filter(|(w, _)| w.upgrade().is_some_and(|g| !g.native_persisted.get()))
+            .count()
+    }
+
+    fn move_pending_async_to_prepared(&self, max_blocks: usize) {
+        let persist = self.persist.get();
+        let mut queue = self.pending_async.borrow_mut();
+        let mut moved = 0usize;
+        while moved < max_blocks {
+            let Some((weak_g, code)) = queue.pop_front() else {
+                break;
+            };
+            self.pending_async_bytes
+                .set(self.pending_async_bytes.get().saturating_sub(code.bytes().len()));
+            let Some(g) = weak_g.upgrade() else {
+                continue;
+            };
+            g.async_link_queued.set(false);
+            if g.native.get().is_none()
+                && g.native_slot.is_none()
+                && !g.compile_failed.get()
+                && g.prepared.borrow().is_none()
+            {
+                g.prepared.replace(Some(code));
+                if persist {
+                    g.mark_dirty_native();
+                }
+                moved += 1;
+            }
+        }
+        if queue.is_empty() {
+            self.pending_async_bytes.set(0);
+        }
+    }
+
+    fn take_async_batch_from<T>(
+        queue: &mut VecDeque<(Weak<CachedGroup>, T)>,
+        pending_bytes: &Cell<usize>,
+        len_of: impl Fn(&T) -> usize,
+        target: Option<*const CachedGroup>,
+        max_blocks: usize,
+        max_bytes: usize,
+    ) -> Vec<(Rc<CachedGroup>, T)> {
+        let max_blocks = max_blocks.max(1);
+        let mut batch: Vec<(Rc<CachedGroup>, T)> = Vec::with_capacity(max_blocks.min(queue.len()));
+        let mut batch_bytes = 0usize;
+
+        // Take on-demand target first so its bytes are reserved before pulling queue-front blocks
+        // (and an oversized target links alone with guaranteed forward progress).
+        if let Some(tptr) = target
+            && let Some(pos) = queue.iter().position(|(w, _)| std::ptr::eq(w.as_ptr(), tptr))
+            && let Some((weak_g, code)) = queue.remove(pos)
+        {
+            let code_len = len_of(&code);
+            pending_bytes.set(pending_bytes.get().saturating_sub(code_len));
+            if let Some(g) = weak_g.upgrade() {
+                if g.native.get().is_none()
+                    && g.native_slot.is_none()
+                    && !g.compile_failed.get()
+                {
+                    batch_bytes = code_len;
+                    batch.push((g, code));
+                } else {
+                    g.async_link_queued.set(false);
+                }
+            }
+        }
+
+        while batch.len() < max_blocks {
+            let Some((front_w, front_code)) = queue.front() else {
+                break;
+            };
+            let Some(g) = front_w.upgrade() else {
+                if let Some((_, code)) = queue.pop_front() {
+                    pending_bytes.set(pending_bytes.get().saturating_sub(len_of(&code)));
+                }
+                continue;
+            };
+            if g.native.get().is_some() || g.native_slot.is_some() || g.compile_failed.get() {
+                g.async_link_queued.set(false);
+                if let Some((_, code)) = queue.pop_front() {
+                    pending_bytes.set(pending_bytes.get().saturating_sub(len_of(&code)));
+                }
+                continue;
+            }
+            let code_len = len_of(front_code);
+            if !batch.is_empty() && batch_bytes.saturating_add(code_len) > max_bytes {
+                break;
+            }
+            let Some((_, code)) = queue.pop_front() else {
+                break;
+            };
+            pending_bytes.set(pending_bytes.get().saturating_sub(code_len));
+            batch_bytes = batch_bytes.saturating_add(code_len);
+            batch.push((g, code));
+        }
+
+        if queue.is_empty() {
+            pending_bytes.set(0);
+        }
+        batch
+    }
+
+    fn link_pending_async_with_jit(
+        &self,
+        jit: &mut icicle_jit::JIT,
+        target: Option<*const CachedGroup>,
+        max_blocks: usize,
+        max_bytes: usize,
+    ) -> bool {
+        let batch = {
+            let mut queue = self.pending_async.borrow_mut();
+            Self::take_async_batch_from(
+                &mut queue,
+                &self.pending_async_bytes,
+                |c| c.bytes().len(),
+                target,
+                max_blocks,
+                max_bytes,
+            )
+        };
+        if batch.is_empty() {
+            return false;
+        }
+        let persist = self.persist.get();
+        let mut codes = Vec::with_capacity(batch.len());
+        let mut groups = Vec::with_capacity(batch.len());
+        for (g, code) in batch {
+            let saved_code = persist.then(|| code.clone());
+            codes.push(code);
+            groups.push((g, saved_code));
+        }
+        let t0 = boot_profile::enabled().then(std::time::Instant::now);
+        let funcs = jit.link_prepared_batch(codes);
+        self.async_batch_links.set(self.async_batch_links.get() + 1);
+        if let Some(t) = t0 {
+            let ns = t.elapsed().as_nanos() as u64;
+            self.async_batch_link_ns
+                .set(self.async_batch_link_ns.get().saturating_add(ns));
+            if ns > self.async_batch_max_ns.get() {
+                self.async_batch_max_ns.set(ns);
+            }
+        }
+        self.apply_async_batch_results(groups, funcs, persist);
+        true
+    }
+
+    fn apply_async_batch_results(
+        &self,
+        groups: Vec<(Rc<CachedGroup>, Option<icicle_jit::PreparedCode>)>,
+        funcs: Vec<Option<icicle_jit::JitFunction>>,
+        persist: bool,
+    ) {
+        let mut func_iter = funcs.into_iter();
+        for (g, saved_code) in groups {
+            g.async_link_queued.set(false);
+            let maybe_func = func_iter.next().flatten();
+            if let Some(func) = maybe_func {
+                if g.native.get().is_none() && g.native_slot.is_none() && !g.compile_failed.get() {
+                    g.native.set(Some(func));
+                    g.tier1.set(true);
+                    g.async_linked_unconsumed.set(true);
+                    self.async_batch_linked
+                        .set(self.async_batch_linked.get() + 1);
+                    if persist && let Some(code) = saved_code {
+                        *g.saved_native.borrow_mut() = Some(code);
+                        g.mark_dirty_native();
+                    }
+                }
+            } else {
+                // Partial or whole-batch link failure: do NOT mark `compile_failed`; leave
+                // `native` and `prepared` empty so `CachedGroup::native(compile=true)` falls
+                // back cleanly to synchronous compilation.
+                self.async_batch_failed
+                    .set(self.async_batch_failed.get() + 1);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -263,6 +491,9 @@ pub(crate) struct CachedGroup {
     prepared: RefCell<Option<icicle_jit::PreparedCode>>,
     saved_native: RefCell<Option<icicle_jit::PreparedCode>>,
     async_queued: Cell<bool>,
+    async_link_queued: Cell<bool>,
+    async_linked_unconsumed: Cell<bool>,
+    native_persisted: Cell<bool>,
     compile_failed: Cell<bool>,
     tier1: Cell<bool>,
     tier1_queued: Cell<bool>,
@@ -392,6 +623,12 @@ impl CachedGroup {
             })
     }
 
+    fn mark_dirty_native(&self) {
+        if !self.native_persisted.replace(true) {
+            self.code.dirty_native.set(self.code.dirty_native.get() + 1);
+        }
+    }
+
     pub(super) fn native(
         &self,
         cpu: &Cpu,
@@ -401,7 +638,13 @@ impl CachedGroup {
         fast_match: bool,
     ) -> Option<icicle_jit::JitFunction> {
         let ready = self.native.get();
-        if ready.is_none() && ((!compile && self.native_slot.is_none() && self.prepared.borrow().is_none()) || self.compile_failed.get()) {
+        if ready.is_none()
+            && ((!compile
+                && self.native_slot.is_none()
+                && self.prepared.borrow().is_none()
+                && !self.async_link_queued.get())
+                || self.compile_failed.get())
+        {
             return None;
         }
         let matched = if fast_match {
@@ -413,6 +656,12 @@ impl CachedGroup {
             return None;
         }
         if let Some(func) = ready {
+            if self.async_linked_unconsumed.replace(false) {
+                self.code.async_hits.set(self.code.async_hits.get() + 1);
+                self.code
+                    .async_batch_consumed
+                    .set(self.code.async_batch_consumed.get() + 1);
+            }
             return Some(func);
         }
         let mut jit = self.code.jit.borrow_mut();
@@ -450,13 +699,31 @@ impl CachedGroup {
                 return Some(f);
             }
         }
+        if self.async_link_queued.get() {
+            self.code.link_pending_async_with_jit(
+                jit,
+                Some(self as *const CachedGroup),
+                MAX_ASYNC_LINK_BATCH,
+                MAX_ASYNC_LINK_BYTES,
+            );
+            self.async_link_queued.set(false);
+            if let Some(func) = self.native.get() {
+                if self.async_linked_unconsumed.replace(false) {
+                    self.code.async_hits.set(self.code.async_hits.get() + 1);
+                    self.code
+                        .async_batch_consumed
+                        .set(self.code.async_batch_consumed.get() + 1);
+                }
+                return Some(func);
+            }
+        }
         let persist = self.code.persist.get();
         let prepared = self.prepared.take();
         let compiled = if let Some(code) = prepared {
             self.code.async_hits.set(self.code.async_hits.get() + 1);
             if persist {
                 *self.saved_native.borrow_mut() = Some(code.clone());
-                self.code.dirty_native.set(self.code.dirty_native.get() + 1);
+                self.mark_dirty_native();
             }
             self.tier1.set(true);
             jit.link_prepared(code)
@@ -480,7 +747,7 @@ impl CachedGroup {
             match jit.prepare_code(compile_blocks) {
                 Ok(code) => {
                     *self.saved_native.borrow_mut() = Some(code.clone());
-                    self.code.dirty_native.set(self.code.dirty_native.get() + 1);
+                    self.mark_dirty_native();
                     jit.link_prepared(code)
                 }
                 Err(e) => Err(e),
@@ -574,7 +841,7 @@ impl SharedLifts {
                 }
             }
             Entry::Vacant(slot) => {
-                slot.insert(Versions::new(Rc::new(CachedGroup { native_slot:None, source:item.source, blocks:item.blocks, lazy_record:None, materialized:RefCell::new(None), disassembly:item.disassembly, code:self.0.code.clone(), native:Cell::new(None), prepared:RefCell::new(item.native), saved_native:Default::default(), async_queued:Cell::new(false), compile_failed:Cell::new(false), tier1:Cell::new(false), tier1_queued:Cell::new(false) })));
+                slot.insert(Versions::new(Rc::new(CachedGroup { native_slot:None, source:item.source, blocks:item.blocks, lazy_record:None, materialized:RefCell::new(None), disassembly:item.disassembly, code:self.0.code.clone(), native:Cell::new(None), prepared:RefCell::new(item.native), saved_native:Default::default(), async_queued:Cell::new(false), async_link_queued:Cell::new(false), async_linked_unconsumed:Cell::new(false), native_persisted:Cell::new(false), compile_failed:Cell::new(false), tier1:Cell::new(false), tier1_queued:Cell::new(false) })));
                 self.0.resident.set(self.0.resident.get()+1);
             }
         }
@@ -622,7 +889,21 @@ impl SharedLifts {
         self.0.code.persist.set(enable);
     }
     pub fn dirty_counts(&self) -> (usize, usize) {
-        (self.0.dirty_lifts.get(), self.0.code.dirty_native.get())
+        (
+            self.0.dirty_lifts.get(),
+            self.0.code.dirty_native.get() + self.0.code.pending_dirty_native(),
+        )
+    }
+    pub fn async_link_stats(&self) -> AsyncLinkStats {
+        AsyncLinkStats {
+            batches: self.0.code.async_batch_links.get(),
+            linked: self.0.code.async_batch_linked.get(),
+            consumed: self.0.code.async_batch_consumed.get(),
+            failed: self.0.code.async_batch_failed.get(),
+            pending: self.0.code.pending_async.borrow().len(),
+            total_ns: self.0.code.async_batch_link_ns.get(),
+            max_batch_ns: self.0.code.async_batch_max_ns.get(),
+        }
     }
     pub fn stats(&self) -> (usize, usize, usize, usize) {
         (
@@ -779,11 +1060,13 @@ impl SharedLifts {
                                 if !g.tier1.get() {
                                     pending.push((key, g.clone(), code));
                                 }
-                            } else if g.native.get().is_none() && g.prepared.borrow().is_none() {
-                                g.prepared.replace(Some(code));
-                                if self.0.code.persist.get() {
-                                    self.0.code.dirty_native.set(self.0.code.dirty_native.get() + 1);
-                                }
+                            } else if g.native.get().is_none()
+                                && g.native_slot.is_none()
+                                && !g.compile_failed.get()
+                                && g.prepared.borrow().is_none()
+                                && !g.async_link_queued.get()
+                            {
+                                self.0.code.queue_pending_async(g, code);
                             }
                         }
                     }
@@ -805,6 +1088,37 @@ impl SharedLifts {
             }
         }
         drop(groups);
+        if flush_all {
+            let mut jit_guard = self.0.code.jit.borrow_mut();
+            if let Some(jit) = jit_guard.as_mut() {
+                while !self.0.code.pending_async.borrow().is_empty() {
+                    if !self.0.code.link_pending_async_with_jit(
+                        jit,
+                        None,
+                        MAX_ASYNC_LINK_BATCH,
+                        MAX_ASYNC_LINK_BYTES,
+                    ) {
+                        break;
+                    }
+                }
+            } else {
+                drop(jit_guard);
+                self.0.code.move_pending_async_to_prepared(usize::MAX);
+            }
+        } else if self.0.code.should_flush_pending_async() {
+            let mut jit_guard = self.0.code.jit.borrow_mut();
+            if let Some(jit) = jit_guard.as_mut() {
+                self.0.code.link_pending_async_with_jit(
+                    jit,
+                    None,
+                    MAX_ASYNC_LINK_BATCH,
+                    MAX_ASYNC_LINK_BYTES,
+                );
+            } else {
+                drop(jit_guard);
+                self.0.code.move_pending_async_to_prepared(MAX_ASYNC_LINK_BATCH);
+            }
+        }
         let should_link = !pending.is_empty()
             && (flush_all
                 || pending.len() >= 128
@@ -1076,6 +1390,9 @@ impl SharedLifts {
             prepared: Default::default(),
             saved_native: Default::default(),
             async_queued: Cell::new(false),
+            async_link_queued: Cell::new(false),
+            async_linked_unconsumed: Cell::new(false),
+            native_persisted: Cell::new(false),
             compile_failed: Cell::new(false),
             tier1: Cell::new(false),
             tier1_queued: Cell::new(false),
@@ -1100,5 +1417,339 @@ impl SharedLifts {
         let groups = self.0.groups.borrow();
         let versions = groups.get(&(vaddr, context))?;
         Some(versions.first.materialize_full_blocks())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" fn dummy_fn_a(_: *mut Cpu, addr: u64, _: u64) -> u64 {
+        addr
+    }
+    unsafe extern "C" fn dummy_fn_b(_: *mut Cpu, addr: u64, _: u64) -> u64 {
+        addr.wrapping_add(1)
+    }
+    unsafe extern "C" fn dummy_fn_c(_: *mut Cpu, addr: u64, _: u64) -> u64 {
+        addr.wrapping_add(2)
+    }
+
+    fn dummy_group(code: Rc<SharedCode>, native_slot: Option<NativeSlot>) -> Rc<CachedGroup> {
+        Rc::new(CachedGroup {
+            native_slot,
+            source: vec![0x01, 0x00, 0x80, 0xe2],
+            blocks: Vec::new(),
+            lazy_record: None,
+            materialized: RefCell::new(None),
+            disassembly: Vec::new(),
+            code,
+            native: Cell::new(None),
+            prepared: RefCell::new(None),
+            saved_native: RefCell::new(None),
+            async_queued: Cell::new(true),
+            async_link_queued: Cell::new(true),
+            async_linked_unconsumed: Cell::new(false),
+            native_persisted: Cell::new(false),
+            compile_failed: Cell::new(false),
+            tier1: Cell::new(false),
+            tier1_queued: Cell::new(true),
+        })
+    }
+
+    #[test]
+    fn apply_async_batch_partial_and_whole_failure_preserves_sync_fallback() {
+        let code = Rc::new(SharedCode::default());
+        let g0 = dummy_group(code.clone(), None);
+        let g1 = dummy_group(code.clone(), None);
+        let g2 = dummy_group(code.clone(), None);
+
+        // Partial batch failure: g0 and g2 succeed, g1 fails (`None`).
+        code.apply_async_batch_results(
+            vec![(g0.clone(), None), (g1.clone(), None), (g2.clone(), None)],
+            vec![Some(dummy_fn_a), None, Some(dummy_fn_c)],
+            false,
+        );
+        assert_eq!(g0.native.get().map(|f| f as usize), Some(dummy_fn_a as *const () as usize));
+        assert!(g0.tier1.get());
+        assert!(!g0.async_link_queued.get());
+        assert!(g0.async_linked_unconsumed.get());
+        assert!(!g0.compile_failed.get());
+
+        // Failed entry g1 must NOT be marked compile_failed so sync fallback works.
+        assert!(g1.native.get().is_none());
+        assert!(!g1.tier1.get());
+        assert!(!g1.async_link_queued.get());
+        assert!(!g1.async_linked_unconsumed.get());
+        assert!(!g1.compile_failed.get());
+
+        assert_eq!(g2.native.get().map(|f| f as usize), Some(dummy_fn_c as *const () as usize));
+        assert_eq!(code.async_batch_linked.get(), 2);
+        assert_eq!(code.async_batch_failed.get(), 1);
+
+        // Whole-batch failure (`finalize_definitions` error -> all `None`):
+        // none of the entries may be bricked with `compile_failed`.
+        let g3 = dummy_group(code.clone(), None);
+        let g4 = dummy_group(code.clone(), None);
+        code.apply_async_batch_results(
+            vec![(g3.clone(), None), (g4.clone(), None)],
+            vec![None, None],
+            false,
+        );
+        for g in [&g3, &g4] {
+            assert!(g.native.get().is_none());
+            assert!(!g.async_link_queued.get());
+            assert!(!g.async_linked_unconsumed.get());
+            assert!(!g.compile_failed.get());
+        }
+        assert_eq!(code.async_batch_linked.get(), 2);
+        assert_eq!(code.async_batch_failed.get(), 3);
+    }
+
+    #[test]
+    fn apply_async_batch_skips_already_linked_and_nat2_groups() {
+        let code = Rc::new(SharedCode::default());
+        let already = dummy_group(code.clone(), None);
+        already.native.set(Some(dummy_fn_a));
+        let nat2 = dummy_group(code.clone(), Some(NativeSlot::Primary(7)));
+        let fresh = dummy_group(code.clone(), None);
+
+        code.apply_async_batch_results(
+            vec![
+                (already.clone(), None),
+                (nat2.clone(), None),
+                (fresh.clone(), None),
+            ],
+            vec![Some(dummy_fn_b), Some(dummy_fn_b), Some(dummy_fn_c)],
+            false,
+        );
+        // Existing native entry must keep its original function pointer without duplicate count.
+        assert_eq!(already.native.get().map(|f| f as usize), Some(dummy_fn_a as *const () as usize));
+        assert!(!already.async_link_queued.get());
+        // NAT2 entry must remain untouched.
+        assert!(nat2.native.get().is_none());
+        assert!(!nat2.async_link_queued.get());
+        // Only the fresh non-NAT2 entry is linked.
+        assert_eq!(fresh.native.get().map(|f| f as usize), Some(dummy_fn_c as *const () as usize));
+        assert_eq!(code.async_batch_linked.get(), 1);
+        assert_eq!(code.async_batch_failed.get(), 0);
+    }
+
+    fn push_test_entry(
+        queue: &mut VecDeque<(Weak<CachedGroup>, Vec<u8>)>,
+        pending_bytes: &Cell<usize>,
+        g: &Rc<CachedGroup>,
+        size: usize,
+    ) {
+        g.async_link_queued.set(true);
+        queue.push_back((Rc::downgrade(g), vec![0u8; size]));
+        pending_bytes.set(pending_bytes.get() + size);
+    }
+
+    #[test]
+    fn take_async_batch_exact_full_and_one_byte_over_budget() {
+        let code = Rc::new(SharedCode::default());
+        let pending_bytes = Cell::new(0usize);
+        let mut queue = VecDeque::new();
+
+        // Case 1: Exactly full (100 + 156 == 256), third block (1 byte) must stay queued.
+        let g0 = dummy_group(code.clone(), None);
+        let g1 = dummy_group(code.clone(), None);
+        let g2 = dummy_group(code.clone(), None);
+        push_test_entry(&mut queue, &pending_bytes, &g0, 100);
+        push_test_entry(&mut queue, &pending_bytes, &g1, 156);
+        push_test_entry(&mut queue, &pending_bytes, &g2, 1);
+
+        let b1 = SharedCode::take_async_batch_from(&mut queue, &pending_bytes, |v| v.len(), None, 64, 256);
+        let b1_bytes: usize = b1.iter().map(|(_, v)| v.len()).sum();
+        assert_eq!(b1.len(), 2);
+        assert_eq!(b1_bytes, 256);
+        assert!(Rc::ptr_eq(&b1[0].0, &g0));
+        assert!(Rc::ptr_eq(&b1[1].0, &g1));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(pending_bytes.get(), 1);
+        assert!(g2.async_link_queued.get());
+
+        // Case 2: Over by 1 byte (100 + 157 == 257 > 256) -> second block must NOT be pulled into batch 1.
+        queue.clear();
+        pending_bytes.set(0);
+        let a0 = dummy_group(code.clone(), None);
+        let a1 = dummy_group(code.clone(), None);
+        let a2 = dummy_group(code.clone(), None);
+        push_test_entry(&mut queue, &pending_bytes, &a0, 100);
+        push_test_entry(&mut queue, &pending_bytes, &a1, 157);
+        push_test_entry(&mut queue, &pending_bytes, &a2, 50);
+
+        let b2 = SharedCode::take_async_batch_from(&mut queue, &pending_bytes, |v| v.len(), None, 64, 256);
+        let b2_bytes: usize = b2.iter().map(|(_, v)| v.len()).sum();
+        assert_eq!(b2.len(), 1, "100+157 exceeds 256 by 1 byte so batch must stop at a0");
+        assert_eq!(b2_bytes, 100);
+        assert!(Rc::ptr_eq(&b2[0].0, &a0));
+        assert_eq!(queue.len(), 2, "a1 and a2 must remain pending");
+        assert_eq!(pending_bytes.get(), 207);
+        assert!(a1.async_link_queued.get());
+        assert!(a2.async_link_queued.get());
+    }
+
+    #[test]
+    fn take_async_batch_target_at_tail_reserves_budget_first() {
+        let code = Rc::new(SharedCode::default());
+        let pending_bytes = Cell::new(0usize);
+        let mut queue = VecDeque::new();
+
+        // Queue: [g0(150), g1(150), g2(60), tail_target(100)], max_bytes=256.
+        // Taking tail_target(100) first leaves 156 bytes -> fits g0(150) (total 250 <= 256),
+        // must stop before g1(150) (250+150=400 > 256), preserving g1 and g2 in order.
+        let g0 = dummy_group(code.clone(), None);
+        let g1 = dummy_group(code.clone(), None);
+        let g2 = dummy_group(code.clone(), None);
+        let tail = dummy_group(code.clone(), None);
+        push_test_entry(&mut queue, &pending_bytes, &g0, 150);
+        push_test_entry(&mut queue, &pending_bytes, &g1, 150);
+        push_test_entry(&mut queue, &pending_bytes, &g2, 60);
+        push_test_entry(&mut queue, &pending_bytes, &tail, 100);
+
+        let batch = SharedCode::take_async_batch_from(
+            &mut queue,
+            &pending_bytes,
+            |v| v.len(),
+            Some(Rc::as_ptr(&tail)),
+            64,
+            256,
+        );
+        let total_bytes: usize = batch.iter().map(|(_, v)| v.len()).sum();
+        assert!(
+            batch.iter().any(|(g, _)| Rc::ptr_eq(g, &tail)),
+            "on-demand tail target must be included immediately"
+        );
+        assert!(
+            total_bytes <= 256,
+            "target-at-tail batch must respect max_bytes=256, got {total_bytes}"
+        );
+        assert_eq!(batch.len(), 2);
+        assert_eq!(total_bytes, 250);
+        assert_eq!(queue.len(), 2);
+        assert_eq!(pending_bytes.get(), 210);
+        assert!(g1.async_link_queued.get());
+        assert!(g2.async_link_queued.get());
+    }
+
+    #[test]
+    fn take_async_batch_oversized_single_block_makes_forward_progress_alone() {
+        let code = Rc::new(SharedCode::default());
+        let pending_bytes = Cell::new(0usize);
+        let mut queue = VecDeque::new();
+
+        // 1. Oversized block behind a normal block: [g0(40), over(300), g1(40)], max_bytes=256.
+        let g0 = dummy_group(code.clone(), None);
+        let over = dummy_group(code.clone(), None);
+        let g1 = dummy_group(code.clone(), None);
+        push_test_entry(&mut queue, &pending_bytes, &g0, 40);
+        push_test_entry(&mut queue, &pending_bytes, &over, 300);
+        push_test_entry(&mut queue, &pending_bytes, &g1, 40);
+
+        let b1 = SharedCode::take_async_batch_from(&mut queue, &pending_bytes, |v| v.len(), None, 64, 256);
+        assert_eq!(b1.len(), 1);
+        assert!(Rc::ptr_eq(&b1[0].0, &g0));
+        assert_eq!(pending_bytes.get(), 340);
+
+        // Next call: oversized block is at front with empty batch -> must link ALONE (forward progress).
+        let b2 = SharedCode::take_async_batch_from(&mut queue, &pending_bytes, |v| v.len(), None, 64, 256);
+        assert_eq!(b2.len(), 1);
+        assert!(Rc::ptr_eq(&b2[0].0, &over));
+        assert_eq!(b2[0].1.len(), 300);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(pending_bytes.get(), 40);
+
+        let b3 = SharedCode::take_async_batch_from(&mut queue, &pending_bytes, |v| v.len(), None, 64, 256);
+        assert_eq!(b3.len(), 1);
+        assert!(Rc::ptr_eq(&b3[0].0, &g1));
+        assert!(queue.is_empty());
+        assert_eq!(pending_bytes.get(), 0);
+
+        // 2. Oversized block demanded as tail target: must link ALONE without pulling front blocks.
+        let f0 = dummy_group(code.clone(), None);
+        let f1 = dummy_group(code.clone(), None);
+        let over_tail = dummy_group(code.clone(), None);
+        push_test_entry(&mut queue, &pending_bytes, &f0, 40);
+        push_test_entry(&mut queue, &pending_bytes, &f1, 40);
+        push_test_entry(&mut queue, &pending_bytes, &over_tail, 300);
+
+        let b4 = SharedCode::take_async_batch_from(
+            &mut queue,
+            &pending_bytes,
+            |v| v.len(),
+            Some(Rc::as_ptr(&over_tail)),
+            64,
+            256,
+        );
+        assert_eq!(b4.len(), 1, "oversized target must link alone without adding extra blocks");
+        assert!(Rc::ptr_eq(&b4[0].0, &over_tail));
+        assert_eq!(queue.len(), 2);
+        assert_eq!(pending_bytes.get(), 80);
+    }
+
+    #[test]
+    fn take_async_batch_flush_all_loop_no_loss_no_dup_with_mixed_and_stale() {
+        let code = Rc::new(SharedCode::default());
+        let pending_bytes = Cell::new(0usize);
+        let mut queue = VecDeque::new();
+
+        let sizes = [100usize, 156, 157, 300, 50, 206, 256, 1, 255, 257, 64, 64, 64];
+        let mut live_groups = Vec::new();
+        let mut stale_groups = Vec::new();
+        for (i, &sz) in sizes.iter().enumerate() {
+            let g = dummy_group(code.clone(), None);
+            push_test_entry(&mut queue, &pending_bytes, &g, sz);
+            live_groups.push(g);
+            if i == 2 {
+                // Inject a dead Weak entry.
+                let dead = dummy_group(code.clone(), None);
+                push_test_entry(&mut queue, &pending_bytes, &dead, 99);
+                drop(dead);
+            }
+            if i == 5 {
+                // Inject an already-native stale entry.
+                let stale = dummy_group(code.clone(), None);
+                stale.native.set(Some(dummy_fn_a));
+                push_test_entry(&mut queue, &pending_bytes, &stale, 88);
+                stale_groups.push(stale);
+            }
+        }
+
+        let mut seen_ptrs = std::collections::HashSet::new();
+        let mut batches = 0usize;
+        while !queue.is_empty() {
+            let batch = SharedCode::take_async_batch_from(
+                &mut queue,
+                &pending_bytes,
+                |v| v.len(),
+                None,
+                4,
+                256,
+            );
+            if batch.is_empty() {
+                break;
+            }
+            batches += 1;
+            let bytes: usize = batch.iter().map(|(_, v)| v.len()).sum();
+            assert!(batch.len() <= 4);
+            if batch.len() > 1 {
+                assert!(bytes <= 256, "multi-block flush batch exceeded 256: {bytes}");
+            }
+            for (g, _) in batch {
+                let ptr = Rc::as_ptr(&g) as usize;
+                assert!(seen_ptrs.insert(ptr), "duplicate group popped in flush_all loop");
+            }
+        }
+        assert!(queue.is_empty());
+        assert_eq!(pending_bytes.get(), 0);
+        assert_eq!(seen_ptrs.len(), live_groups.len(), "every live group must be flushed exactly once");
+        for g in &live_groups {
+            assert!(seen_ptrs.contains(&(Rc::as_ptr(g) as usize)));
+        }
+        for s in &stale_groups {
+            assert!(!s.async_link_queued.get(), "stale entry must have async_link_queued cleared");
+        }
+        assert!(batches >= 5);
     }
 }

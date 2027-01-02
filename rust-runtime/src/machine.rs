@@ -660,6 +660,10 @@ impl BootProfile {
         let (lift_hits, lift_misses, image_hits, async_hits, sync_compiles) = lifts.cache_hit_stats();
         let (fb_sources, fb_hits, fb_lookups, fb_native) = lifts.fallback_stats();
         let (tier1_compiled, superblocks_compiled) = lifts.tier_stats();
+        let async_link = lifts.async_link_stats();
+        let async_unused = async_link.linked.saturating_sub(async_link.consumed);
+        let async_link_ms = async_link.total_ns as f64 / 1e6;
+        let async_link_max_us = async_link.max_batch_ns / 1000;
         let lift_total = lift_hits + lift_misses;
         let lift_hit_pct = if lift_total > 0 { lift_hits as f64 * 100.0 / lift_total as f64 } else { 0.0 };
         let jit_cached = image_hits + async_hits;
@@ -667,7 +671,13 @@ impl BootProfile {
         let jit_hit_pct = if jit_total > 0 { jit_cached as f64 * 100.0 / jit_total as f64 } else { 0.0 };
         let fb_hit_pct = if fb_lookups > 0 { fb_hits as f64 * 100.0 / fb_lookups as f64 } else { 0.0 };
         eprintln!(
-            "boot-profile phase={phase} wall_ms={wall_ms:.1} mips={mips:.1} icount={d_icount} calls={d_calls} procs={procs} lift_ms={d_lift:.1} restore_ms={d_restore:.1} jit_compile_ms={d_jit_compile:.1} jit_link_ms={d_jit_link:.1} guest_exec_ms={d_guest_exec:.1} mach_ms={d_mach:.1} exec_fork_ms={d_exec:.1} bsd_ms={d_bsd:.1} idle_ms={d_idle:.1} other_ms={d_other:.1} resident={resident} image_hits={image_hits} async_hits={async_hits} sync_compiles={sync_compiles} lift_hits={lift_hits} lift_misses={lift_misses} lift_hit_pct={lift_hit_pct:.1} jit_hit_pct={jit_hit_pct:.1} fb_sources={fb_sources} fb_hits={fb_hits} fb_lookups={fb_lookups} fb_hit_pct={fb_hit_pct:.1} fb_native={fb_native} tier1={tier1_compiled} superblocks={superblocks_compiled}"
+            "boot-profile phase={phase} wall_ms={wall_ms:.1} mips={mips:.1} icount={d_icount} calls={d_calls} procs={procs} lift_ms={d_lift:.1} restore_ms={d_restore:.1} jit_compile_ms={d_jit_compile:.1} jit_link_ms={d_jit_link:.1} guest_exec_ms={d_guest_exec:.1} mach_ms={d_mach:.1} exec_fork_ms={d_exec:.1} bsd_ms={d_bsd:.1} idle_ms={d_idle:.1} other_ms={d_other:.1} resident={resident} image_hits={image_hits} async_hits={async_hits} sync_compiles={sync_compiles} lift_hits={lift_hits} lift_misses={lift_misses} lift_hit_pct={lift_hit_pct:.1} jit_hit_pct={jit_hit_pct:.1} fb_sources={fb_sources} fb_hits={fb_hits} fb_lookups={fb_lookups} fb_hit_pct={fb_hit_pct:.1} fb_native={fb_native} tier1={tier1_compiled} superblocks={superblocks_compiled} async_batches={} async_linked={} async_consumed={} async_unused={} async_failed={} async_pending={} async_link_ms={async_link_ms:.2} async_link_max_us={async_link_max_us}",
+            async_link.batches,
+            async_link.linked,
+            async_link.consumed,
+            async_unused,
+            async_link.failed,
+            async_link.pending,
         );
         self.last_phase_wall = Some(now);
         self.last_phase_icount = total;
@@ -5222,6 +5232,337 @@ mod tests {
         jit.clear_fast_lookup();
         assert!(jit.lookup_fast(keys[1]).is_none());
         assert_eq!(jit.reload_fast_lookup(keys[1]).unwrap().base, 101);
+        Ok(())
+    }
+
+    #[test]
+    fn opt12_async_batch_link_immediate_first_use_and_unused_accounting() -> Result<()> {
+        // 6 distinct non-NAT2 ARM blocks at 0x1000..0x1030:
+        //   add r0, r0, #(i + 1)
+        //   bx lr
+        let mut m = fixture()?;
+        m.vm.enable_jit = true;
+        m.vm.jit_warmup = 8;
+        for i in 0..6u32 {
+            let base = 0x1000 + i * 8;
+            let add_insn = 0xe280_0000 | (i + 1);
+            m.put(base, &add_insn.to_le_bytes())?;
+            m.put(base + 4, &0xe12f_ff1eu32.to_le_bytes())?;
+        }
+        m.world
+            .lifts
+            .start_async_compiler(m.template.clone(), Machine::cpu_config(true));
+        m.vm.share_text(0x1000..0x2000, &m.world.lifts);
+        m.vm.cpu.set_isa_mode(0);
+        set(&mut m.vm.cpu, 0, 0);
+
+        // Warm each of the 6 blocks up to visit #3 (enqueues async compilation, stays in interpreter).
+        for i in 0..6u32 {
+            let addr = (0x1000 + i * 8) as u64;
+            for _ in 0..3 {
+                m.vm.cpu.write_pc(addr);
+                set(&mut m.vm.cpu, 14, addr as u32);
+                assert_eq!(m.vm.step(2), VmExit::InstructionLimit);
+            }
+        }
+        let expected_after_warmup = (1..=6u32).sum::<u32>() * 3;
+        assert_eq!(reg(&m.vm.cpu, 0), expected_after_warmup);
+
+        // Wait until all 6 non-NAT2 async compiles arrive in `pending_async`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while m.world.lifts.async_link_stats().pending < 6 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            m.world.lifts.collect_async_compiled();
+        }
+        let pre = m.world.lifts.async_link_stats();
+        assert_eq!(pre.pending, 6, "all 6 ready non-NAT2 results should coalesce in pending_async");
+        assert_eq!(pre.batches, 0, "small ready queue must wait for first demand or high-water cap");
+
+        // Demand block #0 once: must immediately batch-link all 6 in ONE batch (zero first-use delay!).
+        m.vm.cpu.write_pc(0x1000);
+        set(&mut m.vm.cpu, 14, 0x1000);
+        assert_eq!(m.vm.step(2), VmExit::InstructionLimit);
+        assert_eq!(reg(&m.vm.cpu, 0), expected_after_warmup + 1);
+        let after_one = m.world.lifts.async_link_stats();
+        assert_eq!(after_one.batches, 1, "first demand must link coalesced queue in 1 batch");
+        assert_eq!(after_one.linked, 6);
+        assert_eq!(after_one.consumed, 1);
+        assert_eq!(after_one.pending, 0);
+        assert_eq!(after_one.failed, 0);
+        assert_eq!(m.world.lifts.stats().2, 1, "async_hits must match consumed blocks");
+        assert_eq!(m.world.lifts.stats().3, 0, "no sync compile needed");
+
+        // Execute blocks #1 and #2 (total 3 consumed, 3 eagerly-linked unused).
+        for i in [1u32, 2u32] {
+            let addr = (0x1000 + i * 8) as u64;
+            m.vm.cpu.write_pc(addr);
+            set(&mut m.vm.cpu, 14, addr as u32);
+            assert_eq!(m.vm.step(2), VmExit::InstructionLimit);
+        }
+        assert_eq!(reg(&m.vm.cpu, 0), expected_after_warmup + 1 + 2 + 3);
+        let after_three = m.world.lifts.async_link_stats();
+        assert_eq!(after_three.batches, 1, "already batch-linked blocks must not re-link");
+        assert_eq!(after_three.linked, 6);
+        assert_eq!(after_three.consumed, 3);
+        assert_eq!(after_three.linked - after_three.consumed, 3, "exact unused eagerly-linked count");
+        assert_eq!(m.world.lifts.stats().2, 3);
+
+        // Re-executing block #0 from a second VM sharing the same SharedLifts must reuse native
+        // directly with zero duplicate linking and zero double-counting of consumed/async_hits.
+        let mut m2 = fixture()?;
+        m2.vm.enable_jit = true;
+        m2.vm.jit_warmup = 8;
+        for i in 0..6u32 {
+            let base = 0x1000 + i * 8;
+            let add_insn = 0xe280_0000 | (i + 1);
+            m2.put(base, &add_insn.to_le_bytes())?;
+            m2.put(base + 4, &0xe12f_ff1eu32.to_le_bytes())?;
+        }
+        m2.vm.share_text(0x1000..0x2000, &m.world.lifts);
+        m2.vm.cpu.set_isa_mode(0);
+        set(&mut m2.vm.cpu, 0, 100);
+        m2.vm.cpu.write_pc(0x1000);
+        set(&mut m2.vm.cpu, 14, 0x1000);
+        assert_eq!(m2.vm.step(2), VmExit::InstructionLimit);
+        assert_eq!(reg(&m2.vm.cpu, 0), 101);
+        let after_vm2 = m.world.lifts.async_link_stats();
+        assert_eq!(after_vm2.batches, 1);
+        assert_eq!(after_vm2.linked, 6);
+        assert_eq!(after_vm2.consumed, 3);
+        assert_eq!(m.world.lifts.stats().2, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn opt12_async_batch_link_bounded_high_water_and_persistence_roundtrip() -> Result<()> {
+        // 80 distinct non-NAT2 blocks (> MAX_ASYNC_LINK_BATCH=64) plus 1 seed block to init JIT.
+        let mut m = fixture()?;
+        m.vm.enable_jit = true;
+        m.vm.jit_warmup = 16;
+        m.world.lifts.enable_persistence(true);
+        // Seed block at 0x1000 (sync-compiled first so SharedCode.jit is initialized).
+        m.put(0x1000, &0xe280_0001u32.to_le_bytes())?;
+        m.put(0x1004, &0xe12f_ff1eu32.to_le_bytes())?;
+        for i in 0..80u32 {
+            let base = 0x1010 + i * 8;
+            let add_insn = 0xe280_0000 | ((i % 200) + 1);
+            m.put(base, &add_insn.to_le_bytes())?;
+            m.put(base + 4, &0xe12f_ff1eu32.to_le_bytes())?;
+        }
+        m.vm.share_text(0x1000..0x2000, &m.world.lifts);
+        m.vm.cpu.set_isa_mode(0);
+        set(&mut m.vm.cpu, 0, 0);
+
+        // Sync-compile seed block (17 visits > jit_warmup=16) with async pool not yet started.
+        for _ in 0..17 {
+            m.vm.cpu.write_pc(0x1000);
+            set(&mut m.vm.cpu, 14, 0x1000);
+            assert_eq!(m.vm.step(2), VmExit::InstructionLimit);
+        }
+        assert_eq!(m.world.lifts.stats().3, 1, "seed block initializes SharedCode.jit");
+        assert_eq!(m.world.lifts.dirty_counts().1, 1);
+
+        // Now start async pool and warm up all 80 blocks to visit #3 so all 80 compile in parallel.
+        m.world
+            .lifts
+            .start_async_compiler(m.template.clone(), Machine::cpu_config(true));
+        for i in 0..80u32 {
+            let addr = (0x1010 + i * 8) as u64;
+            for _ in 0..3 {
+                m.vm.cpu.write_pc(addr);
+                set(&mut m.vm.cpu, 14, addr as u32);
+                assert_eq!(m.vm.step(2), VmExit::InstructionLimit);
+            }
+        }
+
+        // Wait until the first high-water batch links (capped at <= 64 in one collect call).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while m.world.lifts.async_link_stats().batches == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            m.world.lifts.collect_async_compiled();
+        }
+        let first_flush = m.world.lifts.async_link_stats();
+        assert_eq!(first_flush.batches, 1);
+        assert!(
+            first_flush.linked > 0 && first_flush.linked <= 64,
+            "single collect_async_compiled must cap batch size at <= 64, got {}",
+            first_flush.linked
+        );
+
+        // Drain until all 80 blocks are either linked or pending in SharedCode.
+        while m.world.lifts.async_link_stats().linked + m.world.lifts.async_link_stats().pending < 80
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            m.world.lifts.collect_async_compiled();
+        }
+        assert_eq!(
+            m.world.lifts.dirty_counts().1,
+            1 + 80,
+            "dirty_native must count each persisted block once across linked + pending"
+        );
+
+        // Export cache: flush_all drains remaining pending blocks and writes valid NAT2 archive+image.
+        let tmp_dir = std::env::temp_dir().join(format!("alumina-opt12-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir)?;
+        let ir_path = tmp_dir.join("lifts.ir");
+        let nat_path = tmp_dir.join("native.bin");
+        let identity = icicle_vm::NativeImage::identity(env!("ARMV7_COMPILER_BUILD"), &m.vm.cpu);
+        let (exported_groups, exported_native) = m.world.lifts.export_cache(&ir_path, &nat_path, identity)?;
+        assert_eq!(m.world.lifts.async_link_stats().pending, 0, "export_cache must flush all pending");
+        assert_eq!(exported_groups, 81);
+        assert_eq!(exported_native, 81);
+        assert_eq!(m.world.lifts.dirty_counts().1, 81, "no double-counting after export flush");
+
+        // Reload exported NAT2 cache in a fresh Machine: must hit NAT2 directly with 0 async batch-links.
+        let mut r = fixture()?;
+        r.vm.enable_jit = true;
+        r.vm.jit_warmup = 16;
+        let arch = icicle_vm::LiftArchive::from_owned(std::fs::read(&ir_path)?)
+            .expect("reopen exported lifts.ir");
+        let img = icicle_vm::NativeImage::from_bytes(
+            std::sync::Arc::from(std::fs::read(&nat_path)?),
+            identity,
+        )?
+        .expect("reopen exported native.bin");
+        r.world.lifts.use_archive(arch);
+        r.world.lifts.use_native_image(img);
+        for i in 0..80u32 {
+            let base = 0x1010 + i * 8;
+            let add_insn = 0xe280_0000 | ((i % 200) + 1);
+            r.put(base, &add_insn.to_le_bytes())?;
+            r.put(base + 4, &0xe12f_ff1eu32.to_le_bytes())?;
+        }
+        r.vm.share_text(0x1000..0x2000, &r.world.lifts);
+        r.vm.cpu.set_isa_mode(0);
+        set(&mut r.vm.cpu, 0, 10);
+        let target_addr = (0x1010 + 79 * 8) as u64;
+        r.vm.cpu.write_pc(target_addr);
+        set(&mut r.vm.cpu, 14, target_addr as u32);
+        assert_eq!(r.vm.step(2), VmExit::InstructionLimit);
+        assert_eq!(reg(&r.vm.cpu, 0), 10 + 80);
+        assert_eq!(r.world.lifts.stats().1, 1, "reloaded block must hit NAT2 image");
+        assert_eq!(r.world.lifts.async_link_stats().batches, 0, "NAT2 path must stay untouched");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn opt12_async_batch_link_respects_breakpoints_and_code_mutation() -> Result<()> {
+        // Version 1 at 0x1000: add r0, r0, #5; bx lr
+        let mut m = fixture()?;
+        m.vm.enable_jit = true;
+        m.vm.jit_warmup = 8;
+        m.put(0x1000, &0xe280_0005u32.to_le_bytes())?;
+        m.put(0x1004, &0xe12f_ff1eu32.to_le_bytes())?;
+        m.world
+            .lifts
+            .start_async_compiler(m.template.clone(), Machine::cpu_config(true));
+        m.vm.share_text(0x1000..0x2000, &m.world.lifts);
+        m.vm.cpu.set_isa_mode(0);
+        set(&mut m.vm.cpu, 0, 0);
+
+        for _ in 0..3 {
+            m.vm.cpu.write_pc(0x1000);
+            set(&mut m.vm.cpu, 14, 0x1000);
+            assert_eq!(m.vm.step(2), VmExit::InstructionLimit);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while m.world.lifts.async_link_stats().pending == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            m.world.lifts.collect_async_compiled();
+        }
+        // Demand once so it batch-links.
+        m.vm.cpu.write_pc(0x1000);
+        set(&mut m.vm.cpu, 14, 0x1000);
+        assert_eq!(m.vm.step(2), VmExit::InstructionLimit);
+        assert_eq!(reg(&m.vm.cpu, 0), 20);
+        assert_eq!(m.world.lifts.async_link_stats().linked, 1);
+
+        // 1. Setting a breakpoint must bypass batch-linked native code and stop on Breakpoint.
+        assert!(m.vm.add_breakpoint(0x1000));
+        m.vm.cpu.write_pc(0x1000);
+        set(&mut m.vm.cpu, 14, 0x1000);
+        assert_eq!(m.vm.step(2), VmExit::Breakpoint);
+        assert_eq!(reg(&m.vm.cpu, 0), 20, "breakpoint must stop before executing add r0, #5");
+
+        // 2. A second VM with mutated bytes at 0x1000 (add r0, r0, #9) must NOT execute stale v1 code.
+        let mut m2 = fixture()?;
+        m2.vm.enable_jit = true;
+        m2.vm.jit_warmup = 0;
+        m2.put(0x1000, &0xe280_0009u32.to_le_bytes())?;
+        m2.put(0x1004, &0xe12f_ff1eu32.to_le_bytes())?;
+        m2.vm.share_text(0x1000..0x2000, &m.world.lifts);
+        m2.vm.cpu.set_isa_mode(0);
+        set(&mut m2.vm.cpu, 0, 100);
+        m2.vm.cpu.write_pc(0x1000);
+        set(&mut m2.vm.cpu, 14, 0x1000);
+        assert_eq!(m2.vm.step(2), VmExit::InstructionLimit);
+        assert_eq!(reg(&m2.vm.cpu, 0), 109, "mutated guest bytes must never reuse stale batch-linked native");
+        Ok(())
+    }
+
+    #[test]
+    fn opt12_async_batch_link_jit_none_export_and_compile_true_path() -> Result<()> {
+        // Part A: `export_cache()` while SharedCode.jit is still `None` must move pending_async to
+        // `prepared` and export valid native code without losing any entries.
+        let mut m = fixture()?;
+        m.vm.enable_jit = true;
+        m.vm.jit_warmup = 16;
+        m.world.lifts.enable_persistence(true);
+        for i in 0..3u32 {
+            let base = 0x1000 + i * 8;
+            let add_insn = 0xe280_0000 | (i + 7);
+            m.put(base, &add_insn.to_le_bytes())?;
+            m.put(base + 4, &0xe12f_ff1eu32.to_le_bytes())?;
+        }
+        m.world
+            .lifts
+            .start_async_compiler(m.template.clone(), Machine::cpu_config(true));
+        m.vm.share_text(0x1000..0x2000, &m.world.lifts);
+        m.vm.cpu.set_isa_mode(0);
+        set(&mut m.vm.cpu, 0, 0);
+
+        for i in 0..3u32 {
+            let addr = (0x1000 + i * 8) as u64;
+            for _ in 0..3 {
+                m.vm.cpu.write_pc(addr);
+                set(&mut m.vm.cpu, 14, addr as u32);
+                assert_eq!(m.vm.step(2), VmExit::InstructionLimit);
+            }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while m.world.lifts.async_link_stats().pending < 3 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            m.world.lifts.collect_async_compiled();
+        }
+        assert_eq!(m.world.lifts.async_link_stats().pending, 3);
+        assert_eq!(m.world.lifts.dirty_counts().1, 3);
+
+        let tmp_dir = std::env::temp_dir().join(format!("alumina-opt12-jitnone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir)?;
+        let ir_path = tmp_dir.join("lifts.ir");
+        let nat_path = tmp_dir.join("native.bin");
+        let identity = icicle_vm::NativeImage::identity(env!("ARMV7_COMPILER_BUILD"), &m.vm.cpu);
+        let (exported_groups, exported_native) = m.world.lifts.export_cache(&ir_path, &nat_path, identity)?;
+        assert_eq!(exported_groups, 3);
+        assert_eq!(exported_native, 3, "jit==None export must preserve all pending async native entries");
+        assert_eq!(m.world.lifts.async_link_stats().pending, 0);
+
+        // Now run with jit_warmup=0 (`compile=true`): links from fallback `prepared` cleanly with 0 sync compiles.
+        m.vm.jit_warmup = 0;
+        set(&mut m.vm.cpu, 0, 50);
+        m.vm.cpu.write_pc(0x1000);
+        set(&mut m.vm.cpu, 14, 0x1000);
+        assert_eq!(m.vm.step(2), VmExit::InstructionLimit);
+        assert_eq!(reg(&m.vm.cpu, 0), 57);
+        assert_eq!(m.world.lifts.stats().3, 0, "fallback prepared must link without sync compile");
+        assert_eq!(m.world.lifts.dirty_counts().1, 3, "dirty_native must not double-count on prepared link");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
         Ok(())
     }
 }

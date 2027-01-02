@@ -317,7 +317,7 @@ pub mod diag_hotspots {
     }
 }
 
-pub use shared_lifts::{CompiledCacheEntry,LiftArchive,PreparedLift,SharedLifts};
+pub use shared_lifts::{AsyncLinkStats,CompiledCacheEntry,LiftArchive,PreparedLift,SharedLifts};
 pub mod debug;
 pub mod elf_dump;
 pub mod env;
